@@ -122,13 +122,14 @@ With the description above, as the command says it:
 - A step waits for the steps that it needs, and for those that they need.
 - Steps with no order between them run at the same time. Nothing limits how many.
 - A step that fails blocks the steps that wait for it, and no other step.
-- A step in the middle that is not needed keeps the order around it. `tests` needs `lints`, which needs `format`: when `lints` is not needed and `format` fails, `tests` is blocked. So what a failure blocks is the same for every change.
+- A step in the middle that is not needed keeps the order around it. Suppose that `tests` needs `lints`, and that `lints` needs `format`: when `lints` is not needed and `format` fails, `tests` is blocked. So what a failure blocks is the same for every change.
 - The order is written with two things, which is all a machine has: steps one after the other, and steps side by side.
 - One order cannot be written that way: two steps with no order between them, where both wait for a third step, and one of them alone waits for a fourth. In a monorepo, `end-to-end` needs `api-build` and `web-build`, and `api-tests` needs `api-build` alone.
 - The reason: a machine runs a step where it is written. `api-build` would be written before two steps that are otherwise side by side, so in two places, and it would run twice. A check runs a step once.
 - Such a description is refused when it is read, whatever changed, and the four steps are named: "`end-to-end` waits for `web-build` and `api-build`, and `api-tests` waits for `api-build` and not for `web-build`: steps one after the other and side by side cannot say this".
 - A need more brings it back within what can be written. `examples/monorepo` has `end-to-end` need the tests of each service, and one of its changes shows the refusal.
-- No other order is refused, and taking steps away never makes this one appear. So a description is refused for every change, or for none.
+- No other order is refused: this is tested for every way that four and five steps can need each other.
+- The steps are judged whole when they are read, so a description is refused for every change, or for none. Once it is accepted, the machine of any of its steps can be written: this is tested for four steps, and reasoned beyond, since taking steps away from an order adds nothing to it.
 
 ### The machine that is made
 
@@ -138,7 +139,7 @@ With the description above, as the command says it:
 - Steps with no order between them are written side by side, as `all(format & lints)`. The line that brings `all` is there only when something is side by side.
 - The whole has the name `check`.
 - A step that is not needed is not written. When no step is needed, no machine is made.
-- Two things are written under a name of their own, `part-1`, `part-2`, because the machine language refuses them in place: a second `all` in one sequence, and a second sequence under one `all`. A sequence part is a machine with one state. A name that a step has is passed over.
+- When one sequence holds several `all`, or one `all` holds several sequences, each of them is written under a name of its own, `part-1`, `part-2`: the machine language refuses them in place. A sequence written that way is a machine with one state. A name that a step has is passed over.
 - The text is laid out by `machine`, then read and checked by it. What it refuses is an error, shown with the text.
 
 The machine of the five steps above, when all are needed:
@@ -344,8 +345,8 @@ The README holds the examples that the tests run: a description, the machine tha
 
 The tests check these properties:
 
-- **A machine blocks exactly the steps that wait for a failure.** For every way four steps can need each other, every set of them that a change can need, and every set of those that can fail: the steps that start are those that wait for no failing step, and the others are blocked. It runs with no process.
-- **Only one order of steps is refused.** For every way four and five steps can need each other, a description is refused when it holds the order of "The order between steps", and only then.
+- **A machine blocks exactly the steps that wait for a failure.** For every way four steps can need each other, every set of them that a change can need, and every set of those that can fail: the machine is written, the steps that start are exactly those that wait for no failing step, and the machine succeeds when no step that started failed. It runs with no process.
+- **Only one order of steps is refused.** For every way four and five steps can need each other, a description is refused when it holds the order of "The order between steps", and only then. One that is accepted makes a machine of all its steps.
 - **A step can have a name that the machine file uses.** Steps named `run`, `jobs`, `std`, `part-1` and `end` make a machine that is accepted, and that runs.
 - **A pattern matches whole paths only.** Twelve patterns, each with paths that match and paths that do not.
 - **A command runs as it is written.** Braces, quotes, backslashes, line breaks, tabs and what starts a comment give what the shell gives for the same line.
