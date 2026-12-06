@@ -1,0 +1,9 @@
+about = "A test changed, and fails. `docs` is not needed, and `package`, which needs both, never starts."
+status = 1
+
+[ends]
+docs = "not needed"
+format = "passed"
+lints = "passed"
+package = "blocked"
+tests = "failed"

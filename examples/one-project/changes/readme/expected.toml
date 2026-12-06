@@ -1,0 +1,9 @@
+about = "The README alone changed. `tests` needs `lints`, which is not needed, and runs."
+status = 0
+
+[ends]
+docs = "passed"
+format = "not needed"
+lints = "not needed"
+package = "passed"
+tests = "passed"

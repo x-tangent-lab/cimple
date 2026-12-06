@@ -1,0 +1,9 @@
+about = "The licence changed, which `package` alone reads."
+status = 0
+
+[ends]
+docs = "not needed"
+format = "not needed"
+lints = "not needed"
+package = "passed"
+tests = "not needed"

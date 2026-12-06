@@ -1,0 +1,27 @@
+# cimple.toml: the checks of one project.
+#
+# The commands are stand-ins, so that the example needs no tool: each one
+# fails when a file that it reads holds its word.
+
+[steps.format]
+run = "! grep --recursive --line-number 'BADLY FORMATTED' src tests"
+files = ["src/**", "tests/**"]
+
+[steps.lints]
+run = "! grep --recursive --line-number 'LINT' src tests"
+files = ["src/**", "tests/**", "project.toml", "project.lock"]
+
+[steps.tests]
+run = "! grep --recursive --line-number 'FAILS' src tests && echo 'every test passed'"
+files = ["src/**", "tests/**", "project.toml", "project.lock", "README.md"]
+needs = "lints"
+
+[steps.docs]
+run = "! grep --recursive --line-number 'DEAD LINK' src README.md && echo 'the documentation is built'"
+files = ["src/**", "project.toml", "project.lock", "README.md"]
+needs = "lints"
+
+[steps.package]
+run = "test -s LICENCE && echo 'the package is made'"
+files = ["**"]
+needs = ["tests", "docs"]
