@@ -12,16 +12,25 @@ run = "! grep --recursive --line-number 'LINT' src tests"
 files = ["src/**", "tests/**", "project.toml", "project.lock"]
 
 [steps.tests]
-run = "! grep --recursive --line-number 'FAILS' src tests && echo 'every test passed'"
+run = [
+    "! grep --recursive --line-number 'FAILS' src tests",
+    "echo 'every test passed'",
+]
 files = ["src/**", "tests/**", "project.toml", "project.lock", "README.md"]
 needs = "lints"
 
 [steps.docs]
-run = "! grep --recursive --line-number 'DEAD LINK' src README.md && echo 'the documentation is built'"
+run = [
+    "! grep --recursive --line-number 'DEAD LINK' src README.md",
+    "echo 'the documentation is built'",
+]
 files = ["src/**", "project.toml", "project.lock", "README.md"]
 needs = "lints"
 
 [steps.package]
-run = "test -s LICENCE && echo 'the package is made'"
+run = [
+    "test -s LICENCE",
+    "echo 'the package is made'",
+]
 files = ["**"]
 needs = ["tests", "docs"]

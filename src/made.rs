@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use machine::{Flat, Program};
 
 use crate::order::{self, Written};
-use crate::steps::{Run, Steps, WHOLE};
+use crate::steps::{Steps, WHOLE};
 
 /// The machine of the steps that a change needs.
 #[derive(Debug, Clone)]
@@ -148,15 +148,22 @@ impl Parts<'_> {
     }
 }
 
-/// The work of a step, in a machine file: a command line as it is, when one
-/// line can hold it, and an argument list otherwise.
-fn work(run: &Run) -> String {
-    match run {
-        Run::Line(line) if !line.contains('\n') && !line.ends_with('\\') => {
-            format!("$ {}", line.replace("{{", "{{{{"))
+/// The work of a step, in a machine file: its command line as it is, when
+/// one line can hold it, and an argument list for the shell otherwise.
+/// Several commands are one command line, where the shell reads each one
+/// whole, in turn, until one fails.
+fn work(run: &[String]) -> String {
+    let line = match run {
+        [one] => one.clone(),
+        several => {
+            let whole = |command: &String| format!("eval '{}'", command.replace('\'', "'\\''"));
+            several.iter().map(whole).collect::<Vec<_>>().join(" && ")
         }
-        Run::Line(line) => arguments(&["/bin/sh", "-c", line]),
-        Run::Arguments(list) => arguments(list),
+    };
+    if line.contains('\n') || line.ends_with('\\') {
+        arguments(&["/bin/sh", "-c", &line])
+    } else {
+        format!("$ {}", line.replace("{{", "{{{{"))
     }
 }
 
@@ -177,7 +184,7 @@ mod tests {
     use machine::Val;
     use machine::syntax::Head;
 
-    use crate::steps::{Run, Step, Steps};
+    use crate::steps::{Step, Steps};
 
     const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 
@@ -196,7 +203,7 @@ mod tests {
             let steps = (0..count).map(|step| {
                 let needs = (0..count).filter(|&other| waits[step][other]);
                 let step_of = Step {
-                    run: Run::Line("true".to_owned()),
+                    run: vec!["true".to_owned()],
                     files: Vec::new(),
                     needs: needs.map(|other| NAMES[other].to_owned()).collect(),
                 };
@@ -321,7 +328,7 @@ mod tests {
         ];
         let steps = needs.into_iter().map(|(name, needs)| {
             let step = Step {
-                run: Run::Line("true".to_owned()),
+                run: vec!["true".to_owned()],
                 files: Vec::new(),
                 needs: needs.into_iter().map(str::to_owned).collect(),
             };

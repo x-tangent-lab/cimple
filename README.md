@@ -4,7 +4,8 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 
 ## Scope
 
-- Read steps. Each has a name, a command, patterns for the files that it reads, and the names of the steps that it needs.
+- Read steps. Each has a name, a command or a list of commands, patterns for the files that it reads, and the names of the steps that it needs.
+- Run the commands of a list in order, in one shell, and end the step at the first that fails.
 - Ask git which files changed since the work of a repository left a commit.
 - Say which steps a change needs: those that read a file that changed.
 - Write the needed steps as one machine of the `machine` library: a step and the steps that need it one after the other, steps with no order between them side by side.
@@ -27,6 +28,7 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 - Install anything, or keep a record of what passed.
 - Start the command of a step itself: `machine` does.
 - Show what a step writes before the step has ended.
+- Stop a command of several lines at its first line that fails: the shell runs a command as it is written. A list of commands is what stops.
 - Write every order of steps. Two steps with no order between them, where both wait for a third step and one of them alone waits for a fourth, are refused.
 
 ## What it must not know
@@ -54,8 +56,12 @@ run = "! grep --line-number 'teh' notes/*.md"
 files = ["notes/*.md"]
 
 [steps.links]
-# A program and its arguments, run with no shell.
-run = ["test", "-e", "notes/index.md"]
+# Several commands, in one shell: the folder of the first holds for the
+# second, and the first that fails ends the step.
+run = [
+    "cd notes",
+    "test -e index.md",
+]
 # `**` is any characters, folders included.
 files = ["notes/**"]
 
@@ -70,14 +76,14 @@ run = "test -s LICENCE"
 files = ["LICENCE"]
 ```
 
-`cimple machine check.toml everything=true` prints the machine of every step. `spelling` and `links` run at the same time, then `book`, and `licence` beside them:
+`cimple machine check.toml everything=true` prints the machine of every step. `spelling` and `links` run at the same time, then `book`, and `licence` beside them. The two commands of `links` are one command line, where the shell reads each one whole and goes on while they pass:
 
 ```machine
 use std: all
 
 book = $ cat notes/*.md | wc -l
 licence = $ test -s LICENCE
-links = ["test", "-e", "notes/index.md"]
+links = $ eval 'cd notes' && eval 'test -e index.md'
 spelling = $ ! grep --line-number 'teh' notes/*.md
 
 check = all((all(links & spelling), book) & licence)
@@ -110,37 +116,36 @@ notes/intro.md:1:teh first note
 ```rust
 use std::collections::BTreeMap;
 
-use cimple::{End, Run, Step, Steps};
+use cimple::{End, Step, Steps};
 
 fn main() -> Result<(), Vec<String>> {
-    let step = |run: Run, files: &[&str], needs: &[&str]| Step {
-        run,
-        files: files.iter().map(|one| one.to_string()).collect(),
-        needs: needs.iter().map(|one| one.to_string()).collect(),
+    let texts = |texts: &[&str]| -> Vec<String> { texts.iter().map(|one| one.to_string()).collect() };
+    let step = |run: &[&str], files: &[&str], needs: &[&str]| Step {
+        run: texts(run),
+        files: texts(files),
+        needs: texts(needs),
     };
-    let line = |line: &str| Run::Line(line.to_owned());
-    let links = ["test", "-e", "notes/index.md"].map(str::to_owned);
     // Steps, described in code. What is wrong with them is said all at once.
     let steps = Steps::new(BTreeMap::from([
         (
             "spelling".to_owned(),
-            step(line("! grep --line-number 'teh' notes/*.md"), &["notes/*.md"], &[]),
+            step(&["! grep --line-number 'teh' notes/*.md"], &["notes/*.md"], &[]),
         ),
         (
             "links".to_owned(),
-            step(Run::Arguments(links.to_vec()), &["notes/**"], &[]),
+            step(&["cd notes", "test -e index.md"], &["notes/**"], &[]),
         ),
         (
             "book".to_owned(),
             step(
-                line("cat notes/*.md | wc -l"),
+                &["cat notes/*.md | wc -l"],
                 &["notes/**", "cover.txt"],
                 &["spelling", "links"],
             ),
         ),
         (
             "licence".to_owned(),
-            step(line("test -s LICENCE"), &["LICENCE"], &[]),
+            step(&["test -s LICENCE"], &["LICENCE"], &[]),
         ),
     ]))?;
 
