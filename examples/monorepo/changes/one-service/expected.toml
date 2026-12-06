@@ -1,0 +1,10 @@
+about = "One service changed. Its steps run, with the step that spans both, and nothing of the other service does."
+status = 0
+
+[ends]
+api-build = "passed"
+api-tests = "passed"
+end-to-end = "passed"
+shared-tests = "not needed"
+web-build = "not needed"
+web-tests = "not needed"

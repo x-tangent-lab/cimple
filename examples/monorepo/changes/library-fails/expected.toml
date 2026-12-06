@@ -1,0 +1,10 @@
+about = "The library changed, which every step reads, and its tests fail: nothing of either service starts."
+status = 1
+
+[ends]
+api-build = "blocked"
+api-tests = "blocked"
+end-to-end = "blocked"
+shared-tests = "failed"
+web-build = "blocked"
+web-tests = "blocked"

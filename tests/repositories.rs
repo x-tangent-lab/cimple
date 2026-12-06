@@ -212,14 +212,17 @@ struct Expected {
     chain: Option<Vec<String>>,
     /// The status that the command ends with.
     status: i32,
+    /// What the command says when it cannot do what it is asked.
+    refusal: Option<String>,
     /// How each step ends.
     ends: BTreeMap<String, String>,
 }
 
 /// Every change of every example ends as the example says: the status of
-/// the command, and how each step ended. Each runs in a repository of its
-/// own, which holds the example with the change committed over it, and what
-/// the command says is shown under the name of the change.
+/// the command, how each step ended, and what it says when it cannot do
+/// what it is asked, which is nothing otherwise. Each runs in a repository
+/// of its own, which holds the example with the change committed over it,
+/// and what the command says is shown under the name of the change.
 #[test]
 fn the_examples_end_as_they_say() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
@@ -261,9 +264,12 @@ fn the_examples_end_as_they_say() {
                     Some((step.to_owned(), end.trim().to_owned()))
                 });
             let ends: BTreeMap<String, String> = ends.collect();
-            if status != Some(expected.status) || ends != expected.ends {
+            let refusal = expected
+                .refusal
+                .map_or_else(String::new, |refusal| format!("cimple: {refusal}\n"));
+            if status != Some(expected.status) || ends != expected.ends || errors != refusal {
                 wrong.push(format!(
-                    "{example}: {change} must end with {} and {:?}",
+                    "{example}: {change} must end with {}, {:?} and {refusal:?}",
                     expected.status, expected.ends
                 ));
             }
