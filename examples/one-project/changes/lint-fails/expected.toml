@@ -1,0 +1,9 @@
+about = "The library changed, and the lints fail: the three steps that wait for them never start."
+status = 1
+
+[ends]
+docs = "blocked"
+format = "passed"
+lints = "failed"
+package = "blocked"
+tests = "blocked"
