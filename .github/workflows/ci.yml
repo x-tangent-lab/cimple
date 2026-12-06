@@ -44,3 +44,6 @@ jobs:
 
       - name: Run the tests
         run: cargo test --locked
+
+      - name: Show what cimple says for each change of the examples
+        run: cargo test --locked --test repositories the_examples -- --nocapture

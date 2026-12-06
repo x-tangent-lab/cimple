@@ -1,9 +1,13 @@
-//! The tests that need a git repository: what git says changed, and the
-//! examples of the README, run with the command.
+//! The tests that need a git repository: what git says changed, the
+//! examples of the README, and the mock repositories of `examples/`, run
+//! with the command.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use serde::Deserialize;
 
 /// A new repository, in the folder that tests keep under this name.
 fn repository(name: &str) -> PathBuf {
@@ -48,6 +52,29 @@ fn write(folder: &Path, files: &[(&str, &str)]) {
         fs::create_dir_all(file.parent().expect("a file is in a folder")).expect("is made");
         fs::write(file, text).expect("the file is written");
     }
+}
+
+/// Copies what a folder holds into another, over what is there.
+fn copy(from: &Path, to: &Path) {
+    for (name, held) in held(from) {
+        if held.is_dir() {
+            copy(&held, &to.join(name));
+        } else {
+            fs::create_dir_all(to).expect("the folder is made");
+            fs::copy(&held, to.join(name)).expect("the file is copied");
+        }
+    }
+}
+
+/// What a folder holds, by name, in the order of the names.
+fn held(folder: &Path) -> BTreeMap<String, PathBuf> {
+    let held = fs::read_dir(folder)
+        .expect("the folder is read")
+        .map(|one| {
+            let one = one.expect("the folder is read");
+            (one.file_name().to_string_lossy().into_owned(), one.path())
+        });
+    held.collect()
 }
 
 /// Commits everything that a folder holds, and gives the commit.
@@ -172,4 +199,75 @@ fn the_readme_shows_what_the_command_does() {
         parts(&String::from_utf8_lossy(&run.stdout)),
         parts(&block("text"))
     );
+}
+
+/// What a change to an example must give.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    /// What the change is about.
+    about: String,
+    /// What follows the description in the chain, in place of `base` and
+    /// the commit before the change.
+    chain: Option<Vec<String>>,
+    /// The status that the command ends with.
+    status: i32,
+    /// How each step ends.
+    ends: BTreeMap<String, String>,
+}
+
+/// Every change of every example ends as the example says: the status of
+/// the command, and how each step ended. Each runs in a repository of its
+/// own, which holds the example with the change committed over it, and what
+/// the command says is shown under the name of the change.
+#[test]
+fn the_examples_end_as_they_say() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut wrong = Vec::new();
+    for (example, folder) in held(&examples) {
+        if !folder.is_dir() {
+            continue;
+        }
+        for (change, changed) in held(&folder.join("changes")) {
+            let expected: Expected =
+                clic::described([changed.join("expected.toml")]).expect("is read");
+            let repository = repository(&format!("{example}-{change}"));
+            copy(&folder.join("repository"), &repository);
+            let base = commit(&repository);
+            if changed.join("files").is_dir() {
+                copy(&changed.join("files"), &repository);
+                commit(&repository);
+            }
+            let chain = expected
+                .chain
+                .unwrap_or_else(|| vec![format!("base={base}")]);
+            let mut asked = vec!["run", "cimple.toml"];
+            asked.extend(chain.iter().map(String::as_str));
+            let run = cimple(&repository, &asked);
+            let said = String::from_utf8_lossy(&run.stdout);
+            let errors = String::from_utf8_lossy(&run.stderr);
+            let status = run.status.code();
+            println!("=== {example}: {change}\n{}\n", expected.about);
+            println!("$ cimple {}\n{said}{errors}", asked.join(" "));
+            let ended = status.map_or("a signal".to_owned(), |status| format!("status {status}"));
+            println!("=== ended with {ended}\n");
+
+            let ends = said.split_once("==> how each step ended:\n");
+            let ends = ends
+                .map_or("", |(_, ends)| ends)
+                .lines()
+                .filter_map(|line| {
+                    let (step, end) = line.trim().split_once(' ')?;
+                    Some((step.to_owned(), end.trim().to_owned()))
+                });
+            let ends: BTreeMap<String, String> = ends.collect();
+            if status != Some(expected.status) || ends != expected.ends {
+                wrong.push(format!(
+                    "{example}: {change} must end with {} and {:?}",
+                    expected.status, expected.ends
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
