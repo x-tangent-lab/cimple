@@ -6,7 +6,7 @@ These are the owner's rules. They come before any preference of yours.
 
 - Every piece of logic, every definition and every statement in a document lives in exactly one place: the right one. Never duplicate. When something is needed twice, it moves to a shared place, or one side depends on the other.
 - No dead code: no prototypes, reference copies, commented-out code or unused paths.
-- The spec of the tool is one page, outside the repository: [CI layer: the spec, in discussion](https://claude.ai/artifact/6k1tN2RCA7QGhcjaPpFtWD). The repository holds no copy of it. What the tool does changes there first.
+- The spec of the tool is `SPEC.md`: what it does, what was decided and by whom, what is not built and what is open. A change to what the tool does changes it too, in the same pull request.
 
 ## A library and a command, with a scope
 
