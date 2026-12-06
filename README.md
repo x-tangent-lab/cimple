@@ -25,7 +25,7 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 
 - Know a language or a host: it reads no variable of a host, and prints no mark of one.
 - Install anything, or keep a record of what passed.
-- Start a program itself: `machine` does.
+- Start the command of a step itself: `machine` does.
 - Show what a step writes before the step has ended.
 - Write every order of steps. Two steps with no order between them, where both wait for a third step and one of them alone waits for a fourth, are refused.
 
