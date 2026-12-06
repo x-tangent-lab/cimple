@@ -19,42 +19,35 @@ const KEPT: [&str; 4] = ["all", "use", "as", "type"];
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
-    /// Its command.
-    pub run: Run,
+    /// Its commands, each a command line for the shell: one, or a list.
+    /// They run in order in one shell, and the first that fails ends the
+    /// step.
+    #[serde(deserialize_with = "several")]
+    pub run: Vec<String>,
     /// The patterns of the files that it reads, each from the root of the
     /// repository. `**` says every file.
     pub files: Vec<String>,
     /// The steps that must pass before it starts, by name.
-    #[serde(default, deserialize_with = "names")]
+    #[serde(default, deserialize_with = "several")]
     pub needs: Vec<String>,
 }
 
-/// The command of a step.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub enum Run {
-    /// A command line, given to the shell.
-    Line(String),
-    /// A program and its arguments, run with no shell.
-    Arguments(Vec<String>),
-}
-
-/// Reads one name, or a list of names.
-fn names<'de, D: Deserializer<'de>>(data: D) -> Result<Vec<String>, D::Error> {
+/// Reads one text, or a list of texts.
+fn several<'de, D: Deserializer<'de>>(data: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Names {
+    enum Several {
         One(String),
-        Several(Vec<String>),
+        List(Vec<String>),
     }
-    Ok(match Names::deserialize(data)? {
-        Names::One(name) => vec![name],
-        Names::Several(names) => names,
+    Ok(match Several::deserialize(data)? {
+        Several::One(one) => vec![one],
+        Several::List(list) => list,
     })
 }
 
 /// The steps of a description, read and found sound: each has a name that a
-/// machine can hold, a command, and needs that name other steps, with no
+/// machine can hold, commands, and needs that name other steps, with no
 /// loop and nothing that a machine cannot say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Steps {
@@ -131,12 +124,11 @@ fn refused(name: &str, step: &Step, steps: &BTreeMap<String, Step>) -> Vec<Strin
             "`{name}` is not a name for a step: the machine of the steps keeps it"
         ));
     }
-    let empty = match &step.run {
-        Run::Line(line) => line.trim().is_empty(),
-        Run::Arguments(arguments) => arguments.first().is_none_or(String::is_empty),
-    };
-    if empty {
+    if step.run.is_empty() {
         wrong.push(format!("`{name}` has no command"));
+    }
+    if step.run.iter().any(|command| command.trim().is_empty()) {
+        wrong.push(format!("`{name}` has an empty command"));
     }
     for pattern in &step.files {
         if pattern.is_empty() || pattern.starts_with('/') {

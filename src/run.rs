@@ -106,13 +106,14 @@ mod tests {
     use std::process::Command;
     use std::sync::Mutex;
 
-    use crate::steps::{Run, Step, Steps};
+    use crate::steps::{Step, Steps};
     use crate::{End, Told};
 
-    /// What the one step of a description writes as output, when it runs.
-    fn written(run: Run) -> String {
+    /// How the one step of a description ends when it runs, with its status
+    /// when it fails, and what it writes as output.
+    fn ran(run: &[&str]) -> (End, Option<i64>, String) {
         let step = Step {
-            run,
+            run: run.iter().map(|&command| command.to_owned()).collect(),
             files: Vec::new(),
             needs: Vec::new(),
         };
@@ -121,14 +122,23 @@ mod tests {
             .machine(["one"])
             .expect("is written")
             .expect("holds a step");
-        let output = Mutex::new(String::new());
+        let ended = Mutex::new(None);
         let ends = made.run(|told| {
-            if let Told::Ended { output: wrote, .. } = told {
-                *output.lock().expect("is whole") = wrote.to_owned();
+            if let Told::Ended {
+                end,
+                status,
+                output,
+                ..
+            } = told
+            {
+                *ended.lock().expect("is whole") = Some((end, status, output.to_owned()));
             }
         });
-        assert_eq!(ends, Ok(BTreeMap::from([("one".to_owned(), End::Passed)])));
-        output.into_inner().expect("is whole")
+        assert!(ends.is_ok());
+        ended
+            .into_inner()
+            .expect("is whole")
+            .expect("the step ended")
     }
 
     /// What a program writes as output, without its last line break.
@@ -138,7 +148,7 @@ mod tests {
         output.strip_suffix('\n').unwrap_or(&output).to_owned()
     }
 
-    /// A command reaches its program as the description wrote it, whatever
+    /// A command reaches the shell as the description wrote it, whatever
     /// the machine language reads in a special way: braces, quotes,
     /// backslashes, line breaks, tabs, and what starts a comment.
     #[test]
@@ -153,12 +163,54 @@ mod tests {
         ];
         for line in lines {
             let expected = output(Command::new("/bin/sh").args(["-c", line]));
-            assert_eq!(written(Run::Line(line.to_owned())), expected, "{line}");
+            assert_eq!(ran(&[line]), (End::Passed, None, expected), "{line}");
         }
-        let arguments = ["%s", "{{x}} \"q\" \\ \n tab\t # $HOME", "é"];
-        let expected = output(Command::new("printf").args(arguments));
-        let mut list = vec!["printf".to_owned()];
-        list.extend(arguments.map(str::to_owned));
-        assert_eq!(written(Run::Arguments(list)), expected);
+    }
+
+    /// Several commands run in order in one shell, each read whole and as
+    /// it is written, and the first that fails ends the step with its
+    /// status. A command sees what a command alone sees.
+    #[test]
+    fn several_commands_end_at_the_first_that_fails() {
+        let passed = |output: &str| (End::Passed, None, output.to_owned());
+        let failed = |status: i64, output: &str| (End::Failed, Some(status), output.to_owned());
+        let cases: [(&[&str], _); 8] = [
+            // A folder and a variable hold for the next command.
+            (&["x=1", "cd /", "printf '%s' \"$x $PWD\""], passed("1 /")),
+            // A failure ends the step, and one that `sh -e` would pass over.
+            (&["printf a", "! true", "printf b"], failed(1, "a")),
+            (&["printf a", "exit 3", "printf b"], failed(3, "a")),
+            (&["printf a", "false", "printf b"], failed(1, "a")),
+            // A command that fails inside and ends well goes on.
+            (&["false || true", "printf ok"], passed("ok")),
+            // A command of several lines, and one that ends in a comment.
+            (
+                &[
+                    "printf 'one\\n'\nprintf 'two\\n'",
+                    "printf three # && exit 1",
+                    "printf !",
+                ],
+                passed("one\ntwo\nthree!"),
+            ),
+            // What the machine language and the shell read in a special way.
+            (
+                &[
+                    "printf '%s' '{{x}}' \"it's\" 'a\\b'",
+                    "printf '%s' \" {{{{y}}}} \\\"q\\\"\"",
+                ],
+                passed("{{x}}it'sa\\b {{{{y}}}} \"q\""),
+            ),
+            // No argument, and no variable of the layer.
+            (
+                &["true", "printf '%s' \"$# $0 ${1-none}\""],
+                passed("0 /bin/sh none"),
+            ),
+        ];
+        for (run, expected) in cases {
+            assert_eq!(ran(run), expected, "{run:?}");
+        }
+        // A command is read alone: two halves do not make one.
+        let (end, _, output) = ran(&["printf a", "printf \"b", "printf c\""]);
+        assert_eq!((end, output.as_str()), (End::Failed, "a"));
     }
 }
