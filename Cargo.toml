@@ -1,0 +1,18 @@
+[package]
+name = "cimple"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs."
+
+# The crate is alone in its repository.
+[workspace]
+
+# The one place for the version of each dependency.
+[workspace.dependencies]
+machine = { git = "ssh://git@github.com/x-tangent-lab/lane.git", rev = "74ff0a56817a0d29e19f924588f4d4bb6ac7cc0a", default-features = false }
+serde = "1.0.229"
+
+[dependencies]
+machine = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
