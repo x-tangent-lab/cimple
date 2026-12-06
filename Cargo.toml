@@ -10,9 +10,27 @@ description = "Run the steps that a change needs: a list of steps, each with a c
 
 # The one place for the version of each dependency.
 [workspace.dependencies]
+clic = { git = "ssh://git@github.com/x-tangent-lab/clic.git", tag = "v0.1.0", default-features = false }
 machine = { git = "ssh://git@github.com/x-tangent-lab/lane.git", rev = "74ff0a56817a0d29e19f924588f4d4bb6ac7cc0a", default-features = false }
 serde = "1.0.229"
 
+[features]
+default = ["command"]
+# The `cimple` command, which does what its chain of files and operations
+# describes.
+command = ["dep:clic"]
+
+[[bin]]
+name = "cimple"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "repositories"
+required-features = ["command"]
+
 [dependencies]
+clic = { workspace = true, features = ["chain"], optional = true }
 machine = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
