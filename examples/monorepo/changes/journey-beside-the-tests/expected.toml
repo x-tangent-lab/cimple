@@ -1,0 +1,5 @@
+about = "The description changed to what one would write first: the step that spans both services needs the build of each, and runs beside their tests. This is the one order of steps that cimple refuses, whatever changed."
+status = 125
+refusal = "`end-to-end` waits for `web-build` and `api-build`, and `api-tests` waits for `api-build` and not for `web-build`: steps one after the other and side by side cannot say this"
+
+[ends]

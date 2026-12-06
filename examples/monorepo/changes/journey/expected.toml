@@ -1,0 +1,10 @@
+about = "The journey changed, which the step that spans both services alone reads. It needs the tests of each, which are not needed, and runs."
+status = 0
+
+[ends]
+api-build = "not needed"
+api-tests = "not needed"
+end-to-end = "passed"
+shared-tests = "not needed"
+web-build = "not needed"
+web-tests = "not needed"

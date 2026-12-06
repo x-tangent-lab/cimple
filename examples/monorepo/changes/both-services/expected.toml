@@ -1,0 +1,10 @@
+about = "Both services changed, and one does not build. The steps of the other run to their end, and the step that spans both never starts."
+status = 1
+
+[ends]
+api-build = "failed"
+api-tests = "blocked"
+end-to-end = "blocked"
+shared-tests = "not needed"
+web-build = "passed"
+web-tests = "passed"
