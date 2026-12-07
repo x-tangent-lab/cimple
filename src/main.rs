@@ -1,32 +1,40 @@
-//! The `cimple` command: reads steps from its chain of files and
-//! operations, asks git what changed since a commit, and runs the steps
-//! that the change needs, or prints the machine that it would run. It says
-//! what it will do before it runs anything, each step as it starts and as
-//! it ends, and how each step ended once all is done.
+//! The `cimple` command: reads steps from configuration files and CLI
+//! options, asks git what changed since a commit, and runs the steps that
+//! the change needs, or prints the machine that it would run. It says what
+//! it will do before it runs anything, each step as it starts and as it
+//! ends, and how each step ended once all is done.
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cimple::{End, Step, Steps, Told};
-use serde::Deserialize;
+use cimple::{Cancel, End, Step, Steps, Told};
+use clic::{Clic, Outcome, ParseOptions, Serde};
 
-/// What the command reads.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Described {
+/// Run the steps that a change needs.
+#[derive(Clic)]
+#[clic(name = "cimple", version, no_env, overrides = "both")]
+struct Cli {
     /// The steps, by name.
-    #[serde(default)]
-    steps: BTreeMap<String, Step>,
+    #[clic(default)]
+    steps: BTreeMap<String, Serde<Step>>,
     /// The commit to compare with.
     base: Option<String>,
-    /// Whether every step is needed, whatever changed.
-    #[serde(default)]
+    /// Every step is needed, whatever changed.
     everything: bool,
+    #[clic(subcommand)]
+    command: Command,
+}
+
+#[derive(Clic)]
+enum Command {
+    /// Say what changed and which steps are needed, run them, and say how each ended.
+    Run,
+    /// Print the machine that a run would run.
+    Machine,
 }
 
 /// Prints a line. A reader that has left misses it, and the run goes on.
@@ -46,39 +54,78 @@ enum Change {
 }
 
 fn main() -> ExitCode {
-    let chain = clic::chain("cimple", &["run", "machine"], env::args_os().skip(1));
-    let status = chain
-        .map_err(|usage| vec![usage])
-        .and_then(|(verb, chain)| act(verb, &chain));
-    ExitCode::from(status.unwrap_or_else(|wrong| {
-        for one in wrong {
-            eprintln!("cimple: {one}");
+    let parsed = Cli::parse_with(
+        env::args_os().skip(1),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::default(),
+    );
+    match parsed {
+        Ok(Outcome::Exit { stdout, code }) => {
+            let _ = io::stdout().write_all(stdout.as_bytes());
+            ExitCode::from(code)
         }
-        clic::FAILED
-    }))
+        Ok(Outcome::Run(parsed)) => {
+            let steps = parsed
+                .value
+                .steps
+                .into_iter()
+                .map(|(name, step)| (name, step.into_inner()))
+                .collect();
+            let status = act(
+                parsed.value.command,
+                steps,
+                parsed.value.base,
+                parsed.value.everything,
+                &parsed.files,
+            );
+            ExitCode::from(status.unwrap_or_else(|wrong| {
+                for one in wrong {
+                    eprintln!("cimple: {one}");
+                }
+                clic::exit::FAILED
+            }))
+        }
+        Err(error) => {
+            for issue in error.issues() {
+                eprintln!("cimple: {issue}");
+            }
+            ExitCode::from(clic::exit::FAILED)
+        }
+    }
 }
 
-/// Does what a verb asks with the description of a chain, in the repository
+/// Does what a command asks with the parsed description, in the repository
 /// that holds the folder of the command, and gives the status to end with:
-/// 1 when a step failed, and 0 otherwise.
-fn act(verb: &str, chain: &[OsString]) -> Result<u8, Vec<String>> {
+/// 0 when no step failed, 1 when one did, or 128 + signal when stopped.
+fn act(
+    command: Command,
+    steps: BTreeMap<String, Step>,
+    base: Option<String>,
+    everything: bool,
+    config_files: &[PathBuf],
+) -> Result<u8, Vec<String>> {
     let one = |wrong: String| vec![wrong];
-    let described: Described = clic::described(chain).map_err(one)?;
-    let steps = Steps::new(described.steps)?;
+    let steps = Steps::new(steps)?;
     let root = cimple::root(Path::new(".")).map_err(one)?;
-    // The files of the description, as git names them, found before the
-    // command moves to the root, where every command of a step starts.
-    let files = clic::files(chain).into_iter().filter_map(|file| {
-        let file = fs::canonicalize(file).ok()?;
-        Some(file.strip_prefix(&root).ok()?.to_str()?.to_owned())
-    });
-    let files: Vec<String> = files.collect();
-    env::set_current_dir(&root).map_err(|error| one(format!("{}: {error}", root.display())))?;
+    let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    // The files of the description, as git names them from the repository root.
+    let files: Vec<String> = config_files
+        .iter()
+        .filter_map(|file| {
+            let file = fs::canonicalize(file).ok()?;
+            Some(
+                file.strip_prefix(&canonical_root)
+                    .ok()?
+                    .to_str()?
+                    .to_owned(),
+            )
+        })
+        .collect();
 
-    let change = if described.everything {
+    let change = if everything {
         Change::Every("`everything` is set".to_owned())
     } else {
-        let base = described.base.ok_or_else(|| {
+        let base = base.ok_or_else(|| {
             one("`base` gives no commit to compare with, and `everything` is not set".to_owned())
         })?;
         match cimple::changed(&root, &base).map_err(one)? {
@@ -99,14 +146,14 @@ fn act(verb: &str, chain: &[OsString]) -> Result<u8, Vec<String>> {
         Change::Files(..) => needed.keys().copied().collect(),
     };
     let made = steps.machine(names)?;
-    if verb == "machine" {
+    if matches!(command, Command::Machine) {
         match &made {
             Some(made) => {
                 let _ = write!(io::stdout(), "{}", made.text);
             }
             None => eprintln!("cimple: no step is needed, so there is no machine"),
         }
-        return Ok(0);
+        return Ok(clic::exit::OK);
     }
 
     match &change {
@@ -132,7 +179,15 @@ fn act(verb: &str, chain: &[OsString]) -> Result<u8, Vec<String>> {
         }
     }
     let ends = match &made {
-        Some(made) => made.run(told).map_err(one)?,
+        Some(made) => {
+            let cancel = Cancel::new();
+            let guard = signals::Guard::install(cancel.clone());
+            let ran = made.run_in(Some(&root), Some(&cancel), told);
+            if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
+                return Ok(clic::exit::signaled(sig));
+            }
+            ran.map_err(one)?
+        }
         None => {
             say!("==> no step is needed: nothing is to run");
             BTreeMap::new()
@@ -154,7 +209,11 @@ fn act(verb: &str, chain: &[OsString]) -> Result<u8, Vec<String>> {
         };
         say!("    {name:width$}  {end}");
     }
-    Ok(u8::from(ends.values().any(|end| *end == End::Failed)))
+    Ok(if ends.values().any(|end| *end == End::Failed) {
+        clic::exit::ERROR
+    } else {
+        clic::exit::OK
+    })
 }
 
 /// Says what a run tells: a step that starts, and a step that ended, with
@@ -179,6 +238,122 @@ fn told(told: Told) {
                     say!("{wrote}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    use cimple::Cancel;
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+
+    static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+    static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+
+    extern "C" fn handle(sig: i32) {
+        CAUGHT.store(sig, Ordering::SeqCst);
+        let fd = WRITE_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            let byte = sig as u8;
+            // SAFETY: POSIX `write` on a pipe descriptor is async-signal-safe.
+            unsafe {
+                write(fd, (&byte as *const u8).cast::<c_void>(), 1);
+            }
+        }
+    }
+
+    pub struct Guard {
+        write_fd: i32,
+        watcher: Option<JoinHandle<()>>,
+    }
+
+    impl Guard {
+        pub fn install(cancel: Cancel) -> Option<Guard> {
+            let mut fds = [-1i32; 2];
+            if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            CAUGHT.store(0, Ordering::SeqCst);
+            WRITE_FD.store(write_fd, Ordering::SeqCst);
+            unsafe {
+                signal(SIGINT, handle as *const () as usize);
+                signal(SIGTERM, handle as *const () as usize);
+            }
+            let watcher = thread::spawn(move || {
+                let mut byte = 0u8;
+                loop {
+                    let n = unsafe { read(read_fd, (&mut byte as *mut u8).cast::<c_void>(), 1) };
+                    if n >= 0 {
+                        break;
+                    }
+                }
+                unsafe {
+                    close(read_fd);
+                }
+                if byte != 0 {
+                    cancel.cancel();
+                }
+            });
+            Some(Guard {
+                write_fd,
+                watcher: Some(watcher),
+            })
+        }
+
+        pub fn caught(&self) -> Option<i32> {
+            let sig = CAUGHT.load(Ordering::SeqCst);
+            (sig > 0).then_some(sig)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                signal(SIGINT, SIG_DFL);
+                signal(SIGTERM, SIG_DFL);
+            }
+            WRITE_FD.store(-1, Ordering::SeqCst);
+            let zero = 0u8;
+            unsafe {
+                write(self.write_fd, (&zero as *const u8).cast::<c_void>(), 1);
+                close(self.write_fd);
+            }
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    use cimple::Cancel;
+
+    pub struct Guard;
+
+    impl Guard {
+        pub fn install(_cancel: Cancel) -> Option<Guard> {
+            Some(Guard)
+        }
+
+        pub fn caught(&self) -> Option<i32> {
+            None
         }
     }
 }

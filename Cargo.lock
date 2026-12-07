@@ -13,12 +13,18 @@ dependencies = [
 
 [[package]]
 name = "clic"
-version = "0.1.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v0.1.0#a8bf316577cc141fcfcf88d92bf54e927621d9fd"
+version = "1.0.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.0.0#74bdc767c79935ab2416d467678e48f9c6a8a485"
 dependencies = [
+ "clic-derive",
  "serde",
  "toml",
 ]
+
+[[package]]
+name = "clic-derive"
+version = "1.0.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.0.0#74bdc767c79935ab2416d467678e48f9c6a8a485"
 
 [[package]]
 name = "equivalent"
@@ -66,8 +72,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "machine"
-version = "0.1.0"
-source = "git+ssh://git@github.com/x-tangent-lab/lane.git?rev=74ff0a56817a0d29e19f924588f4d4bb6ac7cc0a#74ff0a56817a0d29e19f924588f4d4bb6ac7cc0a"
+version = "0.2.0"
+source = "git+ssh://git@github.com/x-tangent-lab/machine.git?tag=v0.2.0#88800579727af74de02466a14be5d9cde73567d0"
 dependencies = [
  "humantime-serde",
  "serde",
@@ -130,9 +136,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

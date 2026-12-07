@@ -2,18 +2,18 @@
 
 Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs.
 
-This describes cimple as it is on `main` on 5 December 2026. It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
+This describes cimple as it is on `main` on 6 December 2026. It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
 
 ## Scope
 
 - It reads steps. Each has a name, a command or a list of commands, patterns for the files that it reads, and the names of the steps that it needs.
 - It asks git which files changed since the work of a repository left a commit.
 - It decides which steps a change needs: those that read a file that changed.
-- It writes the needed steps as one machine of the `machine` library, and that library runs it. What `machine` does with steps one after the other and side by side is the whole of the order: nothing else decides what runs or what is blocked.
+- It writes the needed steps as one static dependency graph in the `machine` library, and that library runs it. What `machine` does with parallel branches and `<` dependencies is the whole of the order: nothing else decides what runs or what is blocked.
 - It adds what `machine` does not know: which steps a change needs, and how each step ended.
 - It says what it will do before anything runs, each step as it starts and as it ends, and how every step ended.
-- The command `cimple` does all this from a chain of TOML files and operations, which the `clic` library reads.
-- It knows no language and no host: it reads no variable of a host, and prints no mark of one.
+- The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which `clic` (`v1.0.0`) reads.
+- It knows no language and no host: it reads no environment variable (`#[clic(no_env)]`), and prints no mark of a host.
 - It installs nothing, and keeps no record of what passed.
 - It starts no command of a step itself: `machine` does. It starts git.
 - It must not know any project that uses it.
@@ -22,7 +22,7 @@ This describes cimple as it is on `main` on 5 December 2026. It stands alone: wh
 
 ### A description
 
-A description is a chain of TOML files and operations. The files are merged in their order, and an operation `key=value` sets one value.
+A description comes from zero or more configuration files (`-c` / `--config <file>`, TOML or JSON, merged in order) and CLI flags (`--base`, `--everything`, `--steps.<name>...`, `--unset`) or bare `key=value` overrides (`overrides = "both"`). No environment variable is read.
 
 | Key | Type | When it is left out | What it says |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ A description is a chain of TOML files and operations. The files are merged in t
 | `everything` | `true` or `false` | `false` | Every step is needed, whatever changed. |
 
 - A key that is none of these is an error.
-- Steps are named tables, never a list of tables, so that a second file of the chain changes one step by its name.
+- Steps are named tables, never a list of tables, so that a second config file or CLI override changes one step by its name.
 - A description with no step is refused.
 - A step's name is a lowercase letter, then lowercase letters, digits and `-`.
 - Five names are refused, because the machine that is made keeps them: `check`, the name of the whole, `all`, and the words `use`, `as` and `type` of the machine language.
@@ -42,8 +42,8 @@ A description is a chain of TOML files and operations. The files are merged in t
 - A list of files may be empty. Such a step is needed only when every step is.
 - `needs` names steps of the description. A name that no step has is refused.
 - A step that needs itself, directly or through others, is refused.
-- One order of steps is refused: see "The order between steps".
-- What is wrong with each step is said all at once, one sentence for each thing. A step that needs itself, then the refused order, are looked for once every step is sound on its own.
+- Every acyclic dependency graph is accepted.
+- What is wrong with each step is said all at once, one sentence for each thing. Cycles are checked once every step is sound on its own.
 
 One example, used below:
 
@@ -78,7 +78,7 @@ files = ["**"]
 needs = "tests"
 ```
 
-It is run as `cimple run check.toml base=origin/main`.
+It is run as `cimple run -c check.toml --base origin/main` (or `cimple run -c check.toml base=origin/main`).
 
 ### Patterns
 
@@ -102,7 +102,7 @@ It is run as `cimple run check.toml base=origin/main`.
 ### Which steps are needed
 
 - A step is needed when a file that changed matches one of its patterns.
-- Every step is needed when a file of the description changed: one of the TOML files of the chain.
+- Every step is needed when a configuration file of the description (`-c` / `--config`) changed.
 - Every step is needed when git cannot say what changed, and with `everything`.
 - Whether a step is needed never hangs on another step. A change to the files of `lints` alone does not make `tests` needed.
 - A step that is not needed does not run, and blocks nothing. The steps that need it wait, in its place, for the steps that it needs.
@@ -123,24 +123,18 @@ With the description above, as the command says it:
 - Steps with no order between them run at the same time. Nothing limits how many.
 - A step that fails blocks the steps that wait for it, and no other step.
 - A step in the middle that is not needed keeps the order around it. Suppose that `tests` needs `lints`, and that `lints` needs `format`: when `lints` is not needed and `format` fails, `tests` is blocked. So what a failure blocks is the same for every change.
-- The order is written with two things, which is all a machine has: steps one after the other, and steps side by side.
-- One order cannot be written that way: two steps with no order between them, where both wait for a third step, and one of them alone waits for a fourth. In a monorepo, `end-to-end` needs `api-build` and `web-build`, and `api-tests` needs `api-build` alone.
-- The reason: a machine runs a step where it is written. `api-build` would be written before two steps that are otherwise side by side, so in two places, and it would run twice. A check runs a step once.
-- Such a description is refused when it is read, whatever changed, and the four steps are named: "`end-to-end` waits for `web-build` and `api-build`, and `api-tests` waits for `api-build` and not for `web-build`: steps one after the other and side by side cannot say this".
-- A need more brings it back within what can be written. `examples/monorepo` has `end-to-end` need the tests of each service, and one of its changes shows the refusal.
-- No other order is refused: this is tested for every way that four and five steps can need each other.
-- The steps are judged whole when they are read, so a description is refused for every change, or for none. Once it is accepted, the machine of any of its steps can be written: this is tested for four steps, and reasoned beyond, since taking steps away from an order adds nothing to it.
+- Every acyclic order of steps is accepted, including non-series-parallel DAGs (such as `end-to-end` needing `api-build` and `web-build` while `api-tests` needs `api-build` alone and runs beside `end-to-end`, shown in `examples/monorepo`).
+- The needed steps are ordered by wave (longest dependency path from a root, ties broken by name), and each step carries only its minimal direct dependencies among the needed steps (transitive reduction).
 
 ### The machine that is made
 
-- The needed steps make one machine file, which `cimple machine` prints. The text is the machine: what runs is read from the text that is printed.
+- The needed steps are built directly as a `machine::syntax::Module`, formatted canonically with `machine::format_module` (which `cimple machine` prints), and loaded via `Program::of` and `flatten`.
 - Each needed step is one line: its name, and its command.
-- A step and the steps that wait for it are written one after the other, as `lints, tests`.
-- Steps with no order between them are written side by side, as `all(format & lints)`. The line that brings `all` is there only when something is side by side.
+- When one step alone is needed, `check = <step>`, with no `use std: all`.
+- When two or more steps are needed, `check = all(...)` lists them in wave/topological order joined by `&`, with minimal `< dep` or `< (dep1, dep2)` dependency edges.
 - The whole has the name `check`.
 - A step that is not needed is not written. When no step is needed, no machine is made.
-- When one sequence holds several `all`, or one `all` holds several sequences, each of them is written under a name of its own, `part-1`, `part-2`: the machine language refuses them in place. A sequence written that way is a machine with one state. A name that a step has is passed over.
-- The text is laid out by `machine`, then read and checked by it. What it refuses is an error, shown with the text.
+- Anything that `machine` refuses during formatting, loading, flattening, or checking is an error, shown with the machine text.
 
 The machine of the five steps above, when all are needed:
 
@@ -152,49 +146,27 @@ format = $ cargo fmt --check
 lints = $ cargo clippy --locked --all-targets -- --deny warnings
 package = $ cargo package --locked
 tests = $ eval 'cargo test --locked' && eval 'cargo test --locked --doc'
-
-check = all((lints, all(docs & (tests, package))) & format)
+check = all(format & lints & docs < lints & tests < lints & package < tests)
 ```
 
-When fewer steps are needed, their lines go, and the last line becomes:
+When fewer steps are needed, their lines go, and `check` becomes:
 
-| The change touches | The last line |
+| The change touches | `check` |
 | --- | --- |
-| `src/lib.rs` or `check.toml` | `check = all((lints, all(docs & (tests, package))) & format)` |
-| `Cargo.lock` | `check = lints, all(docs & (tests, package))` |
-| `README.md` | `check = all(docs & (tests, package))` |
+| `src/lib.rs` or `check.toml` | `check = all(format & lints & docs < lints & tests < lints & package < tests)` |
+| `Cargo.lock` | `check = all(lints & docs < lints & tests < lints & package < tests)` |
+| `README.md` | `check = all(docs & tests & package < tests)` |
 | `LICENSE` | `check = package` |
 
-With `package` needing both `tests` and `docs`, the last line of the whole is `check = all((lints, all(docs & tests), package) & format)`.
-
-Two chains side by side, a build and its tests for each of two services, are written as two parts:
-
-```machine
-use std: all
-
-build-api = $ make api
-build-web = $ make web
-test-api = $ make test-api
-test-web = $ make test-web
-
-part-1 -> @ok(...) | @fail(...)
-  run: build-api, test-api
-    @ as END                    -> ^END
-
-part-2 -> @ok(...) | @fail(...)
-  run: build-web, test-web
-    @ as END                    -> ^END
-
-check = all(part-1 & part-2)
-```
+With `package` needing both `tests` and `docs`, `check` becomes `check = all(format & lints & docs < lints & tests < lints & package < (docs, tests))`.
 
 ### A command
 
-- A command is a command line for `/bin/sh`. It starts at the root of the repository, wherever the files of the description are kept.
-- It reaches the shell as the description wrote it. In the machine file, `{{` is written twice, since the machine language reads it, and a command that holds a line break or ends with `\` is written as an argument list for `/bin/sh -c`.
+- A command is a command line for `/bin/sh`. It starts at the root of the repository (passed via `machine::Running.dir` without mutating process working directory), wherever the files of the description are kept.
+- It reaches the shell as the description wrote it. `{{` is doubled to `{{{{` for `machine`, and any command that holds a line break, has leading or trailing whitespace, or ends with `\` is emitted as a `machine` argument list `["/bin/sh", "-c", "..."]` so `$` trimming and line continuations cannot alter it.
 - One command of several lines ends as the shell ends it. It does not stop at a line that fails.
 - A list of commands runs in order in one shell, so a folder or a variable of one command holds for the next. The first command that fails ends the step, with its status. The list ends as its commands joined by `&&` would.
-- A list is written in the machine file as one command line, `eval 'first' && eval 'second'`, with each `'` of a command as `'\''`. So each command is read whole: two halves of a command, in two items, do not make one.
+- A list is written in the machine file as one command line, `eval 'first' && eval 'second'`, with each `'` of a command as `'\''`, and a leading space inside `'...'` when a command starts with `-` (so shells like `bash` do not parse it as an `eval` option while staying portable on `dash`). So each command is read whole: two halves of a command, in two items, do not make one.
 - A command of a list sees what a command alone sees: no argument, and no variable of cimple.
 - A list of one command is that command alone.
 - This is stricter than a shell started with `-e`, which goes on past a failing command that starts with `!`.
@@ -209,6 +181,7 @@ check = all(part-1 & part-2)
 - One thing is told at a time: a step that starts, or a step that ended with what it wrote, whole. Two steps are never mixed.
 - What a step wrote is two texts, its output and its errors, each without its last line break. The order between the two is lost. A command that ends with `2>&1` gives one text, in order.
 - Nothing of what a step writes shows before the step has ended.
+- Stopping `cimple` with `SIGINT` or `SIGTERM` cancels the run via `Cancel`, terminates active child process groups (`SIGTERM`, brief grace, `SIGKILL`), suppresses bogus failure lines for cancelled steps, and exits with `128 + signal`.
 
 ### What the command says
 
@@ -269,54 +242,50 @@ A program that uses the library can:
 - Read steps by name, with `Steps::new`. It gives steps that are sound, or everything that is wrong with them. `Steps::all` gives them back.
 - Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with the files that make it needed.
 - Make the machine of some steps, with `Steps::machine`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
-- Run it, with `Made::run`, in the folder where the program is. It is told each `Told::Started` and each `Told::Ended`, one at a time: the step, its `End`, the status of a command that failed, its output and its errors. It gets back the `End` of each step of the machine: `Passed`, `Failed` or `Blocked`.
+- Run it, with `Made::run` (in the current folder) or `Made::run_in` (in a given working directory, with an optional `Cancel` handle). `tell` (`impl FnMut(Told) + Send`) is told each `Told::Started` and each `Told::Ended`, one at a time: the step, its `End`, the status of a command that failed, its output and its errors. It gets back the `End` of each step of the machine: `Passed`, `Failed` or `Blocked`.
 - Ask git for the root of the repository that holds a folder, with `root`, and for the files that changed since the work left a commit, with `changed`, which gives nothing when git cannot say.
 
 A step that is not needed is a step that is not in the machine. Only the command says "not needed".
 
-The crate has one feature, `command`, which is on by default: it builds the `cimple` command and brings `clic`. Without it, the library depends on `machine` and `serde`.
+The crate has one feature, `command`, which is on by default: it builds the `cimple` command and brings `clic`. Without it, the library depends on `machine` (with feature `run`) and `serde`.
 
 ## The command
 
-- `cimple run`, then the chain, says what it will do, runs the steps that are needed, and says how each ended.
-- `cimple machine`, then the chain, prints the machine that a run would run. It needs `base` or `everything` as a run does, and asks git the same way. When no step is needed, it says so on its standard error and prints nothing.
-- Anything else is refused: `usage: cimple run|machine [<file> | <operation>]...`.
+- `cimple run` says what it will do, runs the steps that are needed, and says how each ended.
+- `cimple machine` prints the machine that a run would run. It needs `base` or `everything` as a run does, and asks git the same way. When no step is needed, it says so on its standard error and prints nothing.
+- Built-in `clic` flags work on the command: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable, TOML or JSON), `--unset <path>`, `--print-config`, `--print-default-config`, and `--completions <bash|zsh|fish>`.
+- Options accept both POSIX flags (`--base main`, `--everything`, `--steps.<name>.run=...`) and bare `key=value` overrides (`base=main`, `everything=true`).
 
-The keys of the chain are those of "A description". The command holds what the library is given, under the same names, and three things of its own, each a few lines over the library: it reads the chain, it moves to the root of the repository before anything runs, and it makes every step needed when a file of the chain changed.
+The keys are those of "A description". The command holds what the library is given, under the same names, plus config-file change detection (making every step needed when a `-c` config file changed) and Unix `SIGINT`/`SIGTERM` cancellation forwarding to `Cancel`.
 
-It ends with one of three codes:
+It ends with one of four classes of codes:
 
-- 0 when no step failed. That is so when no step is needed, and for `cimple machine` when it could make the machine or had none to make.
+- 0 when no step failed, for `cimple machine` when it could make the machine or had none to make, and for built-in meta-actions (`--help`, `--version`, `--print-config`, `--completions`).
 - 1 when a step failed.
-- 125 when it cannot do what it is asked: a chain that it cannot read, steps that are refused, no `base` and no `everything`, a folder that is in no git repository, a git that cannot start, or a machine that `machine` refuses.
+- `128 + signal` (130 for `SIGINT`, 143 for `SIGTERM`) when stopped by a signal.
+- 125 (`clic::exit::FAILED`) when it cannot do what it is asked: bad CLI usage or config files, steps that are refused, no `base` and no `everything`, a folder that is in no git repository, a git that cannot start, or a machine that `machine` refuses.
 
 ## Requirements and limits
 
 - A Unix system, with `git` and `/bin/sh`.
 - The toolchain of `rust-toolchain.toml`, which is 1.100.0.
 - `machine` and `clic` come from private repositories, which the manifest names. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says, so the machine needs a key that reads them.
-- `machine` is named by a commit, since it has no version. `clic` is named by its version `v0.1.0`. The `main` of `clic` has since moved to another design, which cimple does not use. Of `clic`, cimple uses four things: `chain`, `described`, `files` and `FAILED`.
+- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v0.2.0` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v1.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
 - CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
 - cimple has no version. Nothing else uses it.
-- One order of steps is refused: see "The order between steps".
-- Nothing limits how many steps run at once, and no key gives a time limit.
-- Every command goes through a shell. A description cannot say a program and its arguments, run with no shell.
+- Nothing limits how many steps run at once yet, and no key gives a time limit yet (both are now supported in `machine v0.2.0` and planned for Milestone 3).
+- Every command goes through a shell. A description cannot say a program and its arguments, run with no shell yet.
 
-What `machine` does, as it was tried. Each is a fact about the library as it is, and none asks for a change:
+Relevant `machine v0.2.0` contracts that `cimple` relies on:
 
-- `all` takes a list of machines. With one machine alone it is refused: "a can end with @ok(Text, Text), which jobs does not take". So one step alone is written as it is.
-- A line that brings `all` and does not use it is refused: "all is imported and never used".
-- Two `all` in one sequence are refused: "two states would be named `all`". A state is named after what it calls. With a name for each, as `first = all(a & b)`, it is accepted.
-- Two sequences side by side under one `all` are refused, even with a name each: "two states would be named `run/^`". The end of every sequence has the same name. It is accepted when each sequence is the one state of a machine.
-- A step written twice directly under one `all` is refused: "two states would be named `run/b`". Written twice anywhere else, in one sequence or in two parts, it is accepted, and it runs twice.
-- Machines side by side tell each other nothing, as the README of `machine` says. So a step of one side cannot wait for a step of the other, which the refused order would need.
-- `{{NAME}}` in a command line is refused: "{{NAME}} in a command line: use "$NAME", or {{!NAME}} to paste it as shell code". `{{{{` writes `{{`.
-- A command line of a machine file holds no line break. Quoted text has three escapes: `\"`, `\\` and `\n`.
-- A command starts in the folder where the process is. No setting gives it another folder.
-- What a command wrote comes when the command ends, as two texts. Shown as it comes, the lines of several steps are mixed, with no name.
-- The name of the state that runs a step is the name of the step, after a `/` when the step is inside a sequence or an `all`.
-- Stopped by a signal that reaches it alone, the `machine` command ends and leaves its command running. When the signal reaches both, as Ctrl-C does in a terminal, both end. This was tried with the `machine` command, and not with cimple.
+- `all` takes a list of two or more branches (`&`), with optional `< dep` or `< (dep1, dep2)` dependencies referencing earlier branches in topological order; a blocked branch yields `@blocked` without starting, and `all` fails with the root failure. For one step alone, `check = <step>` is emitted without importing `all`.
+- `format_module(&Module)` prints canonical `.machine` text and verifies round-trip parse equivalence.
+- `{{NAME}}` in a command or argument list is interpolated; `{{{{` writes literal `{{`.
+- `$` command lines cannot hold line breaks, strip leading/trailing whitespace, and continue on trailing `\`, so any command with those properties is emitted as `Step::Arguments(["/bin/sh", "-c", ...])`.
+- `Running.dir` runs commands in the given working directory without changing process cwd.
+- `Flat::run_with` + `RunOptions { cancel, .. }` + `ShellOptions { cancel, .. }` isolate each command in its own Unix process group and terminate entire process trees on cancellation.
+- The state name of a one-step machine inside `all(...)` ends with `/<step_name>`.
 
 ## Files
 
@@ -327,7 +296,7 @@ What `machine` does, as it was tried. Each is a fact about the library as it is,
 - `src/lib.rs`: what the library gives.
 - `src/steps.rs`: the steps of a description: what each one says, what is refused when they are read, and which of them a change needs.
 - `src/pattern.rs`: whether the path of a file matches a pattern.
-- `src/order.rs`: the order between steps: which ones each step waits for, and how a set of steps is written with steps one after the other and side by side.
+- `src/order.rs`: the order between steps: cycle detection, transitive closure, wave/topological ordering, and transitive reduction for any subset of steps.
 - `src/made.rs`: the machine that the steps of a change make: its text, as a machine file, and the machine that runs.
 - `src/run.rs`: a run of that machine: what it tells as it goes, and how each step ended.
 - `src/change.rs`: what changed in a repository since a commit, as git says it.
@@ -345,19 +314,20 @@ The README holds the examples that the tests run: a description, the machine tha
 
 The tests check these properties:
 
-- **A machine blocks exactly the steps that wait for a failure.** For every way four steps can need each other, every set of them that a change can need, and every set of those that can fail: the machine is written, the steps that start are exactly those that wait for no failing step, and the machine succeeds when no step that started failed. It runs with no process.
-- **Only one order of steps is refused.** For every way four and five steps can need each other, a description is refused when it holds the order of "The order between steps", and only then. One that is accepted makes a machine of all its steps.
+- **A machine blocks exactly the steps that wait for a failure.** For every way four steps can need each other (all 64 acyclic DAGs, including non-series-parallel ones), every set of them that a change can need, and every set of those that can fail: the machine is written, the steps that start are exactly those that wait for no failing step, and the machine succeeds when no step that started failed. It runs with no process.
+- **Every five-step DAG makes a machine.** All 1,024 acyclic dependency graphs on five steps are accepted and produce a valid flat machine.
 - **A step can have a name that the machine file uses.** Steps named `run`, `jobs`, `std`, `part-1` and `end` make a machine that is accepted, and that runs.
 - **A pattern matches whole paths only.** Twelve patterns, each with paths that match and paths that do not.
-- **A command runs as it is written.** Braces, quotes, backslashes, line breaks, tabs and what starts a comment give what the shell gives for the same line.
-- **Several commands end at the first that fails.** With what each case must give written by hand: a folder and a variable that hold, a failing command in the middle, among them one that a shell with `-e` would pass over, a command that fails inside and ends well, a command of several lines, a comment, what a command sees, and two halves that do not make one command.
+- **A command runs as it is written.** Braces, quotes, backslashes, line breaks, tabs, leading/trailing spaces (including trailing `\ `), and what starts a comment give what the shell gives for the same line.
+- **Several commands end at the first that fails.** With what each case must give written by hand: a folder and a variable that hold, a failing command in the middle, among them one that a shell with `-e` would pass over, a command that fails inside and ends well, a command of several lines, a comment, a command starting with `-`, what a command sees, and two halves that do not make one command.
 - **Git says what changed since the work left a commit.** In a repository made for the test: each of the five things that count, what changed in the base only, what git ignores, a commit that git does not know, a name that git would read as an option, and work that never left the base.
 - **The README shows what the command does.** The machine that the command prints is the one shown, and a run says what is shown and ends with 1.
+- **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
 - **The examples end as they say.** Each of the thirteen changes runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
 CI shows what the command says for each change of the examples, in a step of its own, so that it can be read in the log of a run.
 
-No test covers a stop from outside, a reader that has left, or a run from a folder below the root. The last two were tried by hand.
+No test covers a reader that has left or a run from a folder below the root. Both were tried by hand.
 
 ## Decisions
 
@@ -375,15 +345,16 @@ The owner's, of 5 December 2026 unless a date is given:
 - **A list of commands.** "run should optionally be a list of commands (for readability)".
 - **The spec is this file.** "write the spec to markdown file for cimple like you did before, I'll continue this project with another agent". Before that it was a page outside the repository, which is no longer kept.
 - **One runner for every repository.** On 6 December 2026: "we want only one runner on this machines (called adeptus-mechanicus on github) with many slots so all our repos can use it without being blocked." Until then the repository had a runner of its own, since its build fetches private repositories.
+- **Upgrade to `machine v0.2.0` and `clic v1.0.0`, and approve the phased roadmap.** On 6 December 2026: upgrade to `machine v0.2.0` (in its own repository, with static DAGs, `format_module`, `Running.dir`, `Cancel`/process-group cleanup) and `clic v1.0.0`, and approved separating hard prerequisites (`needs`) from soft fail-fast gates (`after`) in a later milestone.
 
 Not confirmed by the owner. Each is settled from how the common tools work, and says what it follows. Where one goes apart from GitHub Actions, it says so, and why:
 
 | What | The choice | What it follows |
 | --- | --- | --- |
 | The word for "waits for" | `needs`, on a step. | GitHub and GitLab both write `needs`. |
-| A step that needs several steps | `needs` takes one name or a list. | GitHub: `needs` "can be a string or array of strings". Apart from GitHub, which takes any needs that make no loop: one order is refused here, because of how a machine is written. |
+| A step that needs several steps | `needs` takes one name or a list. | GitHub: `needs` "can be a string or array of strings". Every acyclic graph is accepted. |
 | Steps that wait for nothing | They run at the same time. | GitHub: jobs "run in parallel by default". |
-| A step that is not needed | It blocks nothing. `tests` needs `lints`, and a change touches a test file only: `tests` runs. | Apart from GitHub, where "if a job fails or is skipped, all jobs that need it are skipped": a change to a test alone would then never be tested. GitLab has this as `optional: true` on a need, for "a job that sometimes does not exist in the pipeline". |
+| A step that is not needed | Currently blocks nothing (`tests` runs even when `lints` is not needed). Will split into hard `needs` and soft `after` in Milestone 3. | GitLab has soft dependencies as `optional: true`. |
 | A step in the middle that is not needed | The order around it stays. | No tool was followed: so that what a failure blocks is the same for every change. |
 | What is shown | What a step wrote, whole, when the step ends, under its name. | Ninja: "Command output is always buffered." make has it as `--output-sync`, and Turborepo groups the output by task in CI. |
 | Where patterns and commands start | At the root of the repository that is checked, wherever the description is kept. | GitHub: path patterns "start from the repository's root", and the repository's folder is "the default working directory" of steps. |
@@ -393,19 +364,19 @@ Not confirmed by the owner. Each is settled from how the common tools work, and 
 Not confirmed by the owner either:
 
 - **A list no longer means a program and its arguments.** It did until the owner asked that a list be commands, and a list cannot mean both. The owner was told, and did not answer.
-- **The one order that cannot be written is refused**, where it could run one step twice.
 - **A file of the description that changed makes every step needed.**
-- **The command ends with 125** when it cannot do what it is asked, the code that `clic` gives for this.
-- **`machine` is fetched at a commit** from the repository that holds it. Its move to a repository of its own is the owner's, and was not asked for this.
+- **The command ends with 125** when it cannot do what it is asked (`clic::exit::FAILED`), and with `128 + signal` when stopped by `SIGINT` or `SIGTERM`.
 - **An example is a folder** with stand-in commands, and one test runs them all.
 
-The investigation that led here compares about fifty tools, with its sources. It is `specs/ci-investigation.md` in the repository that holds `machine`, and need not be done again.
+The investigation that led here compares about fifty tools, with its sources. It is `specs/ci-investigation.md` in the `lane` repository, and need not be done again.
 
 ## Not built
 
-- `cimple plan`: prints what a run would do, as JSON, and runs nothing.
+- Hard prerequisites (`needs` pulling upstream steps in) vs soft fail-fast gates (`after`), negated patterns (`!pattern`), and named `[files]` sets.
+- Per-step `dir`, `env`, `timeout`, `retries`, and no-shell `exec`.
+- Run-level `jobs` (concurrency limit), `fail_fast`, `stream` (live prefixed lines), `logs` (per-step output folder), and step durations.
+- `cimple plan`: prints what a run would do, as JSON, and runs nothing, plus step subsetting (`only`) for multi-runner fan-out.
 - The key `results`, a path: a file where the end of each step is written, as JSON.
-- The key `logs`, a path: a folder where what each step writes is kept, as `machine` keeps it.
 - cimple as the check of a repository on a host, with what a pull request and a push give, and a way for that repository to get the command.
 - More examples. Two exist.
 
@@ -413,23 +384,16 @@ Left for later, each with why it waits:
 
 | What | Why it waits |
 | --- | --- |
-| The one order of steps that cannot be written | Running the shared step once would need machines side by side to tell each other something, which `machine` does not do. It would take a change in `machine`. |
-| Lines shown as they come while a step runs, with the step's name | `machine` shows lines as they come only mixed, with no name. This would take a change in `machine` too. |
 | A version of cimple that another repository fetches | The owner: "don't worry about managing the version of the tool for now, since nothing else uses it." |
-| A program and its arguments, run with no shell | A list in `run` meant this until a list became commands. `machine` can do it, and a description has no way to say it now. |
-| A list of files with a name, which several steps name | It is a concept more. The example above repeats its lists from one step to the next, which shows what it would save. |
 | One step for several versions or platforms | `machine` does it with values given to a step. How a description says it is not thought through. |
-| A step that is a machine of the repository | For what a command line cannot say: try again a set number of times, wait for a person. |
-| A time limit as a key of a step | A command line takes one from `timeout` today. |
-| A limit on how many steps run at once | Nothing asks for it yet. |
+| A step that is a machine of the repository | For what a command line cannot say: wait for a person, custom loops. |
 | Folding the log and a summary, for a host | cimple prints no mark of a host. The text would have to come from the repository. |
-| Spreading the steps over several machines of a host | The results would pass from one job to the next through the host. |
+| Spreading the steps over several machines of a host | Waits for `cimple plan` and `only`. |
 | A record of what passed | Left out with the owner's "ok". |
 
 ## Open
 
 - **Real events of a host.** The owner was offered a small mock repository on GitHub with cimple as its check, to see real pull requests and pushes. It is a second repository, which needs the owner's yes, and the owner did not answer.
-- **The form with no shell.** The owner was told that it is gone, and did not answer.
-- **With the owner, and not needed to go on:** the move of `machine` to a repository of its own, and a first version of cimple once another repository is to use it.
-- **Not tried:** a stop of cimple from outside, and cimple checking a repository whose crate it depends on.
+- **The form with no shell.** Whether to restore it as `exec = [...]` in Milestone 3.
+- **Not tried:** cimple checking a repository whose crate it depends on.
 - **The machine of a list is hard to read** when its commands hold quotes, since each `'` becomes `'\''`. It is exact, and no other way of writing it was looked for.
