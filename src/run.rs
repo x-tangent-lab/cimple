@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use machine::syntax::Head;
 use machine::{RunOptions as MachineRunOptions, Running, ShellOptions, Val};
+use serde::{Deserialize, Serialize};
 
 use crate::made::Made;
+use crate::steps::Steps;
 
 /// A cloneable, thread-safe handle that cancels a run and terminates any
 /// active child process groups.
@@ -66,6 +68,90 @@ pub enum End {
     /// A step that it waits for failed, or `fail_fast` stopped the run
     /// before it finished.
     Blocked,
+}
+
+/// Final outcome of a step in a [`Report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepStatus {
+    /// Its command ended with status 0.
+    Passed,
+    /// Its command ended with another status, timed out, was ended by a
+    /// signal, or could not start (after exhausting any retries).
+    Failed,
+    /// A step that it waits for failed, or `fail_fast` stopped the run
+    /// before it finished.
+    Blocked,
+    /// The step was not part of the run.
+    NotNeeded,
+}
+
+/// Structured outcome of one step in a [`Report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepResult {
+    /// Final outcome of the step.
+    pub status: StepStatus,
+    /// Whether the step's final attempt timed out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    /// Exit status of the final attempt when it failed with a status code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<i64>,
+    /// Number of attempts started (`0` when never started).
+    pub attempts: u32,
+    /// Cumulative elapsed duration across completed attempts, in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Structured summary of a completed run, serializable as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// Whether no step failed.
+    pub passed: bool,
+    /// Total elapsed duration of the run, in milliseconds.
+    pub duration_ms: u64,
+    /// Outcome of every step in the description, by name.
+    pub steps: BTreeMap<String, StepResult>,
+}
+
+impl Report {
+    /// Builds a passing report where no step of `steps` was needed.
+    pub fn not_needed(steps: &Steps, duration: Duration) -> Report {
+        let steps = steps
+            .all()
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    StepResult {
+                        status: StepStatus::NotNeeded,
+                        timed_out: false,
+                        exit_status: None,
+                        attempts: 0,
+                        duration_ms: 0,
+                    },
+                )
+            })
+            .collect();
+        Report {
+            passed: true,
+            duration_ms: millis(duration),
+            steps,
+        }
+    }
+
+    /// Formats the report as pretty-printed JSON.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|err| err.to_string())
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// What a run tells, as it goes.
@@ -227,6 +313,99 @@ impl Made {
         }
         Ok(ends)
     }
+
+    /// Runs the machine with explicit [`RunOptions`] and returns a structured
+    /// [`Report`] covering every step in `all_steps` (recording `not-needed`
+    /// for steps absent from this machine), per-step attempt counts, exit
+    /// statuses, timeouts, and elapsed durations.
+    pub fn run_report(
+        &self,
+        all_steps: &Steps,
+        options: &RunOptions<'_>,
+        mut tell: impl FnMut(Told) + Send,
+    ) -> Result<Report, String> {
+        #[derive(Default)]
+        struct Recorded {
+            attempts: u32,
+            duration: Duration,
+            timed_out: bool,
+            exit_status: Option<i64>,
+        }
+
+        let started_at = Instant::now();
+        let mut recorded: BTreeMap<String, Recorded> = BTreeMap::new();
+        let ends = self.run_with(options, |event| {
+            match event {
+                Told::Started { step, attempt } => {
+                    let entry = recorded.entry(step.to_owned()).or_default();
+                    entry.attempts = entry.attempts.max(attempt);
+                }
+                Told::Retrying { step, duration, .. } => {
+                    let entry = recorded.entry(step.to_owned()).or_default();
+                    entry.duration += duration;
+                }
+                Told::Ended {
+                    step,
+                    timed_out,
+                    status,
+                    duration,
+                    ..
+                } => {
+                    let entry = recorded.entry(step.to_owned()).or_default();
+                    entry.duration += duration;
+                    entry.timed_out = timed_out;
+                    entry.exit_status = status;
+                }
+                Told::Line { .. } => {}
+            }
+            tell(event);
+        })?;
+        let duration = started_at.elapsed();
+
+        let mut steps = BTreeMap::new();
+        for name in all_steps.all().keys() {
+            let rec = recorded.remove(name).unwrap_or_default();
+            let status = match ends.get(name) {
+                Some(End::Passed) => StepStatus::Passed,
+                Some(End::Failed) => StepStatus::Failed,
+                Some(End::Blocked) => StepStatus::Blocked,
+                None => StepStatus::NotNeeded,
+            };
+            steps.insert(
+                name.clone(),
+                StepResult {
+                    status,
+                    timed_out: rec.timed_out,
+                    exit_status: rec.exit_status,
+                    attempts: rec.attempts,
+                    duration_ms: millis(rec.duration),
+                },
+            );
+        }
+        for (name, end) in &ends {
+            steps.entry(name.clone()).or_insert_with(|| {
+                let rec = recorded.remove(name).unwrap_or_default();
+                let status = match end {
+                    End::Passed => StepStatus::Passed,
+                    End::Failed => StepStatus::Failed,
+                    End::Blocked => StepStatus::Blocked,
+                };
+                StepResult {
+                    status,
+                    timed_out: rec.timed_out,
+                    exit_status: rec.exit_status,
+                    attempts: rec.attempts,
+                    duration_ms: millis(rec.duration),
+                }
+            });
+        }
+        let passed = !steps.values().any(|step| step.status == StepStatus::Failed);
+        Ok(Report {
+            passed,
+            duration_ms: millis(duration),
+            steps,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -236,7 +415,7 @@ mod tests {
     use std::process::Command;
 
     use crate::steps::{Step, Steps};
-    use crate::{End, RunOptions, Stream, Told};
+    use crate::{End, Report, RunOptions, StepStatus, Stream, Told};
 
     /// How the one step of a description ends when it runs, with its status
     /// when it fails, and what it writes as output.
@@ -507,6 +686,119 @@ mod tests {
         );
         assert_eq!(ends["fast-fail"], End::Failed);
         assert_eq!(ends["slow-ok"], End::Blocked);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `run_report` records passed, retried, failed (with exit status), timed
+    /// out, blocked, and not-needed steps accurately and round-trips JSON.
+    #[test]
+    fn run_report_records_all_outcomes_and_round_trips_json() {
+        let dir = std::env::temp_dir().join(format!("cimple-report-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir made");
+
+        let flaky_script = format!(
+            "n=$(cat {0}/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > {0}/n; test $n -ge 2",
+            dir.display()
+        );
+        let steps = Steps::new(BTreeMap::from([
+            (
+                "ok".to_owned(),
+                Step {
+                    run: vec!["true".to_owned()],
+                    ..Step::default()
+                },
+            ),
+            (
+                "flaky".to_owned(),
+                Step {
+                    run: vec![flaky_script],
+                    retries: 2,
+                    ..Step::default()
+                },
+            ),
+            (
+                "bad".to_owned(),
+                Step {
+                    run: vec!["exit 7".to_owned()],
+                    retries: 1,
+                    ..Step::default()
+                },
+            ),
+            (
+                "blocked".to_owned(),
+                Step {
+                    run: vec!["true".to_owned()],
+                    needs: vec!["bad".to_owned()],
+                    ..Step::default()
+                },
+            ),
+            (
+                "slow".to_owned(),
+                Step {
+                    run: vec!["sleep 5".to_owned()],
+                    timeout: Some("100ms".to_owned()),
+                    ..Step::default()
+                },
+            ),
+            (
+                "skipped".to_owned(),
+                Step {
+                    run: vec!["true".to_owned()],
+                    ..Step::default()
+                },
+            ),
+        ]))
+        .expect("sound");
+
+        let made = steps
+            .machine(["ok", "flaky", "bad", "blocked", "slow"])
+            .expect("written")
+            .expect("non-empty");
+        let report = made
+            .run_report(&steps, &RunOptions::default(), |_| ())
+            .expect("runs");
+
+        assert!(!report.passed);
+        assert_eq!(report.steps["ok"].status, StepStatus::Passed);
+        assert_eq!(report.steps["ok"].attempts, 1);
+        assert_eq!(report.steps["ok"].exit_status, None);
+        assert!(!report.steps["ok"].timed_out);
+
+        assert_eq!(report.steps["flaky"].status, StepStatus::Passed);
+        assert_eq!(report.steps["flaky"].attempts, 2);
+        assert_eq!(report.steps["flaky"].exit_status, None);
+
+        assert_eq!(report.steps["bad"].status, StepStatus::Failed);
+        assert_eq!(report.steps["bad"].attempts, 2);
+        assert_eq!(report.steps["bad"].exit_status, Some(7));
+        assert!(!report.steps["bad"].timed_out);
+
+        assert_eq!(report.steps["blocked"].status, StepStatus::Blocked);
+        assert_eq!(report.steps["blocked"].attempts, 0);
+
+        assert_eq!(report.steps["slow"].status, StepStatus::Failed);
+        assert_eq!(report.steps["slow"].attempts, 1);
+        assert!(report.steps["slow"].timed_out);
+        assert_eq!(report.steps["slow"].exit_status, None);
+
+        assert_eq!(report.steps["skipped"].status, StepStatus::NotNeeded);
+        assert_eq!(report.steps["skipped"].attempts, 0);
+
+        let json = serde_json::to_string(&report).expect("serializes");
+        let back: Report = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, report);
+
+        let empty = Report::not_needed(&steps, std::time::Duration::from_millis(5));
+        assert!(empty.passed);
+        assert_eq!(empty.duration_ms, 5);
+        assert!(
+            empty
+                .steps
+                .values()
+                .all(|s| s.status == StepStatus::NotNeeded && s.attempts == 0)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

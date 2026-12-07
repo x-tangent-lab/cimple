@@ -7,18 +7,19 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 - Read steps and optional named file sets (`[files]`). Each step has a name, a shell command (`run`, one or a list) or no-shell argument list (`exec`), ordered include/exclude file patterns (`!pattern` and `@group`), hard prerequisites (`needs`), soft ordering gates (`after`), and optional `dir`, `env`, `timeout`, and `retries`.
 - Run the commands of a `run` list in order, in one shell, and end the step at the first that fails.
 - Ask git which files changed since the work of a repository left a commit.
-- Say which steps a change needs: those matching a changed file plus any prerequisites pulled in through `needs` (`after` orders steps when both run without pulling skipped steps in).
+- Say which steps a change needs: those matching a changed file plus any prerequisites pulled in through `needs` (`after` orders steps when both run without pulling skipped steps in), optionally sliced to a subset with `only` and inspectable as a JSON execution plan (`plan`).
 - Write the needed steps as one machine of the `machine` library: a static dependency graph where steps with no order between them run side by side, and every step waits for the steps it needs or comes after.
-- Run that machine with optional concurrency cap (`jobs`), `fail_fast`, live prefixed `stream` output, and per-step `logs` files.
+- Run that machine with optional concurrency cap (`jobs`), `fail_fast`, live prefixed `stream` output, per-step `logs` files, and a JSON run report (`results`).
 - Tell when each step starts, retries, and ends with its elapsed time and output.
 - The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which the `clic` library reads.
 
 ## The command
 
 - `cimple run` says what changed and which steps are needed, runs them, and says how each step ended: passed, failed, blocked or not needed.
+- `cimple plan` prints the execution plan (selection, topological order, parallel waves, match reasons, and direct wait edges) as JSON, without running anything.
 - `cimple machine` prints the machine that a run would run.
 - `-c` / `--config` loads one or more TOML or JSON files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed (and runs from the current folder if not inside a git repository).
-- Optional run controls: `--jobs <n>` (max concurrent steps), `--fail-fast` (cancel remaining steps on first failure), `--stream` (stream `[<step>]` prefixed lines live instead of buffering), and `--logs <dir>` (keep per-step stdout/stderr files).
+- Optional controls: `--only <step>` (repeatable; restrict to a subset intersected with needed steps without re-pulling excluded `needs`), `--jobs <n>` (max concurrent steps), `--fail-fast` (cancel remaining steps on first failure), `--stream` (stream `[<step>]` prefixed lines live instead of buffering), `--logs <dir>` (keep per-step stdout/stderr files), and `--results <file>` (write a JSON summary of every step's outcome, exit status, attempts, and duration).
 - Every step is needed too when git cannot say what changed, and when a configuration file of the description changed.
 - Patterns and commands start at the root of the repository that holds the folder of the command (or the current folder with `--everything` outside a repository), unless a step sets `dir`.
 - It ends with 0 when no step failed, with 1 when one did, with 128 + signal when stopped by `SIGINT` or `SIGTERM` (terminating active child process trees), and with 125 when it cannot do what it is asked.
@@ -119,7 +120,7 @@ notes/intro.md:1:teh first note
 ```rust
 use std::collections::BTreeMap;
 
-use cimple::{End, Step, Steps};
+use cimple::{RunOptions, Selection, Step, StepStatus, Steps};
 
 fn main() -> Result<(), Vec<String>> {
     let texts = |texts: &[&str]| -> Vec<String> { texts.iter().map(|one| one.to_string()).collect() };
@@ -179,25 +180,35 @@ fn main() -> Result<(), Vec<String>> {
     assert!(!cover_needed.contains_key("spelling"));
 
     // Changing a note matches `book`, `links`, and `spelling` directly.
-    let changed = ["notes/intro.md".to_owned()];
-    let needed = steps.needed(&changed);
-    let names: Vec<&str> = needed.keys().copied().collect();
-    assert_eq!(names, ["book", "links", "spelling"]);
+    let plan = steps.plan(
+        Selection::Changed {
+            base: "main".to_owned(),
+            files: vec!["notes/intro.md".to_owned()],
+        },
+        [],
+    )?;
+    assert_eq!(plan.order, ["links", "spelling", "book"]);
+    assert_eq!(plan.waves, [vec!["links", "spelling"], vec!["book"]]);
 
     // The machine of those steps, as a machine file.
-    let made = steps.machine(names)?.expect("a step is needed");
+    let made = steps
+        .machine(plan.order.iter().map(String::as_str))?
+        .expect("a step is needed");
     assert!(
         made.text
             .ends_with("check = all(links & spelling & book < (links, spelling))\n")
     );
 
-    // A run, in the folder of the program, which is told what happens as it
-    // goes. That folder holds no note here, so `links` fails, and `book`
+    // A run, in the folder of the program, returning a structured JSON-ready
+    // report. That folder holds no note here, so `links` fails, and `book`
     // never starts.
-    let ends = made.run(|told| println!("{told:?}"));
-    let ends = ends.map_err(|wrong| vec![wrong])?;
-    assert_eq!(ends["links"], End::Failed);
-    assert_eq!(ends["book"], End::Blocked);
+    let report = made
+        .run_report(&steps, &RunOptions::default(), |told| println!("{told:?}"))
+        .map_err(|wrong| vec![wrong])?;
+    assert!(!report.passed);
+    assert_eq!(report.steps["links"].status, StepStatus::Failed);
+    assert_eq!(report.steps["book"].status, StepStatus::Blocked);
+    assert_eq!(report.steps["licence"].status, StepStatus::NotNeeded);
     Ok(())
 }
 ```

@@ -1,8 +1,7 @@
 //! The `cimple` command: reads steps from configuration files and CLI
-//! options, asks git what changed since a commit, and runs the steps that
-//! the change needs, or prints the machine that it would run. It says what
-//! it will do before it runs anything, each step as it starts and as it
-//! ends, and how each step ended once all is done.
+//! options, asks git what changed since a commit, and plans the execution
+//! graph (`plan`), prints the machine (`machine`), or runs the needed steps
+//! (`run`), optionally writing a JSON results report.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -10,9 +9,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use cimple::{Cancel, End, RunOptions, Step, Steps, Told};
+use cimple::{Cancel, End, Report, RunOptions, Selection, Step, StepStatus, Steps, Told};
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
 /// Run the steps that a change needs.
@@ -29,6 +28,9 @@ struct Cli {
     base: Option<String>,
     /// Every step is needed, whatever changed.
     everything: bool,
+    /// Restrict execution to these step names (intersected with needed steps).
+    #[clic(default)]
+    only: Vec<String>,
     /// Maximum number of steps running at once.
     #[clic(min = 1)]
     jobs: Option<usize>,
@@ -38,6 +40,8 @@ struct Cli {
     stream: bool,
     /// Folder where each step's stdout and stderr logs are written.
     logs: Option<clic::Path>,
+    /// File path where the JSON run report is written.
+    results: Option<clic::Path>,
     #[clic(subcommand)]
     command: Command,
 }
@@ -48,6 +52,8 @@ enum Command {
     Run,
     /// Print the machine that a run would run.
     Machine,
+    /// Print the execution plan for the change as JSON, without running anything.
+    Plan,
 }
 
 /// Prints a line. A reader that has left misses it, and the run goes on.
@@ -57,21 +63,14 @@ macro_rules! say {
     }};
 }
 
-/// What a change is, for the steps.
-enum Change {
-    /// Every step is needed, and why.
-    Every(String),
-    /// The commit that was compared with, and the files that changed since
-    /// the work left it.
-    Files(String, Vec<String>),
-}
-
-/// CLI options controlling how steps run.
+/// CLI options controlling planning, execution, and reporting.
 struct Controls {
+    only: Vec<String>,
     jobs: Option<usize>,
     fail_fast: bool,
     stream: bool,
     logs: Option<PathBuf>,
+    results: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -93,10 +92,12 @@ fn main() -> ExitCode {
                 .map(|(name, step)| (name, step.into_inner()))
                 .collect();
             let controls = Controls {
+                only: cli.only,
                 jobs: cli.jobs,
                 fail_fast: cli.fail_fast,
                 stream: cli.stream,
                 logs: cli.logs.map(clic::Path::into_inner),
+                results: cli.results.map(clic::Path::into_inner),
             };
             let status = act(
                 cli.command,
@@ -137,34 +138,44 @@ fn act(
 ) -> Result<u8, Vec<String>> {
     let one = |wrong: String| vec![wrong];
     let steps = Steps::with_files(steps, file_sets)?;
-    let (work_dir, change) = if everything {
+    let (work_dir, selection) = if everything {
         let dir = cimple::root(Path::new(".")).unwrap_or_else(|_| PathBuf::from("."));
-        (dir, Change::Every("`everything` is set".to_owned()))
+        (
+            dir,
+            Selection::Everything {
+                reason: "`everything` is set".to_owned(),
+            },
+        )
     } else {
         let base = base.ok_or_else(|| {
             one("`base` gives no commit to compare with, and `everything` is not set".to_owned())
         })?;
         let root = cimple::root(Path::new(".")).map_err(one)?;
         let files = config_paths(&root, config_files);
-        let change = match cimple::changed(&root, &base).map_err(one)? {
-            None => Change::Every(format!("git cannot say what changed since `{base}`")),
+        let selection = match cimple::changed(&root, &base).map_err(one)? {
+            None => Selection::Everything {
+                reason: format!("git cannot say what changed since `{base}`"),
+            },
             Some(changed) => match changed.iter().find(|file| files.contains(file.as_str())) {
-                Some(file) => Change::Every(format!("`{file}` of the description changed")),
-                None => Change::Files(base, changed),
+                Some(file) => Selection::Everything {
+                    reason: format!("`{file}` of the description changed"),
+                },
+                None => Selection::Changed {
+                    base,
+                    files: changed,
+                },
             },
         };
-        (root, change)
+        (root, selection)
     };
-    let changed = match &change {
-        Change::Every(_) => &[][..],
-        Change::Files(_, changed) => changed,
-    };
-    let needed = steps.needed(changed);
-    let names: Vec<&str> = match &change {
-        Change::Every(_) => steps.all().keys().map(String::as_str).collect(),
-        Change::Files(..) => needed.keys().copied().collect(),
-    };
-    let made = steps.machine_with(names, controls.fail_fast)?;
+    let plan = steps.plan(selection, controls.only.iter().map(String::as_str))?;
+    if matches!(command, Command::Plan) {
+        let json = plan.to_json().map_err(one)?;
+        say!("{json}");
+        return Ok(clic::exit::OK);
+    }
+
+    let made = steps.machine_with(plan.order.iter().map(String::as_str), controls.fail_fast)?;
     if matches!(command, Command::Machine) {
         match &made {
             Some(made) => {
@@ -175,37 +186,45 @@ fn act(
         return Ok(clic::exit::OK);
     }
 
-    match &change {
-        Change::Every(why) => say!("==> every step is needed: {why}"),
-        Change::Files(base, changed) => {
-            match changed.len() {
+    match &plan.selection {
+        Selection::Everything { reason } => {
+            say!("==> every step is needed: {reason}");
+            if !plan.only.is_empty() {
+                say!("==> restricted to: {}", plan.only.join(", "));
+            }
+        }
+        Selection::Changed { base, files } => {
+            match files.len() {
                 0 => say!("==> no file changed since `{base}`"),
                 1 => say!("==> 1 file changed since `{base}`:"),
                 count => say!("==> {count} files changed since `{base}`:"),
             }
-            for file in changed {
+            for file in files {
                 say!("    {file}");
             }
-            for name in steps.all().keys() {
-                match needed.get(name.as_str()) {
-                    Some(need) => match (need.files.as_slice(), need.steps.as_slice()) {
+            if !plan.only.is_empty() {
+                say!("==> restricted to: {}", plan.only.join(", "));
+            }
+            for (name, step) in &plan.steps {
+                if !step.needed {
+                    say!("==> {name} is not needed");
+                } else {
+                    match (step.files.as_slice(), step.pulled_by.as_slice()) {
                         ([file], _) => say!("==> {name} is needed by {file}"),
                         ([file, more @ ..], _) => {
                             say!("==> {name} is needed by {file} and {} more", more.len());
                         }
-                        ([], [step]) => say!("==> {name} is needed for {step}"),
-                        ([], [step, more @ ..]) => {
-                            say!("==> {name} is needed for {step} and {} more", more.len());
+                        ([], [other]) => say!("==> {name} is needed for {other}"),
+                        ([], [other, more @ ..]) => {
+                            say!("==> {name} is needed for {other} and {} more", more.len());
                         }
                         ([], []) => say!("==> {name} is not needed"),
-                    },
-                    None => say!("==> {name} is not needed"),
+                    }
                 }
             }
         }
     }
-    let started_at = Instant::now();
-    let ends = match &made {
+    let report = match &made {
         Some(made) => {
             let cancel = Cancel::new();
             let guard = signals::Guard::install(cancel.clone());
@@ -217,7 +236,7 @@ fn act(
                 cancel: Some(&cancel),
             };
             let stream = controls.stream;
-            let ran = made.run_with(&run_options, |event| told(event, stream));
+            let ran = made.run_report(&steps, &run_options, |event| told(event, stream));
             if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
                 return Ok(clic::exit::signaled(sig));
             }
@@ -225,31 +244,54 @@ fn act(
         }
         None => {
             say!("==> no step is needed: nothing is to run");
-            BTreeMap::new()
+            Report::not_needed(&steps, Duration::ZERO)
         }
     };
-    let elapsed = format_duration(started_at.elapsed());
+    let elapsed = format_duration(Duration::from_millis(report.duration_ms));
     say!("==> how each step ended ({elapsed}):");
-    let width = steps
-        .all()
+    let width = report
+        .steps
         .keys()
         .map(String::len)
         .max()
         .unwrap_or_default();
-    for name in steps.all().keys() {
-        let end = match ends.get(name) {
-            Some(End::Passed) => "passed",
-            Some(End::Failed) => "failed",
-            Some(End::Blocked) => "blocked",
-            None => "not needed",
+    for (name, result) in &report.steps {
+        let end = match result.status {
+            StepStatus::Passed => "passed",
+            StepStatus::Failed => "failed",
+            StepStatus::Blocked => "blocked",
+            StepStatus::NotNeeded => "not needed",
         };
         say!("    {name:width$}  {end}");
     }
-    Ok(if ends.values().any(|end| *end == End::Failed) {
-        clic::exit::ERROR
-    } else {
+    if let Some(path) = &controls.results {
+        write_results(path, &report).map_err(one)?;
+    }
+    Ok(if report.passed {
         clic::exit::OK
+    } else {
+        clic::exit::ERROR
     })
+}
+
+/// Writes a run report as pretty-printed JSON, creating parent folders if needed.
+fn write_results(path: &Path, report: &Report) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "could not create folder `{}` for results: {err}",
+                parent.display()
+            )
+        })?;
+    }
+    let mut json = report
+        .to_json()
+        .map_err(|err| format!("could not format results: {err}"))?;
+    json.push('\n');
+    fs::write(path, json)
+        .map_err(|err| format!("could not write results `{}`: {err}", path.display()))
 }
 
 /// The paths of the loaded description files relative to `root`, as git

@@ -346,6 +346,272 @@ fn cli_supports_step_and_run_controls() {
     assert!(out.contains("slow  blocked"), "{out}");
 }
 
+/// CLI end-to-end check for `cimple plan`, `--only` step subsetting (without
+/// re-pulling excluded `needs`), and `--results` JSON reporting on empty,
+/// passing, failing, and unwritable runs.
+#[test]
+fn cli_supports_plan_only_and_results() {
+    let folder = repository("cli-plan-only-results");
+    write(
+        &folder,
+        &[
+            ("api/app.txt", "v1\n"),
+            ("web/app.txt", "v1\n"),
+            ("e2e/flow.txt", "v1\n"),
+            (
+                "cimple.toml",
+                "[steps.api-build]\n\
+                 run = \"echo api-build >> ran.log\"\n\
+                 files = [\"api/**\"]\n\
+                 \n\
+                 [steps.web-build]\n\
+                 run = \"echo web-build >> ran.log\"\n\
+                 files = [\"web/**\"]\n\
+                 \n\
+                 [steps.api-tests]\n\
+                 run = \"echo api-tests >> ran.log\"\n\
+                 files = [\"api/**\"]\n\
+                 needs = \"api-build\"\n\
+                 \n\
+                 [steps.end-to-end]\n\
+                 run = \"echo end-to-end >> ran.log\"\n\
+                 files = [\"api/**\", \"web/**\", \"e2e/**\"]\n\
+                 needs = [\"api-build\", \"web-build\"]\n\
+                 after = \"api-tests\"\n",
+            ),
+        ],
+    );
+    commit(&folder);
+
+    // 1. Clean tree: `plan` returns valid empty JSON with no stderr noise.
+    let empty_plan = cimple(&folder, &["plan", "-c", "cimple.toml", "--base", "main"]);
+    assert_eq!(empty_plan.status.code(), Some(0));
+    assert!(empty_plan.stderr.is_empty());
+    let plan: cimple::Plan = serde_json::from_slice(&empty_plan.stdout).expect("valid plan JSON");
+    assert!(plan.order.is_empty());
+    assert!(plan.waves.is_empty());
+    assert!(plan.steps.values().all(|step| !step.needed));
+    assert!(!folder.join("ran.log").exists());
+
+    // 2. Touch `e2e/flow.txt`: `plan` computes waves, reasons, and edges without running anything.
+    write(&folder, &[("e2e/flow.txt", "v2\n")]);
+    let changed_plan = cimple(&folder, &["plan", "-c", "cimple.toml", "--base", "main"]);
+    assert_eq!(changed_plan.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&changed_plan.stdout).expect("valid plan JSON");
+    assert_eq!(
+        plan.selection,
+        cimple::Selection::Changed {
+            base: "main".to_owned(),
+            files: vec!["e2e/flow.txt".to_owned()],
+        }
+    );
+    assert_eq!(plan.order, ["api-build", "web-build", "end-to-end"]);
+    assert_eq!(
+        plan.waves,
+        vec![
+            vec!["api-build".to_owned(), "web-build".to_owned()],
+            vec!["end-to-end".to_owned()],
+        ]
+    );
+    assert_eq!(plan.steps["api-build"].pulled_by, ["end-to-end"]);
+    assert_eq!(plan.steps["end-to-end"].files, ["e2e/flow.txt"]);
+    assert_eq!(
+        plan.steps["end-to-end"].waits_for,
+        ["api-build", "web-build"]
+    );
+    assert!(!plan.steps["api-tests"].needed);
+    assert!(!folder.join("ran.log").exists());
+
+    // 3. `--only` restricts execution without re-pulling excluded `needs`, preserves
+    //    DAG edges among remaining steps, and handles empty intersections.
+    let sliced_machine = cimple(
+        &folder,
+        &[
+            "machine",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--only",
+            "api-build",
+            "--only",
+            "end-to-end",
+        ],
+    );
+    assert_eq!(sliced_machine.status.code(), Some(0));
+    let machine_text = String::from_utf8_lossy(&sliced_machine.stdout);
+    assert!(
+        machine_text.contains("check = all(api-build & end-to-end < api-build)"),
+        "{machine_text}"
+    );
+    assert!(!machine_text.contains("web-build"), "{machine_text}");
+
+    let e2e_only = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--only",
+            "end-to-end",
+            "--results",
+            "out/nested/pass.json",
+        ],
+    );
+    assert_eq!(e2e_only.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&e2e_only.stdout);
+    assert!(out.contains("==> restricted to: end-to-end"), "{out}");
+    assert_eq!(
+        fs::read_to_string(folder.join("ran.log")).expect("log written"),
+        "end-to-end\n"
+    );
+    let pass_report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("out/nested/pass.json")).expect("results written"),
+    )
+    .expect("valid report JSON");
+    assert!(pass_report.passed);
+    assert_eq!(
+        pass_report.steps["end-to-end"].status,
+        cimple::StepStatus::Passed
+    );
+    assert_eq!(pass_report.steps["end-to-end"].attempts, 1);
+    assert_eq!(
+        pass_report.steps["api-build"].status,
+        cimple::StepStatus::NotNeeded
+    );
+    assert_eq!(
+        pass_report.steps["web-build"].status,
+        cimple::StepStatus::NotNeeded
+    );
+    assert_eq!(
+        pass_report.steps["api-tests"].status,
+        cimple::StepStatus::NotNeeded
+    );
+
+    // Empty intersection (`--only api-tests` when only `e2e/flow.txt` changed) still writes results.
+    let empty_only = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--only",
+            "api-tests",
+            "--results",
+            "out/empty.json",
+        ],
+    );
+    assert_eq!(empty_only.status.code(), Some(0));
+    let empty_report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("out/empty.json")).expect("empty results written"),
+    )
+    .expect("valid report JSON");
+    assert!(empty_report.passed);
+    assert!(
+        empty_report
+            .steps
+            .values()
+            .all(|s| s.status == cimple::StepStatus::NotNeeded)
+    );
+
+    // Unknown step in `--only` is refused with exit 125.
+    let bad_only = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "ghost",
+        ],
+    );
+    assert_eq!(bad_only.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&bad_only.stderr).contains("`only` names `ghost`"),
+        "{}",
+        String::from_utf8_lossy(&bad_only.stderr)
+    );
+
+    // 4. Failing run with retries, timeout, blocked, and not-needed still writes valid results and exits 1.
+    write(
+        &folder,
+        &[(
+            "fail.toml",
+            "[steps.ok]\nrun = \"true\"\nfiles = [\"**\"]\n\
+             [steps.bad]\nrun = \"exit 9\"\nretries = 1\nfiles = [\"**\"]\n\
+             [steps.after-bad]\nrun = \"true\"\nneeds = \"bad\"\nfiles = [\"**\"]\n\
+             [steps.slow]\nrun = \"sleep 5\"\ntimeout = \"100ms\"\nfiles = [\"**\"]\n\
+             [steps.left-out]\nrun = \"true\"\nfiles = [\"**\"]\n",
+        )],
+    );
+    let fail_run = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "fail.toml",
+            "--everything",
+            "--only",
+            "ok",
+            "--only",
+            "bad",
+            "--only",
+            "after-bad",
+            "--only",
+            "slow",
+            "--results",
+            "out/fail.json",
+        ],
+    );
+    assert_eq!(fail_run.status.code(), Some(1));
+    let fail_report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("out/fail.json")).expect("fail results written"),
+    )
+    .expect("valid report JSON");
+    assert!(!fail_report.passed);
+    assert_eq!(fail_report.steps["ok"].status, cimple::StepStatus::Passed);
+    assert_eq!(fail_report.steps["bad"].status, cimple::StepStatus::Failed);
+    assert_eq!(fail_report.steps["bad"].attempts, 2);
+    assert_eq!(fail_report.steps["bad"].exit_status, Some(9));
+    assert_eq!(
+        fail_report.steps["after-bad"].status,
+        cimple::StepStatus::Blocked
+    );
+    assert_eq!(fail_report.steps["after-bad"].attempts, 0);
+    assert_eq!(fail_report.steps["slow"].status, cimple::StepStatus::Failed);
+    assert!(fail_report.steps["slow"].timed_out);
+    assert_eq!(
+        fail_report.steps["left-out"].status,
+        cimple::StepStatus::NotNeeded
+    );
+
+    // 5. Unwritable `--results` path (pointing to an existing folder) exits 125.
+    let bad_results = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "fail.toml",
+            "--everything",
+            "--only",
+            "ok",
+            "--results",
+            "out",
+        ],
+    );
+    assert_eq!(bad_results.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&bad_results.stderr).contains("could not write results"),
+        "{}",
+        String::from_utf8_lossy(&bad_results.stderr)
+    );
+}
+
 /// CLI edge cases: missing `base`, git-free `--everything`, running from a
 /// subdirectory, multi-file TOML/JSON chains with `--unset` and overrides,
 /// symlinked description files, `cimple machine` with nothing needed, and
