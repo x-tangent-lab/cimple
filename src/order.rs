@@ -1,52 +1,64 @@
-//! The order between steps: which ones each step waits for, and a
+//! The order between steps: cycle detection, transitive closure, and a
 //! topological order with minimal direct dependencies for any subset of
 //! steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// For each step, every step that it waits for: those it needs, and those
-/// they wait for.
+/// For each node, every node that it transitively reaches.
 pub(crate) type Waits = BTreeMap<String, BTreeSet<String>>;
 
-/// What each step waits for, from what each one needs. A step that needs
-/// itself, directly or through others, is an error that names the loop.
-pub(crate) fn waits(needs: &BTreeMap<String, Vec<String>>) -> Result<Waits, String> {
-    let mut waits = Waits::new();
-    for step in needs.keys() {
-        let mut path = Vec::new();
-        visit(step, needs, &mut waits, &mut path)?;
-    }
-    Ok(waits)
+/// What each step waits for, from what each one needs or comes after. A step
+/// that waits for itself, directly or through others, is an error that names
+/// the loop.
+pub(crate) fn waits(edges: &BTreeMap<String, Vec<String>>) -> Result<Waits, String> {
+    closure(edges, "waits for", "a step waits for itself")
 }
 
-/// Finds what a step waits for, once what each step it needs waits for is
-/// found. `path` holds the steps that led to this one.
+/// Computes the transitive closure of a directed graph, refusing any cycle
+/// with a message naming only the nodes in the loop.
+pub(crate) fn closure(
+    edges: &BTreeMap<String, Vec<String>>,
+    verb: &str,
+    reason: &str,
+) -> Result<Waits, String> {
+    let mut reached = Waits::new();
+    for node in edges.keys() {
+        let mut path = Vec::new();
+        visit(node, edges, verb, reason, &mut reached, &mut path)?;
+    }
+    Ok(reached)
+}
+
+/// Finds what a node reaches, once what each neighbor reaches is found.
+/// `path` holds the nodes that led to this one.
 fn visit<'a>(
-    step: &'a String,
-    needs: &'a BTreeMap<String, Vec<String>>,
-    waits: &mut Waits,
+    node: &'a String,
+    edges: &'a BTreeMap<String, Vec<String>>,
+    verb: &str,
+    reason: &str,
+    reached: &mut Waits,
     path: &mut Vec<&'a String>,
 ) -> Result<(), String> {
-    if waits.contains_key(step) {
+    if reached.contains_key(node) {
         return Ok(());
     }
-    if let Some(start) = path.iter().position(|&one| one == step) {
+    if let Some(start) = path.iter().position(|&one| one == node) {
         let mut names: Vec<&str> = path[start..].iter().map(|one| one.as_str()).collect();
-        names.push(step);
+        names.push(node);
         return Err(format!(
-            "`{}`: a step needs itself",
-            names.join("` needs `")
+            "`{}`: {reason}",
+            names.join(&format!("` {verb} `"))
         ));
     }
-    path.push(step);
+    path.push(node);
     let mut all = BTreeSet::new();
-    for needed in needs.get(step).into_iter().flatten() {
-        visit(needed, needs, waits, path)?;
-        all.insert(needed.clone());
-        all.extend(waits.get(needed).into_iter().flatten().cloned());
+    for next in edges.get(node).into_iter().flatten() {
+        visit(next, edges, verb, reason, reached, path)?;
+        all.insert(next.clone());
+        all.extend(reached.get(next).into_iter().flatten().cloned());
     }
     path.pop();
-    waits.insert(step.clone(), all);
+    reached.insert(node.clone(), all);
     Ok(())
 }
 
@@ -124,10 +136,13 @@ mod tests {
     #[test]
     fn detects_direct_and_indirect_cycles_without_prefix_noise() {
         let self_loop = waits(&needs(&[("a", &["a"])])).unwrap_err();
-        assert_eq!(self_loop, "`a` needs `a`: a step needs itself");
+        assert_eq!(self_loop, "`a` waits for `a`: a step waits for itself");
 
         let two = waits(&needs(&[("a", &["b"]), ("b", &["a"])])).unwrap_err();
-        assert_eq!(two, "`a` needs `b` needs `a`: a step needs itself");
+        assert_eq!(
+            two,
+            "`a` waits for `b` waits for `a`: a step waits for itself"
+        );
 
         // `a` leads into the cycle `b -> c -> d -> b` and must not appear in the message.
         let prefixed = waits(&needs(&[
@@ -139,7 +154,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             prefixed,
-            "`b` needs `c` needs `d` needs `b`: a step needs itself"
+            "`b` waits for `c` waits for `d` waits for `b`: a step waits for itself"
         );
     }
 

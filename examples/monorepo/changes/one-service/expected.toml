@@ -1,4 +1,4 @@
-about = "One service changed. Its steps run, with the step that spans both, and nothing of the other service does."
+about = "One service changed. Its steps and `end-to-end` match directly; `end-to-end` also pulls in `web-build` via `needs` so both services are built, while `web-tests` and `shared-tests` stay skipped."
 status = 0
 
 [ends]
@@ -6,5 +6,5 @@ api-build = "passed"
 api-tests = "passed"
 end-to-end = "passed"
 shared-tests = "not needed"
-web-build = "not needed"
+web-build = "passed"
 web-tests = "not needed"

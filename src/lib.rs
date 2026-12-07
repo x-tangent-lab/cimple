@@ -10,4 +10,4 @@ mod steps;
 pub use crate::change::{changed, root};
 pub use crate::made::Made;
 pub use crate::run::{Cancel, End, Told};
-pub use crate::steps::{Step, Steps};
+pub use crate::steps::{Need, Step, Steps};

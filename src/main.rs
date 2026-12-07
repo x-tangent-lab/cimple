@@ -18,6 +18,9 @@ use clic::{Clic, Outcome, ParseOptions, Serde};
 #[derive(Clic)]
 #[clic(name = "cimple", version, no_env, overrides = "both")]
 struct Cli {
+    /// Named reusable file pattern sets, referenced as `@name` in step `files`.
+    #[clic(default)]
+    files: BTreeMap<String, Vec<String>>,
     /// The steps, by name.
     #[clic(default)]
     steps: BTreeMap<String, Serde<Step>>,
@@ -74,6 +77,7 @@ fn main() -> ExitCode {
             let status = act(
                 parsed.value.command,
                 steps,
+                parsed.value.files,
                 parsed.value.base,
                 parsed.value.everything,
                 &parsed.files,
@@ -100,12 +104,13 @@ fn main() -> ExitCode {
 fn act(
     command: Command,
     steps: BTreeMap<String, Step>,
+    file_sets: BTreeMap<String, Vec<String>>,
     base: Option<String>,
     everything: bool,
     config_files: &[PathBuf],
 ) -> Result<u8, Vec<String>> {
     let one = |wrong: String| vec![wrong];
-    let steps = Steps::new(steps)?;
+    let steps = Steps::with_files(steps, file_sets)?;
     let (work_dir, change) = if everything {
         let dir = cimple::root(Path::new(".")).unwrap_or_else(|_| PathBuf::from("."));
         (dir, Change::Every("`everything` is set".to_owned()))
@@ -156,12 +161,19 @@ fn act(
                 say!("    {file}");
             }
             for name in steps.all().keys() {
-                match needed.get(name.as_str()).map(Vec::as_slice) {
-                    Some([file]) => say!("==> {name} is needed by {file}"),
-                    Some([file, more @ ..]) => {
-                        say!("==> {name} is needed by {file} and {} more", more.len());
-                    }
-                    _ => say!("==> {name} is not needed"),
+                match needed.get(name.as_str()) {
+                    Some(need) => match (need.files.as_slice(), need.steps.as_slice()) {
+                        ([file], _) => say!("==> {name} is needed by {file}"),
+                        ([file, more @ ..], _) => {
+                            say!("==> {name} is needed by {file} and {} more", more.len());
+                        }
+                        ([], [step]) => say!("==> {name} is needed for {step}"),
+                        ([], [step, more @ ..]) => {
+                            say!("==> {name} is needed for {step} and {} more", more.len());
+                        }
+                        ([], []) => say!("==> {name} is not needed"),
+                    },
+                    None => say!("==> {name} is not needed"),
                 }
             }
         }

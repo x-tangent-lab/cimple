@@ -1,14 +1,14 @@
 # cimple
 
-Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs.
+Run the steps that a change needs: a list of steps, each with a command, the files it reads, its hard prerequisites (`needs`), and its soft ordering gates (`after`).
 
 ## Scope
 
-- Read steps. Each has a name, a command or a list of commands, patterns for the files that it reads, and the names of the steps that it needs.
+- Read steps and optional named file sets (`[files]`). Each step has a name, a command or a list of commands, ordered include/exclude file patterns (supporting `!pattern` and `@group`), hard prerequisites (`needs`), and soft ordering gates (`after`).
 - Run the commands of a list in order, in one shell, and end the step at the first that fails.
 - Ask git which files changed since the work of a repository left a commit.
-- Say which steps a change needs: those that read a file that changed.
-- Write the needed steps as one machine of the `machine` library: a static dependency graph where steps with no order between them run side by side, and every step waits for the steps it needs.
+- Say which steps a change needs: those matching a changed file plus any prerequisites pulled in through `needs` (`after` orders steps when both run without pulling skipped steps in).
+- Write the needed steps as one machine of the `machine` library: a static dependency graph where steps with no order between them run side by side, and every step waits for the steps it needs or comes after.
 - Run that machine. Steps with no order between them run at the same time, and a step that fails blocks only the steps that wait for it.
 - Tell when each step starts, and how it ended, with what it wrote, whole.
 - The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which the `clic` library reads.
@@ -47,10 +47,13 @@ The steps of a small book, in a file:
 ```toml
 # check.toml
 
+[files]
+# A named reusable file set; `!` excludes matching paths in order.
+notes = ["notes/**", "!notes/drafts/**"]
+
 [steps.spelling]
 # A command line, which the shell runs.
 run = "! grep --line-number 'teh' notes/*.md"
-# The files that the step reads: a change to one of them makes it needed.
 # `*` is any characters but `/`.
 files = ["notes/*.md"]
 
@@ -61,14 +64,15 @@ run = [
     "cd notes",
     "test -e index.md",
 ]
-# `**` is any characters, folders included.
-files = ["notes/**"]
+# `@notes` references the named file set above (`**` matches across folders).
+files = ["@notes"]
 
 [steps.book]
 run = "cat notes/*.md | wc -l"
-files = ["notes/**", "cover.txt"]
-# The steps that must pass before it starts: one name, or a list.
-needs = ["spelling", "links"]
+files = ["@notes", "cover.txt"]
+# `needs` pulls prerequisites into the run; `after` orders only when both run.
+needs = "links"
+after = "spelling"
 
 [steps.licence]
 run = "test -s LICENCE"
@@ -118,36 +122,57 @@ use cimple::{End, Step, Steps};
 
 fn main() -> Result<(), Vec<String>> {
     let texts = |texts: &[&str]| -> Vec<String> { texts.iter().map(|one| one.to_string()).collect() };
-    let step = |run: &[&str], files: &[&str], needs: &[&str]| Step {
+    let step = |run: &[&str], files: &[&str], needs: &[&str], after: &[&str]| Step {
         run: texts(run),
         files: texts(files),
         needs: texts(needs),
+        after: texts(after),
     };
-    // Steps, described in code. What is wrong with them is said all at once.
-    let steps = Steps::new(BTreeMap::from([
-        (
-            "spelling".to_owned(),
-            step(&["! grep --line-number 'teh' notes/*.md"], &["notes/*.md"], &[]),
-        ),
-        (
-            "links".to_owned(),
-            step(&["cd notes", "test -e index.md"], &["notes/**"], &[]),
-        ),
-        (
-            "book".to_owned(),
-            step(
-                &["cat notes/*.md | wc -l"],
-                &["notes/**", "cover.txt"],
-                &["spelling", "links"],
+    // Named file sets and steps, described in code. All faults are reported together.
+    let files = BTreeMap::from([(
+        "notes".to_owned(),
+        texts(&["notes/**", "!notes/drafts/**"]),
+    )]);
+    let steps = Steps::with_files(
+        BTreeMap::from([
+            (
+                "spelling".to_owned(),
+                step(
+                    &["! grep --line-number 'teh' notes/*.md"],
+                    &["notes/*.md"],
+                    &[],
+                    &[],
+                ),
             ),
-        ),
-        (
-            "licence".to_owned(),
-            step(&["test -s LICENCE"], &["LICENCE"], &[]),
-        ),
-    ]))?;
+            (
+                "links".to_owned(),
+                step(&["cd notes", "test -e index.md"], &["@notes"], &[], &[]),
+            ),
+            (
+                "book".to_owned(),
+                step(
+                    &["cat notes/*.md | wc -l"],
+                    &["@notes", "cover.txt"],
+                    &["links"],
+                    &["spelling"],
+                ),
+            ),
+            (
+                "licence".to_owned(),
+                step(&["test -s LICENCE"], &["LICENCE"], &[], &[]),
+            ),
+        ]),
+        files,
+    )?;
 
-    // The steps that a change needs, from the files that changed, with no git.
+    // Changing only `cover.txt` matches `book` directly, pulls in `links` via
+    // `needs`, and leaves `spelling` (`after`) and `licence` out.
+    let cover = ["cover.txt".to_owned()];
+    let cover_needed = steps.needed(&cover);
+    assert_eq!(cover_needed["links"].steps, ["book"]);
+    assert!(!cover_needed.contains_key("spelling"));
+
+    // Changing a note matches `book`, `links`, and `spelling` directly.
     let changed = ["notes/intro.md".to_owned()];
     let needed = steps.needed(&changed);
     let names: Vec<&str> = needed.keys().copied().collect();

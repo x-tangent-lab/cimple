@@ -1,12 +1,12 @@
-//! The steps of a description: what each one says, what is refused when
-//! they are read, and which of them a change needs.
+//! The steps of a description: what each one says, named file sets, what is
+//! refused when they are read, and which of them a change needs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer};
 
 use crate::order::{self, Waits};
-use crate::pattern::{Matcher, Pattern};
+use crate::pattern::{Matcher, Pattern, Rule};
 
 /// The name of the machine that the steps make, which no step takes.
 pub(crate) const WHOLE: &str = "check";
@@ -25,11 +25,27 @@ pub struct Step {
     #[serde(deserialize_with = "several")]
     pub run: Vec<String>,
     /// The patterns of the files that it reads, each from the root of the
-    /// repository. `**` says every file.
+    /// repository, evaluated in order. `**` says every file, `!` excludes
+    /// matching paths, and `@name` (or `!@name`) references a named file set.
     pub files: Vec<String>,
-    /// The steps that must pass before it starts, by name.
+    /// Hard prerequisites: if this step is needed, these steps are pulled
+    /// into the run too and must pass before it starts.
     #[serde(default, deserialize_with = "several")]
     pub needs: Vec<String>,
+    /// Soft ordering gates: if these steps are also needed, they must pass
+    /// before this step starts; otherwise they are skipped and block nothing.
+    #[serde(default, deserialize_with = "several")]
+    pub after: Vec<String>,
+}
+
+/// Why a change needs a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need<'a> {
+    /// The changed files that matched the step's patterns, in their order.
+    pub files: Vec<&'a str>,
+    /// The needed steps that directly pull this step in through `needs`,
+    /// in the order of their names.
+    pub steps: Vec<&'a str>,
 }
 
 /// Reads one text, or a list of texts.
@@ -47,47 +63,92 @@ fn several<'de, D: Deserializer<'de>>(data: D) -> Result<Vec<String>, D::Error> 
 }
 
 /// The steps of a description, read and found sound: each has a name that a
-/// machine can hold, commands, and needs that name other steps, with no
-/// loop.
+/// machine can hold, commands, sound patterns and file-set references, and
+/// acyclic `needs` and `after` edges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Steps {
     steps: BTreeMap<String, Step>,
-    patterns: BTreeMap<String, Vec<Pattern>>,
+    files: BTreeMap<String, Vec<String>>,
+    rules: BTreeMap<String, Vec<Rule>>,
     waits: Waits,
 }
 
 impl Steps {
-    /// Reads steps, by name. Everything wrong with them is an error, one
-    /// sentence for each thing.
+    /// Reads steps, by name, with no named file sets. Everything wrong with
+    /// them is an error, one sentence for each thing.
     pub fn new(steps: BTreeMap<String, Step>) -> Result<Steps, Vec<String>> {
+        Steps::with_files(steps, BTreeMap::new())
+    }
+
+    /// Reads steps and named file sets (`[files]`), by name. Everything
+    /// wrong with them is an error, one sentence for each thing.
+    pub fn with_files(
+        steps: BTreeMap<String, Step>,
+        files: BTreeMap<String, Vec<String>>,
+    ) -> Result<Steps, Vec<String>> {
         let mut wrong = Vec::new();
+        for (name, entries) in &files {
+            if !valid_name(name) {
+                wrong.push(format!(
+                    "`{name}` is not a name for a file set: a lowercase letter, then lowercase \
+                     letters, digits and `-`"
+                ));
+            }
+            for entry in entries {
+                check_file_entry(&format!("@{name}"), entry, &files, &mut wrong);
+            }
+        }
         if steps.is_empty() {
             wrong.push("no step is described".to_owned());
         }
         for (name, step) in &steps {
-            wrong.extend(refused(name, step, &steps));
+            wrong.extend(refused(name, step, &steps, &files));
         }
         if !wrong.is_empty() {
             return Err(wrong);
         }
-        let needs = steps
+
+        let group_refs: BTreeMap<String, Vec<String>> = files
             .iter()
-            .map(|(name, step)| (name.clone(), step.needs.clone()));
-        let waits = order::waits(&needs.collect()).map_err(|loops| vec![loops])?;
-        let patterns = steps
+            .map(|(name, entries)| {
+                let refs = entries
+                    .iter()
+                    .filter_map(|entry| group_ref(entry).map(|(_, group)| group.to_owned()))
+                    .collect();
+                (name.clone(), refs)
+            })
+            .collect();
+        let group_closure = order::closure(&group_refs, "includes", "a file set includes itself")
+            .map_err(|loops| vec![loops])?;
+
+        // Compile named file sets in topological order (increasing transitive
+        // reference count) so every referenced group is already compiled.
+        let mut group_order: Vec<&String> = files.keys().collect();
+        group_order.sort_by_key(|name| group_closure[*name].len());
+        let mut compiled_groups: BTreeMap<String, Vec<Rule>> = BTreeMap::new();
+        for name in group_order {
+            let compiled = compile_entries(&files[name], &compiled_groups);
+            compiled_groups.insert(name.clone(), compiled);
+        }
+
+        let combined: BTreeMap<String, Vec<String>> = steps
             .iter()
             .map(|(name, step)| {
-                let parsed = step
-                    .files
-                    .iter()
-                    .map(|pattern| Pattern::parse(pattern))
-                    .collect();
-                (name.clone(), parsed)
+                let mut edges = step.needs.clone();
+                edges.extend(step.after.iter().cloned());
+                (name.clone(), edges)
             })
+            .collect();
+        let waits = order::waits(&combined).map_err(|loops| vec![loops])?;
+
+        let rules = steps
+            .iter()
+            .map(|(name, step)| (name.clone(), compile_entries(&step.files, &compiled_groups)))
             .collect();
         Ok(Steps {
             steps,
-            patterns,
+            files,
+            rules,
             waits,
         })
     }
@@ -97,49 +158,149 @@ impl Steps {
         &self.steps
     }
 
-    /// Every step that each step waits for: those it needs, and those they
-    /// wait for.
+    /// The named file sets, by name.
+    pub fn files(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.files
+    }
+
+    /// Every step that each step waits for: those it needs or comes after,
+    /// and those they wait for.
     pub(crate) fn waits(&self) -> &Waits {
         &self.waits
     }
 
-    /// The steps that a change needs, each with the files among `changed`
-    /// that match one of its patterns, in their order. `changed` holds
-    /// paths from the root of the repository, with `/` between folders.
-    pub fn needed<'a>(&'a self, changed: &'a [String]) -> BTreeMap<&'a str, Vec<&'a str>> {
+    /// The steps that a change needs: those matching `changed` directly,
+    /// plus every step pulled in transitively through hard `needs`. Soft
+    /// `after` gates are not pulled in. `changed` holds paths from the root
+    /// of the repository, with `/` between folders.
+    pub fn needed<'a>(&'a self, changed: &'a [String]) -> BTreeMap<&'a str, Need<'a>> {
         let paths: Vec<(&str, Vec<char>)> = changed
             .iter()
             .map(|file| (file.as_str(), file.chars().collect()))
             .collect();
         let mut matcher = Matcher::default();
-        let mut needed = BTreeMap::new();
-        for (name, patterns) in &self.patterns {
-            let files: Vec<&str> = paths
+        let mut matched: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+        for (name, rules) in &self.rules {
+            let files: Vec<&'a str> = paths
                 .iter()
-                .filter_map(|(file, chars)| {
-                    patterns
-                        .iter()
-                        .any(|pattern| matcher.matches(pattern, chars))
-                        .then_some(*file)
-                })
+                .filter_map(|(file, chars)| matcher.matches_rules(rules, chars).then_some(*file))
                 .collect();
             if !files.is_empty() {
-                needed.insert(name.as_str(), files);
+                matched.insert(name.as_str(), files);
             }
         }
-        needed
+
+        let mut selected: BTreeSet<&'a str> = matched.keys().copied().collect();
+        let mut queue: Vec<&'a str> = selected.iter().copied().collect();
+        let mut pulled_by: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+        while let Some(step) = queue.pop() {
+            for needed in &self.steps[step].needs {
+                let req = self
+                    .steps
+                    .get_key_value(needed)
+                    .expect("validated")
+                    .0
+                    .as_str();
+                pulled_by.entry(req).or_default().insert(step);
+                if selected.insert(req) {
+                    queue.push(req);
+                }
+            }
+        }
+
+        selected
+            .into_iter()
+            .map(|name| {
+                let files = matched.remove(name).unwrap_or_default();
+                let steps = pulled_by
+                    .remove(name)
+                    .map(|set| set.into_iter().collect())
+                    .unwrap_or_default();
+                (name, Need { files, steps })
+            })
+            .collect()
     }
 }
 
-/// What is wrong with one step, on its own or in what it needs.
-fn refused(name: &str, step: &Step, steps: &BTreeMap<String, Step>) -> Vec<String> {
-    let mut wrong = Vec::new();
+/// Whether `name` is a valid lowercase identifier (`a-z`, then `a-z`, `0-9`, `-`).
+fn valid_name(name: &str) -> bool {
     let mut characters = name.chars();
-    let lowercase = characters
+    characters
         .next()
         .is_some_and(|first| first.is_ascii_lowercase())
-        && characters.all(|one| one.is_ascii_lowercase() || one.is_ascii_digit() || one == '-');
-    if !lowercase {
+        && characters.all(|one| one.is_ascii_lowercase() || one.is_ascii_digit() || one == '-')
+}
+
+/// Parses a file-set reference (`@name` or `!@name`), returning `(negated, name)`.
+fn group_ref(entry: &str) -> Option<(bool, &str)> {
+    let (negated, rest) = match entry.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, entry),
+    };
+    rest.strip_prefix('@').map(|name| (negated, name))
+}
+
+/// Validates one entry of a step's `files` list or a named file set.
+fn check_file_entry(
+    owner: &str,
+    entry: &str,
+    files: &BTreeMap<String, Vec<String>>,
+    wrong: &mut Vec<String>,
+) {
+    let body = entry.strip_prefix('!').unwrap_or(entry);
+    if let Some(group) = body.strip_prefix('@') {
+        if group.is_empty() || !files.contains_key(group) {
+            wrong.push(format!(
+                "`{owner}` reads `@{group}`, and no file set has that name"
+            ));
+        }
+        return;
+    }
+    if body.is_empty() || body.starts_with('/') {
+        wrong.push(format!(
+            "`{owner}` reads `{entry}`, which matches no file: a pattern starts at the \
+             root of the repository, with no `/` before it"
+        ));
+    }
+}
+
+/// Compiles validated pattern and file-set entries into ordered `Rule`s.
+fn compile_entries(entries: &[String], groups: &BTreeMap<String, Vec<Rule>>) -> Vec<Rule> {
+    entries
+        .iter()
+        .map(|entry| {
+            let (negated, body) = match entry.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, entry.as_str()),
+            };
+            if let Some(group) = body.strip_prefix('@') {
+                let compiled = groups[group].clone();
+                if negated {
+                    Rule::ExcludeGroup(compiled)
+                } else {
+                    Rule::IncludeGroup(compiled)
+                }
+            } else {
+                let parsed = Pattern::parse(body);
+                if negated {
+                    Rule::Exclude(parsed)
+                } else {
+                    Rule::Include(parsed)
+                }
+            }
+        })
+        .collect()
+}
+
+/// What is wrong with one step, on its own or in what it needs or comes after.
+fn refused(
+    name: &str,
+    step: &Step,
+    steps: &BTreeMap<String, Step>,
+    files: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if !valid_name(name) {
         wrong.push(format!(
             "`{name}` is not a name for a step: a lowercase letter, then lowercase letters, \
              digits and `-`"
@@ -157,17 +318,19 @@ fn refused(name: &str, step: &Step, steps: &BTreeMap<String, Step>) -> Vec<Strin
         wrong.push(format!("`{name}` has an empty command"));
     }
     for pattern in &step.files {
-        if pattern.is_empty() || pattern.starts_with('/') {
-            wrong.push(format!(
-                "`{name}` reads `{pattern}`, which matches no file: a pattern starts at the \
-                 root of the repository, with no `/` before it"
-            ));
-        }
+        check_file_entry(name, pattern, files, &mut wrong);
     }
     for needed in &step.needs {
         if !steps.contains_key(needed) {
             wrong.push(format!(
                 "`{name}` needs `{needed}`, and no step has that name"
+            ));
+        }
+    }
+    for after in &step.after {
+        if !steps.contains_key(after) {
+            wrong.push(format!(
+                "`{name}` comes after `{after}`, and no step has that name"
             ));
         }
     }
@@ -178,14 +341,15 @@ fn refused(name: &str, step: &Step, steps: &BTreeMap<String, Step>) -> Vec<Strin
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{KEPT, Step, Steps, WHOLE};
+    use super::{KEPT, Need, Step, Steps, WHOLE};
 
-    fn step(run: &[&str], files: &[&str], needs: &[&str]) -> Step {
+    fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
         let own = |list: &[&str]| list.iter().map(|&one| one.to_owned()).collect();
         Step {
             run: own(run),
             files: own(files),
             needs: own(needs),
+            after: own(after),
         }
     }
 
@@ -194,7 +358,7 @@ mod tests {
         assert_eq!(Steps::new(BTreeMap::new()).unwrap_err().len(), 1);
 
         for bad in ["", "Lint", "lint_rs", "1step", "a b", "a/b", "-a"] {
-            let map = BTreeMap::from([(bad.to_owned(), step(&["true"], &["**"], &[]))]);
+            let map = BTreeMap::from([(bad.to_owned(), step(&["true"], &["**"], &[], &[]))]);
             let err = Steps::new(map).expect_err(&format!("must refuse `{bad}`"));
             assert!(
                 err.iter()
@@ -204,7 +368,7 @@ mod tests {
         }
 
         for reserved in std::iter::once(WHOLE).chain(KEPT) {
-            let map = BTreeMap::from([(reserved.to_owned(), step(&["true"], &["**"], &[]))]);
+            let map = BTreeMap::from([(reserved.to_owned(), step(&["true"], &["**"], &[], &[]))]);
             let err = Steps::new(map).expect_err(&format!("must refuse `{reserved}`"));
             assert!(
                 err.iter()
@@ -215,13 +379,21 @@ mod tests {
     }
 
     #[test]
-    fn refuses_empty_commands_bad_patterns_unknown_needs_and_collects_all_at_once() {
+    fn refuses_empty_commands_bad_patterns_unknown_deps_and_collects_all_at_once() {
         let map = BTreeMap::from([
-            ("no-cmd".to_owned(), step(&[], &["**"], &[])),
-            ("blank".to_owned(), step(&["true", "   \t "], &["**"], &[])),
+            ("no-cmd".to_owned(), step(&[], &["**"], &[], &[])),
+            (
+                "blank".to_owned(),
+                step(&["true", "   \t "], &["**"], &[], &[]),
+            ),
             (
                 "bad-pat".to_owned(),
-                step(&["true"], &["", "/abs/path"], &["missing"]),
+                step(
+                    &["true"],
+                    &["", "!", "/abs/path", "!/abs", "@nope"],
+                    &["missing"],
+                    &["ghost"],
+                ),
             ),
         ]);
         let err = Steps::new(map).expect_err("must collect all step faults");
@@ -231,20 +403,110 @@ mod tests {
                 .any(|m| m.contains("`blank` has an empty command"))
         );
         assert!(err.iter().any(|m| m.contains("`bad-pat` reads ``")));
+        assert!(err.iter().any(|m| m.contains("`bad-pat` reads `!`")));
         assert!(
             err.iter()
                 .any(|m| m.contains("`bad-pat` reads `/abs/path`"))
+        );
+        assert!(err.iter().any(|m| m.contains("`bad-pat` reads `!/abs`")));
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`bad-pat` reads `@nope`, and no file set has that name"))
         );
         assert!(
             err.iter()
                 .any(|m| m.contains("`bad-pat` needs `missing`, and no step has that name"))
         );
-        assert_eq!(err.len(), 5, "{err:?}");
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`bad-pat` comes after `ghost`, and no step has that name"))
+        );
+        assert_eq!(err.len(), 9, "{err:?}");
+    }
+
+    #[test]
+    fn refuses_file_set_cycles_and_cross_needs_after_cycles() {
+        let files = BTreeMap::from([
+            ("a".to_owned(), vec!["@b".to_owned()]),
+            ("b".to_owned(), vec!["!@a".to_owned()]),
+        ]);
+        let map = BTreeMap::from([("one".to_owned(), step(&["true"], &["@a"], &[], &[]))]);
+        let err = Steps::with_files(map, files).unwrap_err();
+        assert_eq!(
+            err,
+            vec!["`a` includes `b` includes `a`: a file set includes itself"]
+        );
+
+        let cross = BTreeMap::from([
+            ("a".to_owned(), step(&["true"], &["**"], &["b"], &[])),
+            ("b".to_owned(), step(&["true"], &["**"], &[], &["a"])),
+        ]);
+        let err = Steps::new(cross).unwrap_err();
+        assert_eq!(
+            err,
+            vec!["`a` waits for `b` waits for `a`: a step waits for itself"]
+        );
+    }
+
+    #[test]
+    fn needs_pulls_in_prerequisites_while_after_does_not() {
+        let files = BTreeMap::from([
+            (
+                "docs".to_owned(),
+                vec!["docs/**".to_owned(), "*.md".to_owned()],
+            ),
+            (
+                "code".to_owned(),
+                vec!["**".to_owned(), "!@docs".to_owned(), "!e2e/**".to_owned()],
+            ),
+        ]);
+        let map = BTreeMap::from([
+            ("lint".to_owned(), step(&["true"], &["@code"], &[], &[])),
+            (
+                "build".to_owned(),
+                step(&["true"], &["src/**"], &[], &["lint"]),
+            ),
+            (
+                "test".to_owned(),
+                step(&["true"], &["tests/**"], &["build"], &["lint"]),
+            ),
+            (
+                "e2e".to_owned(),
+                step(&["true"], &["e2e/**"], &["build"], &["test"]),
+            ),
+        ]);
+        let steps = Steps::with_files(map, files).expect("sound");
+
+        // Docs-only change matches nothing (`!@docs` excludes it from `lint`).
+        assert!(steps.needed(&["docs/guide.md".to_owned()]).is_empty());
+
+        // `e2e` pulls in `build` via `needs`, but does NOT pull in `test` or `lint` (`after`).
+        let e2e_changed = ["e2e/flow.txt".to_owned()];
+        let needed = steps.needed(&e2e_changed);
+        assert_eq!(
+            needed,
+            BTreeMap::from([
+                (
+                    "build",
+                    Need {
+                        files: vec![],
+                        steps: vec!["e2e"],
+                    },
+                ),
+                (
+                    "e2e",
+                    Need {
+                        files: vec!["e2e/flow.txt"],
+                        steps: vec![],
+                    },
+                ),
+            ])
+        );
     }
 
     #[test]
     fn empty_files_list_is_valid_and_matches_nothing() {
-        let map = BTreeMap::from([("nightly".to_owned(), step(&["true"], &[], &[]))]);
+        let map = BTreeMap::from([("nightly".to_owned(), step(&["true"], &[], &[], &[]))]);
         let steps = Steps::new(map).expect("empty files list is sound");
         let changed = vec!["src/lib.rs".to_owned()];
         assert!(steps.needed(&changed).is_empty());

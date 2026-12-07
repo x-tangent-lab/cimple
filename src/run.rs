@@ -160,6 +160,7 @@ mod tests {
             run: run.iter().map(|&command| command.to_owned()).collect(),
             files: Vec::new(),
             needs: Vec::new(),
+            after: Vec::new(),
         };
         let steps = Steps::new(BTreeMap::from([("one".to_owned(), step)])).expect("is sound");
         let made = steps
