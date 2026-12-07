@@ -8,9 +8,9 @@ This describes cimple as it is on `main` on 6 December 2026. It stands alone: wh
 
 - It reads steps and optional named file sets (`[files]`). Each step has a name, a command or a list of commands, ordered include/exclude file patterns (with `!pattern` and `@group`), hard prerequisites (`needs`), and soft ordering gates (`after`).
 - It asks git which files changed since the work of a repository left a commit.
-- It decides which steps a change needs: those matching a changed file plus any prerequisites pulled in transitively through `needs` (`after` orders without pulling in).
+- It decides which steps a change needs: those matching a changed file plus any prerequisites pulled in transitively through `needs` (`after` orders without pulling in), optionally restricted to a named subset (`only`) and emitted as a JSON execution plan (`plan`).
 - It writes the needed steps as one static dependency graph in the `machine` library, and that library runs it. What `machine` does with parallel branches and `<` dependencies is the whole of the order: nothing else decides what runs or what is blocked.
-- It adds what `machine` does not know: which steps a change needs, and how each step ended.
+- It adds what `machine` does not know: which steps a change needs, how each step ended, and a structured JSON run report (`results`).
 - It says what it will do before anything runs, each step as it starts and as it ends, and how every step ended.
 - The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which `clic` (`v1.0.0`) reads.
 - It knows no language and no host: it reads no environment variable (`#[clic(no_env)]`), and prints no mark of a host.
@@ -38,10 +38,12 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 | `steps.<name>.retries` | whole number | `0` | Number of retries after an initial failure or timeout. |
 | `base` | text | it is an error, unless `everything` is `true` | The commit to compare with. |
 | `everything` | `true` or `false` | `false` | Every step is needed, whatever changed. |
+| `only` | a list of step names | no restriction | Restrict execution to these steps (intersected with needed steps, without re-pulling excluded `needs`). |
 | `jobs` | positive whole number | unlimited | Maximum number of steps running at once. |
 | `fail_fast` | `true` or `false` | `false` | Cancel remaining steps immediately when one fails. |
 | `stream` | `true` or `false` | `false` | Stream step output lines live, prefixed with `[<step>]`. |
 | `logs` | path | none | Folder where each step's stdout and stderr logs are written. |
+| `results` | path | none | File path where the structured JSON run report is written. |
 
 - A key that is none of these is an error.
 - Steps are named tables, never a list of tables, so that a second config file or CLI override changes one step by its name.
@@ -53,7 +55,7 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 - A pattern that is empty, bare `!`, starts with `/` (or `!/`), or references an unknown `@<name>` file set is refused.
 - A file set that includes itself, directly or through others, is refused.
 - A list of files may be empty. Such a step is needed only when every step is, or when pulled in via `needs`.
-- `needs` and `after` name steps of the description. A name that no step has is refused.
+- `needs` and `after` name steps of the description. A name that no step has is refused. Unknown step names in `only` are likewise refused all at once.
 - A step that waits for itself, directly or through others across `needs` and `after`, is refused.
 - Every acyclic dependency graph is accepted.
 - What is wrong with each file set and step is said all at once, one sentence for each thing. Cycles in `[files]` and in `[steps]` are checked once individual entries are sound.
@@ -121,6 +123,7 @@ It is run as `cimple run -c check.toml --base origin/main` (or `cimple run -c ch
 - A step listed only in `after` is never pulled in on its own: if it is not needed, it does not run and blocks nothing, while any step waiting on it still waits for the steps it waits for.
 - Every step is needed when a configuration file of the description (`-c` / `--config`), or its symlink target inside the repository, changed.
 - Every step is needed when git cannot say what changed, and with `everything`.
+- When `only` is non-empty, the scheduled set is the intersection of the change-selected steps and `only`. Excluded `needs` prerequisites are not re-pulled (allowing separate runners to execute one slice after upstream work already completed), while minimal DAG ordering is preserved among the remaining steps.
 
 With the description above, as the command says it:
 
@@ -204,6 +207,7 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 
 - Every step needed: `==> every step is needed:` and why. The reason is one of "`everything` is set", "git cannot say what changed since `<base>`", and "`<file>` of the description changed".
 - Otherwise the files: `==> no file changed since` and the commit, or `==> 1 file changed since` or `==> 3 files changed since` and the commit, then one line for each file, after four spaces.
+- When `only` is non-empty: `==> restricted to: <names>`.
 - Then one line for each step, in the order of the names: `==> lints is needed by Cargo.lock` (with `and 2 more` when other files match too), `==> api-build is needed for end-to-end` (with `and 1 more` when pulled in by multiple steps via `needs` and matching no file directly), or `==> format is not needed`.
 - When no step is needed: `==> no step is needed: nothing is to run`.
 - `==> lints started` (or `==> lints started (attempt 2)` on retries).
@@ -245,7 +249,7 @@ cimple knows no host. What a repository would write in the host's own file, for 
 - Give the commit that the change is based on, as `base`.
 - Run `cimple run`. Its exit status is the check, under one name that never changes.
 
-Left to the host's file, and not specified: folding the log, a summary of the run, and spreading the steps over several machines.
+Left to the host's file, and not specified: folding the log, rendering a host-specific summary (which can read the JSON written by `--results`), and distributing work across multiple machines (which can drive a matrix from `cimple plan` and run each slice with `--only`).
 
 What ran on a host so far is the check of this repository alone, on GitHub Actions. It is made of plain commands: the format, the lints, the tests, and a step that shows what the command says for each change of the examples. The changes of the examples are made up, and the test gives the commit to compare with. So nothing read what a pull request or a push of a host gives.
 
@@ -258,29 +262,29 @@ A program that uses the library can:
 - Describe a step, with `Step`: `run` or `exec`, `files`, hard `needs`, soft `after`, and optional `dir`, `env`, `timeout`, and `retries`.
 - Read steps by name, with `Steps::new` or `Steps::with_files` (supplying `[files]` sets). It gives steps that are sound, or everything that is wrong with them. `Steps::all` and `Steps::files` give them back.
 - Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with a `Need` naming the changed `files` that matched it and the needed `steps` that pulled it in through `needs`.
+- Build a JSON-serializable execution `Plan` (`Selection`, `StepPlan`, `Plan::to_json`) with `Steps::plan(selection, only)`, capturing topological `order`, parallel `waves`, match reasons (`files`, `pulled_by`), and minimal `waits_for` edges while validating `only` step names.
 - Make the machine of some steps, with `Steps::machine` or `Steps::machine_with(needed, fail_fast)`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
-- Run it, with `Made::run` (in the current folder) or `Made::run_with(&RunOptions { dir, jobs, logs, stream, cancel }, tell)`. `tell` (`impl FnMut(Told) + Send`) is told `Told::Started`, `Told::Line` (when streaming), `Told::Retrying`, and `Told::Ended` (with `end`, `timed_out`, `status`, `output`, `errors`, `duration`), one at a time. It gets back the `End` of each step of the machine: `Passed`, `Failed` or `Blocked`.
+- Run it, with `Made::run` (in the current folder), `Made::run_with(&RunOptions { dir, jobs, logs, stream, cancel }, tell)` (returning `BTreeMap<String, End>`), or `Made::run_report(&steps, &options, tell)` (returning a JSON-serializable `Report` with `passed`, `duration_ms`, and per-step `StepResult { status: StepStatus, timed_out, exit_status, attempts, duration_ms }`, plus `Report::not_needed` and `Report::to_json`). `tell` (`impl FnMut(Told) + Send`) is told `Told::Started`, `Told::Line` (when streaming), `Told::Retrying`, and `Told::Ended` (with `end`, `timed_out`, `status`, `output`, `errors`, `duration`), one at a time.
 - Ask git for the root of the repository that holds a folder, with `root`, and for the files that changed since the work left a commit, with `changed`, which gives nothing when git cannot say.
 
-A step that is not needed is a step that is not in the machine. Only the command says "not needed".
-
-The crate has one feature, `command`, which is on by default: it builds the `cimple` command and brings `clic`. Without it, the library depends on `machine` (with feature `run`) and `serde`.
+The crate has one feature, `command`, which is on by default: it builds the `cimple` command and brings `clic`. Without it, the library depends on `machine` (with feature `run`), `serde`, and `serde_json`.
 
 ## The command
 
-- `cimple run` says what it will do, runs the steps that are needed, and says how each ended.
+- `cimple run` says what it will do, runs the steps that are needed, says how each ended, and optionally writes the JSON `Report` to `--results <file>` (creating parent folders as needed, even when a step fails or nothing is needed).
+- `cimple plan` prints the JSON `Plan` for the change (and any `--only` filter) to stdout without running anything.
 - `cimple machine` prints the machine that a run would run. It needs `base` or `everything` as a run does, and asks git the same way. When no step is needed, it says so on its standard error and prints nothing.
 - Built-in `clic` flags work on the command: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable, TOML or JSON), `--unset <path>`, `--print-config`, `--print-default-config`, and `--completions <bash|zsh|fish>`.
-- Options accept both POSIX flags (`--base main`, `--everything`, `--steps.<name>.run=...`) and bare `key=value` overrides (`base=main`, `everything=true`).
+- Options accept both POSIX flags (`--base main`, `--everything`, `--only a --only b`, `--results out.json`, `--steps.<name>.run=...`) and bare `key=value` overrides (`base=main`, `everything=true`).
 
 The keys are those of "A description". The command holds what the library is given, under the same names, plus config-file change detection (making every step needed when a `-c` config file changed) and Unix `SIGINT`/`SIGTERM` cancellation forwarding to `Cancel`.
 
 It ends with one of four classes of codes:
 
-- 0 when no step failed, for `cimple machine` when it could make the machine or had none to make, and for built-in meta-actions (`--help`, `--version`, `--print-config`, `--completions`).
-- 1 when a step failed.
+- 0 when no step failed, for `cimple plan`, for `cimple machine` when it could make the machine or had none to make, and for built-in meta-actions (`--help`, `--version`, `--print-config`, `--completions`).
+- 1 when a step failed (after writing `--results` if requested).
 - `128 + signal` (130 for `SIGINT`, 143 for `SIGTERM`) when stopped by a signal.
-- 125 (`clic::exit::FAILED`) when it cannot do what it is asked: bad CLI usage or config files, steps that are refused, no `base` and no `everything`, a folder that is in no git repository, a git that cannot start, or a machine that `machine` refuses.
+- 125 (`clic::exit::FAILED`) when it cannot do what it is asked: bad CLI usage or config files, steps that are refused, unknown names in `only`, no `base` and no `everything`, a folder that is in no git repository, a git that cannot start, a machine that `machine` refuses, or a `--results` file that cannot be written.
 
 ## Requirements and limits
 
@@ -312,8 +316,9 @@ Relevant `machine v0.2.0` contracts that `cimple` relies on:
 - `src/steps.rs`: the steps of a description: what each one says, what is refused when they are read, and which of them a change needs.
 - `src/pattern.rs`: whether the path of a file matches a pattern.
 - `src/order.rs`: the order between steps: cycle detection, transitive closure, wave/topological ordering, and transitive reduction for any subset of steps.
+- `src/plan.rs`: execution planning for a change: match reasons, step subsetting (`only`), minimal DAG edges, parallel waves, and JSON serialization.
 - `src/made.rs`: the machine that the steps of a change make: its text, as a machine file, and the machine that runs.
-- `src/run.rs`: a run of that machine: what it tells as it goes, and how each step ended.
+- `src/run.rs`: a run of that machine: what it tells as it goes, how each step ended, and the JSON-serializable run report.
 - `src/change.rs`: what changed in a repository since a commit, as git says it.
 - `src/main.rs`: the `cimple` command.
 - `tests/repositories.rs`: the tests that need a git repository.
@@ -341,6 +346,7 @@ The tests check these properties:
 - **The README shows what the command does.** The machine that the command prints is the one shown, and a run matches the header and summary verbatim while keeping every step's output attached to its event line and verifying every step starts before it ends.
 - **CLI edge cases and refusals.** Missing `base`, non-git folder refusal vs git-free `--everything`, running from a subdirectory, multi-file TOML/JSON chains with `--unset`, symlinked config file retargeting, `cimple machine` with nothing needed, and unknown verbs.
 - **Step and run controls.** Library and CLI tests cover `exec` (no shell expansion), per-step `dir` and `env`, `timeout` (process-group termination and `@timeout` reporting), `retries` (retry until pass and preserving last failure status on exhaustion), `fail_fast` (early cancellation of slow parallel siblings), `jobs` concurrency cap, `stream` live prefixed output, `logs` file writing, and elapsed durations.
+- **Planning, subsetting, and JSON reports.** Library and CLI tests cover `cimple plan` (empty, changed, waves, `pulled_by`, `waits_for`, JSON round-trip, no execution), `--only` subsetting across `plan`/`machine`/`run` (no re-pulling of excluded `needs`, preserved DAG edges, empty intersection, unknown name refusal), and `--results` JSON reporting across empty, passing, retried, failed, timed-out, blocked, not-needed, and unwritable paths.
 - **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
 - **The examples end as they say.** Each of the thirteen changes runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
@@ -391,8 +397,6 @@ The investigation that led here compares about fifty tools, with its sources. It
 
 ## Not built
 
-- `cimple plan`: prints what a run would do, as JSON, and runs nothing, plus step subsetting (`only`) for multi-runner fan-out.
-- The key `results`, a path: a file where the end of each step is written, as JSON.
 - cimple as the check of a repository on a host, with what a pull request and a push give, and a way for that repository to get the command.
 - More examples. Two exist.
 
@@ -403,8 +407,7 @@ Left for later, each with why it waits:
 | A version of cimple that another repository fetches | The owner: "don't worry about managing the version of the tool for now, since nothing else uses it." |
 | One step for several versions or platforms | `machine` does it with values given to a step. How a description says it is not thought through. |
 | A step that is a machine of the repository | For what a command line cannot say: wait for a person, custom loops. |
-| Folding the log and a summary, for a host | cimple prints no mark of a host. The text would have to come from the repository. |
-| Spreading the steps over several machines of a host | Waits for `cimple plan` and `only`. |
+| Folding the log and a summary, for a host | cimple prints no mark of a host. The text would have to come from the repository (which can read `--results`). |
 | A record of what passed | Left out with the owner's "ok". |
 
 ## Open
