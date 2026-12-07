@@ -2,6 +2,8 @@
 //! refused when they are read, and which of them a change needs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
@@ -11,19 +13,22 @@ use crate::pattern::{Matcher, Pattern, Rule};
 /// The name of the machine that the steps make, which no step takes.
 pub(crate) const WHOLE: &str = "check";
 
-/// The names that a machine file keeps for itself: the machine that runs
-/// steps side by side, and the words of the language.
-const KEPT: [&str; 4] = ["all", "use", "as", "type"];
+/// The names that a machine file keeps for itself: the standard combinators
+/// `cimple` imports, and the words of the language.
+const KEPT: [&str; 5] = ["all", "fail-fast", "use", "as", "type"];
 
 /// A step, as a description gives it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
-    /// Its commands, each a command line for the shell: one, or a list.
-    /// They run in order in one shell, and the first that fails ends the
-    /// step.
-    #[serde(deserialize_with = "several")]
+    /// Its shell commands: one, or a list run in order in one shell, ending
+    /// at the first that fails. Mutually exclusive with `exec`.
+    #[serde(default, deserialize_with = "several")]
     pub run: Vec<String>,
+    /// A program and its arguments, run with no shell. Mutually exclusive
+    /// with `run`.
+    #[serde(default)]
+    pub exec: Vec<String>,
     /// The patterns of the files that it reads, each from the root of the
     /// repository, evaluated in order. `**` says every file, `!` excludes
     /// matching paths, and `@name` (or `!@name`) references a named file set.
@@ -36,6 +41,18 @@ pub struct Step {
     /// before this step starts; otherwise they are skipped and block nothing.
     #[serde(default, deserialize_with = "several")]
     pub after: Vec<String>,
+    /// Optional working directory relative to the repository root.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Optional environment variables applied to this step.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional time limit for one attempt (e.g. `"30s"`, `"10m"`, `"1h30m"`).
+    #[serde(default)]
+    pub timeout: Option<String>,
+    /// Number of retries after an initial failure or timeout (`0` = run once).
+    #[serde(default)]
+    pub retries: u32,
 }
 
 /// Why a change needs a step.
@@ -62,6 +79,47 @@ fn several<'de, D: Deserializer<'de>>(data: D) -> Result<Vec<String>, D::Error> 
     })
 }
 
+/// Parses a positive compact duration (`500ms`, `30s`, `10m`, `1h30m`, `2d`)
+/// matching the `machine` language's duration tokens.
+pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut at = 0;
+    let mut total = Duration::ZERO;
+    while at < bytes.len() {
+        let num_start = at;
+        while at < bytes.len() && bytes[at].is_ascii_digit() {
+            at += 1;
+        }
+        if at == num_start {
+            return None;
+        }
+        let value: u64 = trimmed[num_start..at].parse().ok()?;
+        let unit_start = at;
+        while at < bytes.len() && bytes[at].is_ascii_alphabetic() {
+            at += 1;
+        }
+        if at == unit_start {
+            return None;
+        }
+        let piece = match &trimmed[unit_start..at] {
+            "d" => Duration::from_secs(value.checked_mul(86_400)?),
+            "h" => Duration::from_secs(value.checked_mul(3_600)?),
+            "m" => Duration::from_secs(value.checked_mul(60)?),
+            "s" => Duration::from_secs(value),
+            "ms" => Duration::from_millis(value),
+            "us" => Duration::from_micros(value),
+            "ns" => Duration::from_nanos(value),
+            _ => return None,
+        };
+        total = total.checked_add(piece)?;
+    }
+    (!total.is_zero()).then_some(total)
+}
+
 /// The steps of a description, read and found sound: each has a name that a
 /// machine can hold, commands, sound patterns and file-set references, and
 /// acyclic `needs` and `after` edges.
@@ -70,6 +128,7 @@ pub struct Steps {
     steps: BTreeMap<String, Step>,
     files: BTreeMap<String, Vec<String>>,
     rules: BTreeMap<String, Vec<Rule>>,
+    timeouts: BTreeMap<String, Duration>,
     waits: Waits,
 }
 
@@ -101,8 +160,14 @@ impl Steps {
         if steps.is_empty() {
             wrong.push("no step is described".to_owned());
         }
+        let mut timeouts = BTreeMap::new();
         for (name, step) in &steps {
             wrong.extend(refused(name, step, &steps, &files));
+            if let Some(raw) = &step.timeout
+                && let Some(duration) = parse_duration(raw)
+            {
+                timeouts.insert(name.clone(), duration);
+            }
         }
         if !wrong.is_empty() {
             return Err(wrong);
@@ -149,6 +214,7 @@ impl Steps {
             steps,
             files,
             rules,
+            timeouts,
             waits,
         })
     }
@@ -161,6 +227,11 @@ impl Steps {
     /// The named file sets, by name.
     pub fn files(&self) -> &BTreeMap<String, Vec<String>> {
         &self.files
+    }
+
+    /// Parsed timeout duration for a step, if set.
+    pub(crate) fn timeout(&self, name: &str) -> Option<Duration> {
+        self.timeouts.get(name).copied()
     }
 
     /// Every step that each step waits for: those it needs or comes after,
@@ -311,11 +382,51 @@ fn refused(
             "`{name}` is not a name for a step: the machine of the steps keeps it"
         ));
     }
-    if step.run.is_empty() {
-        wrong.push(format!("`{name}` has no command"));
+    match (step.run.is_empty(), step.exec.is_empty()) {
+        (true, true) => {
+            wrong.push(format!("`{name}` has no command: give `run` or `exec`"));
+        }
+        (false, false) => {
+            wrong.push(format!(
+                "`{name}` gives both `run` and `exec`: give one only"
+            ));
+        }
+        (false, true) => {
+            if step.run.iter().any(|command| command.trim().is_empty()) {
+                wrong.push(format!("`{name}` has an empty command"));
+            }
+        }
+        (true, false) => {
+            if step.exec[0].trim().is_empty() {
+                wrong.push(format!("`{name}` has an empty program in `exec`"));
+            }
+        }
     }
-    if step.run.iter().any(|command| command.trim().is_empty()) {
-        wrong.push(format!("`{name}` has an empty command"));
+    if let Some(dir) = &step.dir
+        && (dir.is_empty() || Path::new(dir).is_absolute())
+    {
+        wrong.push(format!(
+            "`{name}` has `dir = \"{dir}\"`: a working directory must be relative to the \
+             repository root"
+        ));
+    }
+    for key in step.env.keys() {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            wrong.push(format!(
+                "`{name}` has an invalid environment variable name `{key}`"
+            ));
+        }
+    }
+    if let Some(raw) = &step.timeout
+        && parse_duration(raw).is_none()
+    {
+        wrong.push(format!(
+            "`{name}` has `timeout = \"{raw}\"`: expected a positive duration such as `30s`, \
+             `10m`, or `1h30m`"
+        ));
+    }
+    if step.retries == u32::MAX {
+        wrong.push(format!("`{name}` has too many retries"));
     }
     for pattern in &step.files {
         check_file_entry(name, pattern, files, &mut wrong);
@@ -340,8 +451,9 @@ fn refused(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
-    use super::{KEPT, Need, Step, Steps, WHOLE};
+    use super::{KEPT, Need, Step, Steps, WHOLE, parse_duration};
 
     fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
         let own = |list: &[&str]| list.iter().map(|&one| one.to_owned()).collect();
@@ -350,6 +462,19 @@ mod tests {
             files: own(files),
             needs: own(needs),
             after: own(after),
+            ..Step::default()
+        }
+    }
+
+    #[test]
+    fn parses_durations_and_refuses_zero_or_invalid() {
+        assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
+        assert_eq!(parse_duration("1h30m"), Some(Duration::from_secs(5_400)));
+        assert_eq!(parse_duration("2d"), Some(Duration::from_secs(172_800)));
+        for bad in ["", "0s", "10", "s", "-5s", "10w", "1h 30m"] {
+            assert_eq!(parse_duration(bad), None, "must reject `{bad}`");
         }
     }
 
@@ -379,13 +504,24 @@ mod tests {
     }
 
     #[test]
-    fn refuses_empty_commands_bad_patterns_unknown_deps_and_collects_all_at_once() {
+    fn refuses_step_option_faults_and_collects_all_at_once() {
+        let mut both = step(&["true"], &["**"], &[], &[]);
+        both.exec = vec!["true".to_owned()];
+        both.dir = Some("/etc".to_owned());
+        both.env.insert("BAD=KEY".to_owned(), "1".to_owned());
+        both.timeout = Some("0s".to_owned());
+
+        let mut bad_exec = step(&[], &["**"], &[], &[]);
+        bad_exec.exec = vec!["  ".to_owned()];
+
         let map = BTreeMap::from([
             ("no-cmd".to_owned(), step(&[], &["**"], &[], &[])),
             (
                 "blank".to_owned(),
                 step(&["true", "   \t "], &["**"], &[], &[]),
             ),
+            ("both".to_owned(), both),
+            ("bad-exec".to_owned(), bad_exec),
             (
                 "bad-pat".to_owned(),
                 step(
@@ -401,6 +537,26 @@ mod tests {
         assert!(
             err.iter()
                 .any(|m| m.contains("`blank` has an empty command"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`both` gives both `run` and `exec`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`both` has `dir = \"/etc\"`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`both` has an invalid environment variable name `BAD=KEY`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`both` has `timeout = \"0s\"`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`bad-exec` has an empty program in `exec`"))
         );
         assert!(err.iter().any(|m| m.contains("`bad-pat` reads ``")));
         assert!(err.iter().any(|m| m.contains("`bad-pat` reads `!`")));
@@ -421,7 +577,7 @@ mod tests {
             err.iter()
                 .any(|m| m.contains("`bad-pat` comes after `ghost`, and no step has that name"))
         );
-        assert_eq!(err.len(), 9, "{err:?}");
+        assert_eq!(err.len(), 14, "{err:?}");
     }
 
     #[test]
