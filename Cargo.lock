@@ -9,6 +9,7 @@ dependencies = [
  "clic",
  "machine",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

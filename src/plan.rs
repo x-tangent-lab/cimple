@@ -1,0 +1,266 @@
+//! Execution planning for a change: why steps are selected, step subsetting
+//! (`only`), minimal DAG edges, and topological waves, serializable as JSON.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::order;
+use crate::steps::{Need, Steps};
+
+/// How the set of candidate needed steps was selected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Selection {
+    /// Every step was selected, with the reason why.
+    Everything { reason: String },
+    /// Steps were selected from the files changed since `base`.
+    Changed { base: String, files: Vec<String> },
+}
+
+/// Planned status, reasons, and dependencies for one step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepPlan {
+    /// Whether this step is scheduled to run.
+    pub needed: bool,
+    /// Changed files that directly matched this step's `files` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Needed steps that directly pulled this step in via `needs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulled_by: Vec<String>,
+    /// Minimal direct predecessors among the scheduled steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<String>,
+    /// 0-based execution wave among scheduled steps (`None` if not needed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave: Option<usize>,
+}
+
+/// Complete execution plan for a description and change, serializable as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    /// How the change was determined (`everything` or `changed`).
+    pub selection: Selection,
+    /// Step subset filter (`only`), when one was applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
+    /// Topological execution order of scheduled steps (by wave, then name).
+    pub order: Vec<String>,
+    /// Scheduled steps grouped into parallel execution waves.
+    pub waves: Vec<Vec<String>>,
+    /// Planned details for every step in the description, by name.
+    pub steps: BTreeMap<String, StepPlan>,
+}
+
+impl Plan {
+    /// Formats the plan as pretty-printed JSON.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|err| err.to_string())
+    }
+}
+
+impl Steps {
+    /// Plans which steps a change needs, optionally restricting execution to
+    /// `only` (validated against the steps in `self`).
+    ///
+    /// When `only` is non-empty, the scheduled set is the intersection of the
+    /// change-selected steps and `only`, keeping minimal DAG ordering among
+    /// the remaining steps. Unknown step names in `only` are refused all at
+    /// once.
+    pub fn plan<'a>(
+        &self,
+        selection: Selection,
+        only: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Plan, Vec<String>> {
+        let mut wrong = Vec::new();
+        let mut filter: BTreeSet<&str> = BTreeSet::new();
+        for name in only {
+            if let Some((known, _)) = self.all().get_key_value(name) {
+                filter.insert(known.as_str());
+            } else {
+                wrong.push(format!("`only` names `{name}`, and no step has that name"));
+            }
+        }
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
+
+        let matched: BTreeMap<&str, Need<'_>> = match &selection {
+            Selection::Everything { .. } => BTreeMap::new(),
+            Selection::Changed { files, .. } => self.needed(files),
+        };
+        let selected: BTreeSet<&str> = match &selection {
+            Selection::Everything { .. } => self
+                .all()
+                .keys()
+                .map(String::as_str)
+                .filter(|name| filter.is_empty() || filter.contains(name))
+                .collect(),
+            Selection::Changed { .. } => matched
+                .keys()
+                .copied()
+                .filter(|name| filter.is_empty() || filter.contains(name))
+                .collect(),
+        };
+
+        let scheduled = order::dag(&selected, self.waits());
+        let mut order = Vec::with_capacity(scheduled.len());
+        let mut waves: Vec<Vec<String>> = Vec::new();
+        let mut by_step: BTreeMap<&str, (usize, Vec<String>)> = BTreeMap::new();
+        for item in scheduled {
+            order.push(item.step.to_owned());
+            if waves.len() <= item.wave {
+                waves.resize_with(item.wave + 1, Vec::new);
+            }
+            waves[item.wave].push(item.step.to_owned());
+            by_step.insert(
+                item.step,
+                (
+                    item.wave,
+                    item.after.into_iter().map(str::to_owned).collect(),
+                ),
+            );
+        }
+
+        let steps = self
+            .all()
+            .keys()
+            .map(|name| {
+                let key = name.as_str();
+                let plan = if let Some((wave, waits_for)) = by_step.remove(key) {
+                    let (files, pulled_by) = match matched.get(key) {
+                        Some(need) => (
+                            need.files.iter().map(|&f| f.to_owned()).collect(),
+                            need.steps.iter().map(|&s| s.to_owned()).collect(),
+                        ),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    StepPlan {
+                        needed: true,
+                        files,
+                        pulled_by,
+                        waits_for,
+                        wave: Some(wave),
+                    }
+                } else {
+                    StepPlan {
+                        needed: false,
+                        files: Vec::new(),
+                        pulled_by: Vec::new(),
+                        waits_for: Vec::new(),
+                        wave: None,
+                    }
+                };
+                (name.clone(), plan)
+            })
+            .collect();
+
+        let only = filter.into_iter().map(str::to_owned).collect();
+        Ok(Plan {
+            selection,
+            only,
+            order,
+            waves,
+            steps,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Plan, Selection};
+    use crate::steps::{Step, Steps};
+
+    fn step(files: &[&str], needs: &[&str], after: &[&str]) -> Step {
+        let own = |list: &[&str]| list.iter().map(|&one| one.to_owned()).collect();
+        Step {
+            run: vec!["true".to_owned()],
+            files: own(files),
+            needs: own(needs),
+            after: own(after),
+            ..Step::default()
+        }
+    }
+
+    #[test]
+    fn plan_builds_waves_reasons_only_filter_and_round_trips_json() {
+        let steps = Steps::new(BTreeMap::from([
+            ("api-build".to_owned(), step(&["api/**"], &[], &[])),
+            ("web-build".to_owned(), step(&["web/**"], &[], &[])),
+            (
+                "api-tests".to_owned(),
+                step(&["api/**"], &["api-build"], &[]),
+            ),
+            (
+                "end-to-end".to_owned(),
+                step(
+                    &["api/**", "web/**", "e2e/**"],
+                    &["api-build", "web-build"],
+                    &["api-tests"],
+                ),
+            ),
+        ]))
+        .expect("sound");
+
+        // Changing `e2e/flow.txt` pulls in both builds in wave 0 and runs `end-to-end` in wave 1.
+        let plan = steps
+            .plan(
+                Selection::Changed {
+                    base: "main".to_owned(),
+                    files: vec!["e2e/flow.txt".to_owned()],
+                },
+                std::iter::empty(),
+            )
+            .expect("planned");
+        assert_eq!(plan.order, ["api-build", "web-build", "end-to-end"]);
+        assert_eq!(
+            plan.waves,
+            vec![
+                vec!["api-build".to_owned(), "web-build".to_owned()],
+                vec!["end-to-end".to_owned()],
+            ]
+        );
+        assert_eq!(plan.steps["api-build"].pulled_by, ["end-to-end"]);
+        assert_eq!(plan.steps["end-to-end"].files, ["e2e/flow.txt"]);
+        assert_eq!(
+            plan.steps["end-to-end"].waits_for,
+            ["api-build", "web-build"]
+        );
+        assert!(!plan.steps["api-tests"].needed);
+
+        // JSON round-trip preserves exact plan.
+        let json = serde_json::to_string(&plan).expect("serializes");
+        let back: Plan = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, plan);
+
+        // `only` restricts scheduled steps without re-pulling excluded prerequisites.
+        let sliced = steps
+            .plan(
+                Selection::Everything {
+                    reason: "`everything` is set".to_owned(),
+                },
+                ["api-build", "end-to-end"],
+            )
+            .expect("sliced");
+        assert_eq!(sliced.only, ["api-build", "end-to-end"]);
+        assert_eq!(sliced.order, ["api-build", "end-to-end"]);
+        assert_eq!(sliced.steps["end-to-end"].waits_for, ["api-build"]);
+        assert!(!sliced.steps["web-build"].needed);
+
+        // Unknown names in `only` are collected and refused.
+        let err = steps
+            .plan(
+                Selection::Everything {
+                    reason: "`everything` is set".to_owned(),
+                },
+                ["nope", "also-missing"],
+            )
+            .unwrap_err();
+        assert_eq!(err.len(), 2);
+        assert!(err[0].contains("`only` names `nope`"));
+        assert!(err[1].contains("`only` names `also-missing`"));
+    }
+}
