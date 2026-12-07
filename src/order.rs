@@ -102,3 +102,118 @@ pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<(&'a str,
         .map(|step| (step, direct.remove(step).unwrap_or_default()))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{dag, waits};
+
+    fn needs(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        entries
+            .iter()
+            .map(|(name, deps)| {
+                (
+                    (*name).to_owned(),
+                    deps.iter().map(|&d| d.to_owned()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn detects_direct_and_indirect_cycles_without_prefix_noise() {
+        let self_loop = waits(&needs(&[("a", &["a"])])).unwrap_err();
+        assert_eq!(self_loop, "`a` needs `a`: a step needs itself");
+
+        let two = waits(&needs(&[("a", &["b"]), ("b", &["a"])])).unwrap_err();
+        assert_eq!(two, "`a` needs `b` needs `a`: a step needs itself");
+
+        // `a` leads into the cycle `b -> c -> d -> b` and must not appear in the message.
+        let prefixed = waits(&needs(&[
+            ("a", &["b"]),
+            ("b", &["c"]),
+            ("c", &["d"]),
+            ("d", &["b"]),
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            prefixed,
+            "`b` needs `c` needs `d` needs `b`: a step needs itself"
+        );
+    }
+
+    /// For every 4-step acyclic graph and non-empty subset, `dag` is in strict
+    /// topological order, is transitively reduced (no redundant edges), and
+    /// has the exact same reachability as `waits` restricted to the subset.
+    #[test]
+    fn dag_is_topological_and_transitively_reduced_for_all_four_step_graphs() {
+        let names = ["a", "b", "c", "d"];
+        let pairs: Vec<(usize, usize)> = (0..4)
+            .flat_map(|later| (0..later).map(move |earlier| (later, earlier)))
+            .collect();
+        for mask in 0..1u32 << pairs.len() {
+            let mut map: BTreeMap<String, Vec<String>> =
+                names.iter().map(|&n| (n.to_owned(), Vec::new())).collect();
+            for (bit, &(later, earlier)) in pairs.iter().enumerate() {
+                if mask >> bit & 1 == 1 {
+                    map.get_mut(names[later])
+                        .unwrap()
+                        .push(names[earlier].to_owned());
+                }
+            }
+            let closure = waits(&map).expect("acyclic");
+            for sub in 1..1u32 << 4 {
+                let subset: BTreeSet<&str> = (0..4)
+                    .filter(|i| sub >> i & 1 == 1)
+                    .map(|i| names[i])
+                    .collect();
+                let ordered = dag(&subset, &closure);
+                assert_eq!(ordered.len(), subset.len());
+
+                let pos: BTreeMap<&str, usize> = ordered
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (step, _))| (*step, idx))
+                    .collect();
+                let edges: BTreeMap<&str, BTreeSet<&str>> = ordered
+                    .iter()
+                    .map(|(step, deps)| (*step, deps.iter().copied().collect()))
+                    .collect();
+
+                // Topological order: every direct predecessor appears strictly earlier.
+                for (step, deps) in &ordered {
+                    for dep in deps {
+                        assert!(pos[dep] < pos[step], "{dep} must precede {step}");
+                    }
+                }
+
+                // Compute reachability of `dag` and verify exact equality with restricted `waits`.
+                let mut reach: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+                for (step, deps) in &ordered {
+                    let mut all = BTreeSet::new();
+                    for dep in deps {
+                        all.insert(*dep);
+                        all.extend(reach[dep].iter().copied());
+                    }
+                    let expected: BTreeSet<&str> = closure[*step]
+                        .iter()
+                        .filter_map(|other| subset.get(other.as_str()).copied())
+                        .collect();
+                    assert_eq!(all, expected);
+                    // Minimal (transitively reduced): no direct edge is reachable via another edge.
+                    for dep in deps {
+                        assert!(
+                            !deps
+                                .iter()
+                                .any(|other| other != dep && reach[other].contains(dep)),
+                            "redundant edge {step} < {dep} in {ordered:?}"
+                        );
+                    }
+                    reach.insert(*step, all);
+                }
+                assert_eq!(edges.len(), subset.len());
+            }
+        }
+    }
+}
