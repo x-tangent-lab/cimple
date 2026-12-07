@@ -22,12 +22,15 @@ pub(crate) struct StepMeta {
     pub(crate) retries: u32,
 }
 
-/// The machine of the steps that a change needs.
+/// A compiled `machine` representing the needed steps and their DAG order.
+///
+/// Built by [`Steps::machine`] or [`Steps::machine_with`], and executed via
+/// [`Made::run`], [`Made::run_with`], or [`Made::run_report`].
 #[derive(Debug, Clone)]
 pub struct Made {
-    /// Its machine file, in the layout of the language.
+    /// Canonical `.machine` source text formatted by `machine::format_module`.
     pub text: String,
-    /// The steps that it holds, in the order of their names.
+    /// Names of the steps included in this machine, sorted alphabetically.
     pub steps: Vec<String>,
     pub(crate) flat: Flat,
     pub(crate) state_steps: BTreeMap<String, String>,
@@ -35,9 +38,15 @@ pub struct Made {
 }
 
 impl Steps {
-    /// Makes the machine of the steps that `needed` names, or none when it
-    /// names no step. Equivalent to [`Steps::machine_with`] with
-    /// `fail_fast = false`.
+    /// Compiles the steps named by `needed` into a [`Made`] machine, or
+    /// returns `Ok(None)` when `needed` is empty.
+    ///
+    /// Equivalent to [`Steps::machine_with`] with `fail_fast = false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `needed` names an unknown step or if `machine`
+    /// rejects the generated module.
     pub fn machine<'a>(
         &self,
         needed: impl IntoIterator<Item = &'a str>,
@@ -45,15 +54,20 @@ impl Steps {
         self.machine_with(needed, false)
     }
 
-    /// Makes the machine of the steps that `needed` names, or none when it
-    /// names no step. When two or more steps are needed, they form one
-    /// static dependency graph under `all` (or `fail-fast` when `fail_fast`
-    /// is `true`) in wave/topological order, with minimal `<` edges between
-    /// steps. A step that is left out is passed over: the steps that wait
-    /// for it wait, in its place, for the steps that it waits for.
+    /// Compiles the steps named by `needed` into a [`Made`] machine, or
+    /// returns `Ok(None)` when `needed` is empty.
     ///
-    /// A name that is no step is an error, and so is anything that the
-    /// machine language refuses in the machine.
+    /// When two or more steps are needed, they form one static dependency
+    /// graph under `all(...)` (or `fail-fast(...)` when `fail_fast` is `true`)
+    /// in wave/topological order, with minimal `<` edges between steps. Any
+    /// step omitted from `needed` is bypassed transitively: steps waiting on
+    /// it still wait on its included ancestors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `needed` names an unknown step or if `machine`
+    /// rejects the generated module during formatting, loading, flattening,
+    /// or checking.
     pub fn machine_with<'a>(
         &self,
         needed: impl IntoIterator<Item = &'a str>,

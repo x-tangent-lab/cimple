@@ -8,17 +8,33 @@ use serde::{Deserialize, Serialize};
 use crate::order;
 use crate::steps::{Need, Steps};
 
-/// How the set of candidate needed steps was selected.
+/// How the candidate set of needed steps was selected for a [`Plan`].
+///
+/// Serializes as an internally tagged JSON object (`"kind": "everything"` or
+/// `"kind": "changed"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Selection {
-    /// Every step was selected, with the reason why.
-    Everything { reason: String },
-    /// Steps were selected from the files changed since `base`.
-    Changed { base: String, files: Vec<String> },
+    /// Every step in the description was selected as a candidate.
+    Everything {
+        /// Human-readable reason why every step was selected (for example,
+        /// ``"`everything` is set"`` or a changed configuration file).
+        reason: String,
+    },
+    /// Candidate steps were selected by matching changed files against step
+    /// `files` rules and pulling in transitive `needs`.
+    Changed {
+        /// Git commit or ref the repository was compared against.
+        base: String,
+        /// Changed file paths relative to the repository root (`/`-separated).
+        files: Vec<String>,
+    },
 }
 
-/// Planned status, reasons, and dependencies for one step.
+/// Planned status, selection reasons, and minimal wait edges for one step in a [`Plan`].
+///
+/// Empty lists (`files`, `pulled_by`, `waits_for`) and `wave: None` are
+/// omitted when serialized to JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepPlan {
     /// Whether this step is scheduled to run.
@@ -26,10 +42,11 @@ pub struct StepPlan {
     /// Changed files that directly matched this step's `files` rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    /// Needed steps that directly pulled this step in via `needs`.
+    /// Needed steps that directly pulled this step in via hard `needs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulled_by: Vec<String>,
-    /// Minimal direct predecessors among the scheduled steps.
+    /// Minimal direct predecessors (transitive reduction of `needs` + `after`)
+    /// among the scheduled steps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits_for: Vec<String>,
     /// 0-based execution wave among scheduled steps (`None` if not needed).
@@ -38,23 +55,55 @@ pub struct StepPlan {
 }
 
 /// Complete execution plan for a description and change, serializable as JSON.
+///
+/// Built by [`Steps::plan`] and printed by `cimple plan`.
+///
+/// # JSON format
+///
+/// ```json
+/// {
+///   "selection": {
+///     "kind": "changed",
+///     "base": "main",
+///     "files": ["e2e/flow.txt"]
+///   },
+///   "order": ["api-build", "web-build", "end-to-end"],
+///   "waves": [["api-build", "web-build"], ["end-to-end"]],
+///   "steps": {
+///     "api-build": { "needed": true, "pulled_by": ["end-to-end"], "wave": 0 },
+///     "api-tests": { "needed": false },
+///     "end-to-end": {
+///       "needed": true,
+///       "files": ["e2e/flow.txt"],
+///       "waits_for": ["api-build", "web-build"],
+///       "wave": 1
+///     },
+///     "web-build": { "needed": true, "pulled_by": ["end-to-end"], "wave": 0 }
+///   }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     /// How the change was determined (`everything` or `changed`).
     pub selection: Selection,
-    /// Step subset filter (`only`), when one was applied.
+    /// Sorted, deduplicated `only` step filter when one was applied (omitted
+    /// from JSON when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub only: Vec<String>,
-    /// Topological execution order of scheduled steps (by wave, then name).
+    /// Topological execution order of scheduled steps (ordered by wave, then name).
     pub order: Vec<String>,
-    /// Scheduled steps grouped into parallel execution waves.
+    /// Scheduled steps grouped into parallel execution waves (wave 0 runs first).
     pub waves: Vec<Vec<String>>,
-    /// Planned details for every step in the description, by name.
+    /// Planned details for every step in the description, keyed by name.
     pub steps: BTreeMap<String, StepPlan>,
 }
 
 impl Plan {
     /// Formats the plan as pretty-printed JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
     pub fn to_json(&self) -> Result<String, String> {
         serde_json::to_string_pretty(self).map_err(|err| err.to_string())
     }
@@ -62,12 +111,21 @@ impl Plan {
 
 impl Steps {
     /// Plans which steps a change needs, optionally restricting execution to
-    /// `only` (validated against the steps in `self`).
+    /// `only`.
     ///
     /// When `only` is non-empty, the scheduled set is the intersection of the
-    /// change-selected steps and `only`, keeping minimal DAG ordering among
-    /// the remaining steps. Unknown step names in `only` are refused all at
-    /// once.
+    /// change-selected steps and `only`. Excluded `needs` prerequisites are
+    /// **not** re-pulled (allowing separate runners to execute one slice after
+    /// upstream builds already ran), while minimal DAG ordering is preserved
+    /// among the remaining steps.
+    ///
+    /// Pass `plan.order.iter().map(String::as_str)` to [`Steps::machine`] or
+    /// [`Steps::machine_with`] to compile the scheduled steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error listing every name in `only` that does not exist in
+    /// `self`.
     pub fn plan<'a>(
         &self,
         selection: Selection,
