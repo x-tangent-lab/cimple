@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer};
 
 use crate::order::{self, Waits};
-use crate::pattern;
+use crate::pattern::{Matcher, Pattern};
 
 /// The name of the machine that the steps make, which no step takes.
 pub(crate) const WHOLE: &str = "check";
@@ -52,6 +52,7 @@ fn several<'de, D: Deserializer<'de>>(data: D) -> Result<Vec<String>, D::Error> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Steps {
     steps: BTreeMap<String, Step>,
+    patterns: BTreeMap<String, Vec<Pattern>>,
     waits: Waits,
 }
 
@@ -73,7 +74,22 @@ impl Steps {
             .iter()
             .map(|(name, step)| (name.clone(), step.needs.clone()));
         let waits = order::waits(&needs.collect()).map_err(|loops| vec![loops])?;
-        Ok(Steps { steps, waits })
+        let patterns = steps
+            .iter()
+            .map(|(name, step)| {
+                let parsed = step
+                    .files
+                    .iter()
+                    .map(|pattern| Pattern::parse(pattern))
+                    .collect();
+                (name.clone(), parsed)
+            })
+            .collect();
+        Ok(Steps {
+            steps,
+            patterns,
+            waits,
+        })
     }
 
     /// The steps, by name.
@@ -91,15 +107,27 @@ impl Steps {
     /// that match one of its patterns, in their order. `changed` holds
     /// paths from the root of the repository, with `/` between folders.
     pub fn needed<'a>(&'a self, changed: &'a [String]) -> BTreeMap<&'a str, Vec<&'a str>> {
-        let needed = self.steps.iter().filter_map(|(name, step)| {
-            let reads = |file: &&String| {
-                let mut patterns = step.files.iter();
-                patterns.any(|pattern| pattern::matches(pattern, file))
-            };
-            let files: Vec<&str> = changed.iter().filter(reads).map(String::as_str).collect();
-            (!files.is_empty()).then_some((name.as_str(), files))
-        });
-        needed.collect()
+        let paths: Vec<(&str, Vec<char>)> = changed
+            .iter()
+            .map(|file| (file.as_str(), file.chars().collect()))
+            .collect();
+        let mut matcher = Matcher::default();
+        let mut needed = BTreeMap::new();
+        for (name, patterns) in &self.patterns {
+            let files: Vec<&str> = paths
+                .iter()
+                .filter_map(|(file, chars)| {
+                    patterns
+                        .iter()
+                        .any(|pattern| matcher.matches(pattern, chars))
+                        .then_some(*file)
+                })
+                .collect();
+            if !files.is_empty() {
+                needed.insert(name.as_str(), files);
+            }
+        }
+        needed
     }
 }
 
@@ -144,4 +172,81 @@ fn refused(name: &str, step: &Step, steps: &BTreeMap<String, Step>) -> Vec<Strin
         }
     }
     wrong
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{KEPT, Step, Steps, WHOLE};
+
+    fn step(run: &[&str], files: &[&str], needs: &[&str]) -> Step {
+        let own = |list: &[&str]| list.iter().map(|&one| one.to_owned()).collect();
+        Step {
+            run: own(run),
+            files: own(files),
+            needs: own(needs),
+        }
+    }
+
+    #[test]
+    fn refuses_empty_steps_and_bad_or_reserved_names() {
+        assert_eq!(Steps::new(BTreeMap::new()).unwrap_err().len(), 1);
+
+        for bad in ["", "Lint", "lint_rs", "1step", "a b", "a/b", "-a"] {
+            let map = BTreeMap::from([(bad.to_owned(), step(&["true"], &["**"], &[]))]);
+            let err = Steps::new(map).expect_err(&format!("must refuse `{bad}`"));
+            assert!(
+                err.iter()
+                    .any(|msg| msg.contains("is not a name for a step")),
+                "{bad}: {err:?}"
+            );
+        }
+
+        for reserved in std::iter::once(WHOLE).chain(KEPT) {
+            let map = BTreeMap::from([(reserved.to_owned(), step(&["true"], &["**"], &[]))]);
+            let err = Steps::new(map).expect_err(&format!("must refuse `{reserved}`"));
+            assert!(
+                err.iter()
+                    .any(|msg| msg.contains("the machine of the steps keeps it")),
+                "{reserved}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_empty_commands_bad_patterns_unknown_needs_and_collects_all_at_once() {
+        let map = BTreeMap::from([
+            ("no-cmd".to_owned(), step(&[], &["**"], &[])),
+            ("blank".to_owned(), step(&["true", "   \t "], &["**"], &[])),
+            (
+                "bad-pat".to_owned(),
+                step(&["true"], &["", "/abs/path"], &["missing"]),
+            ),
+        ]);
+        let err = Steps::new(map).expect_err("must collect all step faults");
+        assert!(err.iter().any(|m| m.contains("`no-cmd` has no command")));
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`blank` has an empty command"))
+        );
+        assert!(err.iter().any(|m| m.contains("`bad-pat` reads ``")));
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`bad-pat` reads `/abs/path`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`bad-pat` needs `missing`, and no step has that name"))
+        );
+        assert_eq!(err.len(), 5, "{err:?}");
+    }
+
+    #[test]
+    fn empty_files_list_is_valid_and_matches_nothing() {
+        let map = BTreeMap::from([("nightly".to_owned(), step(&["true"], &[], &[]))]);
+        let steps = Steps::new(map).expect("empty files list is sound");
+        let changed = vec!["src/lib.rs".to_owned()];
+        assert!(steps.needed(&changed).is_empty());
+    }
 }
