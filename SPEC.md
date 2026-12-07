@@ -91,18 +91,18 @@ It is run as `cimple run -c check.toml --base origin/main` (or `cimple run -c ch
 ### The files that changed
 
 - The caller always gives the commit, as `base`. No commit is taken by default, and no variable of a host is read to find one.
-- The repository that is checked is the one that holds the folder where the command runs. Git says where its root is. In a folder that is in no repository, the command cannot run.
+- The repository that is checked is the one that holds the folder where the command runs. Git says where its root is. Without `--everything`, the command cannot run in a folder that is in no repository.
 - The files as they are now are compared with the commit where the current work left `base`.
 - Five things count as changed: what was committed since the work left that commit, what is not committed yet, a new file that git does not ignore, a removed file, and a moved file at both of its paths.
 - What changed in `base` since the work left it does not count. What git ignores does not count.
 - Git cannot say what changed when it does not know the commit, when the work never left it, and when `base` starts with `-`, which git would read as one of its options. Every step is then needed, and the command says so.
-- With `everything`, git is not asked what changed.
+- With `everything`, git is not asked what changed; if the folder is inside a git repository, commands still start at the repository root, and otherwise they start in the current folder.
 - Git is asked four things: `git rev-parse --show-toplevel`, `git merge-base <base> HEAD`, `git diff --name-only --no-renames -z <commit> --`, and `git ls-files --others --exclude-standard -z`.
 
 ### Which steps are needed
 
 - A step is needed when a file that changed matches one of its patterns.
-- Every step is needed when a configuration file of the description (`-c` / `--config`) changed.
+- Every step is needed when a configuration file of the description (`-c` / `--config`), or its symlink target inside the repository, changed.
 - Every step is needed when git cannot say what changed, and with `everything`.
 - Whether a step is needed never hangs on another step. A change to the files of `lints` alone does not make `tests` needed.
 - A step that is not needed does not run, and blocks nothing. The steps that need it wait, in its place, for the steps that it needs.
@@ -314,20 +314,23 @@ The README holds the examples that the tests run: a description, the machine tha
 
 The tests check these properties:
 
+- **Step validation collects all faults.** Empty descriptions, bad and reserved names (`check`, `all`, `use`, `as`, `type`), empty or blank commands, empty or leading-`/` patterns, and unknown `needs` are all refused together; empty `files = []` is accepted and matches nothing.
+- **Cycle detection and minimal DAG ordering.** Direct, 2-step, and prefixed multi-step cycles are refused without non-cycle prefix noise; across all 64 4-step acyclic graphs and every non-empty subset, `order::dag` is strictly topological, transitively reduced, and preserves exact reachability.
 - **A machine blocks exactly the steps that wait for a failure.** For every way four steps can need each other (all 64 acyclic DAGs, including non-series-parallel ones), every set of them that a change can need, and every set of those that can fail: the machine is written, the steps that start are exactly those that wait for no failing step, and the machine succeeds when no step that started failed. It runs with no process.
 - **Every five-step DAG makes a machine.** All 1,024 acyclic dependency graphs on five steps are accepted and produce a valid flat machine.
 - **A step can have a name that the machine file uses.** Steps named `run`, `jobs`, `std`, `part-1` and `end` make a machine that is accepted, and that runs.
-- **A pattern matches whole paths only.** Twelve patterns, each with paths that match and paths that do not.
+- **A pattern matches whole paths only.** Fifteen patterns (including coalesced/repeated wildcards), each with paths that match and paths that do not, plus linear-time check on pathological repeated wildcards with a reused `Matcher`.
 - **A command runs as it is written.** Braces, quotes, backslashes, line breaks, tabs, leading/trailing spaces (including trailing `\ `), and what starts a comment give what the shell gives for the same line.
 - **Several commands end at the first that fails.** With what each case must give written by hand: a folder and a variable that hold, a failing command in the middle, among them one that a shell with `-e` would pass over, a command that fails inside and ends well, a command of several lines, a comment, a command starting with `-`, what a command sees, and two halves that do not make one command.
 - **Git says what changed since the work left a commit.** In a repository made for the test: each of the five things that count, what changed in the base only, what git ignores, a commit that git does not know, a name that git would read as an option, and work that never left the base.
-- **The README shows what the command does.** The machine that the command prints is the one shown, and a run says what is shown and ends with 1.
+- **The README shows what the command does.** The machine that the command prints is the one shown, and a run matches the header and summary verbatim while keeping every step's output attached to its event line and verifying every step starts before it ends.
+- **CLI edge cases and refusals.** Missing `base`, non-git folder refusal vs git-free `--everything`, running from a subdirectory, multi-file TOML/JSON chains with `--unset`, symlinked config file retargeting, `cimple machine` with nothing needed, and unknown verbs.
 - **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
 - **The examples end as they say.** Each of the thirteen changes runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
-CI shows what the command says for each change of the examples, in a step of its own, so that it can be read in the log of a run.
+CI checks formatting, clippy (denying warnings), full tests, library-only tests (`--no-default-features`), documentation (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), and prints what the command says for each change of the examples.
 
-No test covers a reader that has left or a run from a folder below the root. Both were tried by hand.
+No test covers a reader that has left (tried by hand).
 
 ## Decisions
 

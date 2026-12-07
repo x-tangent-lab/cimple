@@ -45,5 +45,13 @@ jobs:
       - name: Run the tests
         run: cargo test --locked
 
+      - name: Run library tests without default features
+        run: cargo test --locked --no-default-features
+
+      - name: Check documentation builds cleanly
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps
+
       - name: Show what cimple says for each change of the examples
         run: cargo test --locked --test repositories the_examples -- --nocapture
