@@ -10,8 +10,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use cimple::{Cancel, End, Step, Steps, Told};
+use cimple::{Cancel, End, RunOptions, Step, Steps, Told};
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
 /// Run the steps that a change needs.
@@ -28,6 +29,15 @@ struct Cli {
     base: Option<String>,
     /// Every step is needed, whatever changed.
     everything: bool,
+    /// Maximum number of steps running at once.
+    #[clic(min = 1)]
+    jobs: Option<usize>,
+    /// Cancel remaining steps as soon as one fails.
+    fail_fast: bool,
+    /// Stream step output lines live, prefixed with `[<step>]`.
+    stream: bool,
+    /// Folder where each step's stdout and stderr logs are written.
+    logs: Option<clic::Path>,
     #[clic(subcommand)]
     command: Command,
 }
@@ -56,6 +66,14 @@ enum Change {
     Files(String, Vec<String>),
 }
 
+/// CLI options controlling how steps run.
+struct Controls {
+    jobs: Option<usize>,
+    fail_fast: bool,
+    stream: bool,
+    logs: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
     let parsed = Cli::parse_with(
         env::args_os().skip(1),
@@ -68,18 +86,25 @@ fn main() -> ExitCode {
             ExitCode::from(code)
         }
         Ok(Outcome::Run(parsed)) => {
-            let steps = parsed
-                .value
+            let cli = parsed.value;
+            let steps = cli
                 .steps
                 .into_iter()
                 .map(|(name, step)| (name, step.into_inner()))
                 .collect();
+            let controls = Controls {
+                jobs: cli.jobs,
+                fail_fast: cli.fail_fast,
+                stream: cli.stream,
+                logs: cli.logs.map(clic::Path::into_inner),
+            };
             let status = act(
-                parsed.value.command,
+                cli.command,
                 steps,
-                parsed.value.files,
-                parsed.value.base,
-                parsed.value.everything,
+                cli.files,
+                cli.base,
+                cli.everything,
+                &controls,
                 &parsed.files,
             );
             ExitCode::from(status.unwrap_or_else(|wrong| {
@@ -107,6 +132,7 @@ fn act(
     file_sets: BTreeMap<String, Vec<String>>,
     base: Option<String>,
     everything: bool,
+    controls: &Controls,
     config_files: &[PathBuf],
 ) -> Result<u8, Vec<String>> {
     let one = |wrong: String| vec![wrong];
@@ -138,7 +164,7 @@ fn act(
         Change::Every(_) => steps.all().keys().map(String::as_str).collect(),
         Change::Files(..) => needed.keys().copied().collect(),
     };
-    let made = steps.machine(names)?;
+    let made = steps.machine_with(names, controls.fail_fast)?;
     if matches!(command, Command::Machine) {
         match &made {
             Some(made) => {
@@ -178,11 +204,20 @@ fn act(
             }
         }
     }
+    let started_at = Instant::now();
     let ends = match &made {
         Some(made) => {
             let cancel = Cancel::new();
             let guard = signals::Guard::install(cancel.clone());
-            let ran = made.run_in(Some(&work_dir), Some(&cancel), told);
+            let run_options = RunOptions {
+                dir: Some(&work_dir),
+                jobs: controls.jobs,
+                logs: controls.logs.as_deref(),
+                stream: controls.stream,
+                cancel: Some(&cancel),
+            };
+            let stream = controls.stream;
+            let ran = made.run_with(&run_options, |event| told(event, stream));
             if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
                 return Ok(clic::exit::signaled(sig));
             }
@@ -193,7 +228,8 @@ fn act(
             BTreeMap::new()
         }
     };
-    say!("==> how each step ended:");
+    let elapsed = format_duration(started_at.elapsed());
+    say!("==> how each step ended ({elapsed}):");
     let width = steps
         .all()
         .keys()
@@ -249,26 +285,70 @@ fn config_paths(root: &Path, config_files: &[PathBuf]) -> BTreeSet<String> {
     paths
 }
 
-/// Says what a run tells: a step that starts, and a step that ended, with
-/// what it wrote, whole, its output first and then its errors.
-fn told(told: Told) {
+/// Formats an elapsed duration compactly for step and summary headers.
+fn format_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis < 1_000 {
+        return format!("{millis}ms");
+    }
+    let secs = duration.as_secs_f64();
+    if secs < 60.0 {
+        return format!("{secs:.1}s");
+    }
+    let total_secs = duration.as_secs();
+    let mins = total_secs / 60;
+    let rem_secs = total_secs % 60;
+    format!("{mins}m{rem_secs:02}s")
+}
+
+/// Says what a run tells: step starts, streamed lines, retries, and step
+/// ends with elapsed duration and (when not streamed) buffered output.
+fn told(told: Told, streamed: bool) {
     match told {
-        Told::Started { step } => say!("==> {step} started"),
+        Told::Started { step, attempt: 1 } => say!("==> {step} started"),
+        Told::Started { step, attempt } => say!("==> {step} started (attempt {attempt})"),
+        Told::Line { step, line, .. } => say!("[{step}] {line}"),
+        Told::Retrying {
+            step,
+            attempt,
+            max_attempts,
+            timed_out,
+            status,
+            duration,
+        } => {
+            let elapsed = format_duration(duration);
+            let why = if timed_out {
+                "timed out".to_owned()
+            } else if let Some(code) = status {
+                format!("failed with status {code}")
+            } else {
+                "failed".to_owned()
+            };
+            say!("==> {step} {why} ({elapsed}), retrying ({attempt}/{max_attempts})");
+        }
         Told::Ended {
             step,
             end,
+            timed_out,
             status,
             output,
             errors,
+            duration,
         } => {
-            match (end, status) {
-                (End::Passed, _) => say!("==> {step} passed"),
-                (_, Some(status)) => say!("==> {step} failed with status {status}"),
-                (_, None) => say!("==> {step} failed"),
+            let elapsed = format_duration(duration);
+            match (end, timed_out, status) {
+                (End::Passed, _, _) => say!("==> {step} passed ({elapsed})"),
+                (_, true, _) => say!("==> {step} timed out ({elapsed})"),
+                (_, false, Some(status)) => {
+                    say!("==> {step} failed with status {status} ({elapsed})")
+                }
+                (_, false, None) => say!("==> {step} failed ({elapsed})"),
             }
-            for wrote in [output, errors] {
-                if !wrote.is_empty() {
-                    say!("{wrote}");
+            if !streamed {
+                for wrote in [output, errors] {
+                    if !wrote.is_empty() {
+                        say!("{wrote}");
+                    }
                 }
             }
         }

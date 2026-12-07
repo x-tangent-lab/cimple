@@ -2,11 +2,12 @@
 //! how each step ended.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use machine::syntax::Head;
-use machine::{RunOptions, Running, ShellOptions, Val};
+use machine::{RunOptions as MachineRunOptions, Running, ShellOptions, Val};
 
 use crate::made::Made;
 
@@ -32,31 +33,72 @@ impl Cancel {
     }
 }
 
+/// Which output stream of a step produced a streamed line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Execution options for [`Made::run_with`].
+#[derive(Default)]
+pub struct RunOptions<'a> {
+    /// Base working directory (repository root). Defaults to the current folder.
+    pub dir: Option<&'a Path>,
+    /// Maximum number of steps running at once (`None` or `Some(0)` = unlimited).
+    pub jobs: Option<usize>,
+    /// Folder where each step's stdout and stderr are written as log files.
+    pub logs: Option<&'a Path>,
+    /// Whether to emit [`Told::Line`] events live as steps write lines.
+    pub stream: bool,
+    /// Optional handle that cancels the run and terminates child process trees.
+    pub cancel: Option<&'a Cancel>,
+}
+
 /// How a step of a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     /// Its command ended with status 0.
     Passed,
-    /// Its command ended with another status, was ended by a signal, or
-    /// could not start.
+    /// Its command ended with another status, timed out, was ended by a
+    /// signal, or could not start.
     Failed,
-    /// A step that it waits for failed, so it never started.
+    /// A step that it waits for failed, or `fail_fast` stopped the run
+    /// before it finished.
     Blocked,
 }
 
 /// What a run tells, as it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Told<'a> {
-    /// A step starts.
-    Started { step: &'a str },
+    /// A step starts (1-based `attempt` counter).
+    Started { step: &'a str, attempt: u32 },
+    /// One line written by a running step (emitted only when `stream` is true).
+    Line {
+        step: &'a str,
+        stream: Stream,
+        line: &'a str,
+    },
+    /// An attempt failed or timed out and will be retried.
+    Retrying {
+        step: &'a str,
+        attempt: u32,
+        max_attempts: u32,
+        timed_out: bool,
+        status: Option<i64>,
+        duration: Duration,
+    },
     /// A step ended, with what its command wrote, each without its last
-    /// line break, and the status of a command that failed.
+    /// line break, whether it timed out, the status of a command that failed,
+    /// and how long the final attempt ran.
     Ended {
         step: &'a str,
         end: End,
+        timed_out: bool,
         status: Option<i64>,
         output: &'a str,
         errors: &'a str,
+        duration: Duration,
     },
 }
 
@@ -67,26 +109,19 @@ impl Made {
     /// for it. `tell` is told when a step starts and when it ends, one thing
     /// at a time. Gives how each step of the machine ended.
     pub fn run(&self, tell: impl FnMut(Told) + Send) -> Result<BTreeMap<String, End>, String> {
-        self.run_in(None, None, tell)
+        self.run_with(&RunOptions::default(), tell)
     }
 
-    /// Like [`Made::run`], running every command in `dir` when given (without
-    /// changing the process working directory) and stopping active child
-    /// process groups when `cancel` is triggered.
-    pub fn run_in(
+    /// Runs the machine with explicit [`RunOptions`] (working directory,
+    /// concurrency limit, log folder, live streaming, and cancellation).
+    pub fn run_with(
         &self,
-        dir: Option<&Path>,
-        cancel: Option<&Cancel>,
+        options: &RunOptions<'_>,
         tell: impl FnMut(Told) + Send,
     ) -> Result<BTreeMap<String, End>, String> {
-        let running = Running {
-            show: false,
-            dir: dir.map(Path::to_path_buf),
-            ..Running::default()
-        };
-        let options = RunOptions {
-            concurrency: None,
-            cancel: cancel.map(|handle| handle.0.clone()),
+        let machine_options = MachineRunOptions {
+            concurrency: options.jobs,
+            cancel: options.cancel.map(|handle| handle.0.clone()),
         };
         // Held while one thing is told, so that two steps never tell at once.
         let state = Mutex::new((BTreeMap::new(), tell));
@@ -94,26 +129,76 @@ impl Made {
         let start = self.flat.start().map_err(|refused| refused.to_string())?;
         let ran = self.flat.run_with(
             start,
-            &options,
+            &machine_options,
             |task, ctx| {
-                // A step is a machine of one state, which has its name.
-                let step = task.state.rsplit('/').next().unwrap_or_default();
+                let step = self
+                    .state_steps
+                    .get(&task.state)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| task.state.rsplit('/').next().unwrap_or_default());
+                let meta = &self.step_meta[step];
+                let max_attempts = meta.retries.saturating_add(1);
+                let attempt = task.entry;
                 {
                     let mut locked = held();
-                    (locked.1)(Told::Started { step });
+                    (locked.1)(Told::Started { step, attempt });
                 }
+                let step_dir = match (options.dir, &meta.dir) {
+                    (Some(base), Some(rel)) => Some(base.join(rel)),
+                    (Some(base), None) => Some(base.to_path_buf()),
+                    (None, Some(rel)) => Some(PathBuf::from(rel)),
+                    (None, None) => None,
+                };
+                let running = Running {
+                    show: false,
+                    logs: options.logs.map(Path::to_path_buf),
+                    dir: step_dir,
+                    env: meta.env.clone(),
+                    ..Running::default()
+                };
+                let on_output = |_state: &str, stream: machine::Stream, line: &str| {
+                    let stream = match stream {
+                        machine::Stream::Stdout => Stream::Stdout,
+                        machine::Stream::Stderr => Stream::Stderr,
+                    };
+                    let mut locked = held();
+                    (locked.1)(Told::Line { step, stream, line });
+                };
                 let shell = ShellOptions {
                     cancel: Some(&ctx.cancel),
-                    ..ShellOptions::default()
+                    tag: false,
+                    on_output: options
+                        .stream
+                        .then_some(&on_output as &machine::OutputHook<'_>),
                 };
+                let started_at = Instant::now();
                 let outcome = running.shell_with(task, &shell);
+                let duration = started_at.elapsed();
                 if ctx.cancel.is_cancelled() {
                     return outcome;
                 }
-                let (passed, values) = match &outcome {
-                    Val::Outcome { head, values } => (*head == Head::Ok, &values[..]),
-                    _ => (false, &[][..]),
+                let (passed, timed_out, values) = match &outcome {
+                    Val::Outcome { head, values } => {
+                        (*head == Head::Ok, *head == Head::Timeout, &values[..])
+                    }
+                    _ => (false, false, &[][..]),
                 };
+                let status = values.iter().find_map(|value| match value {
+                    Val::Number(status) => Some(*status),
+                    _ => None,
+                });
+                if !passed && attempt < max_attempts {
+                    let mut locked = held();
+                    (locked.1)(Told::Retrying {
+                        step,
+                        attempt,
+                        max_attempts,
+                        timed_out,
+                        status,
+                        duration,
+                    });
+                    return outcome;
+                }
                 let mut texts = values.iter().filter_map(|value| match value {
                     Val::Text(text) => Some(text.as_str()),
                     _ => None,
@@ -123,12 +208,11 @@ impl Made {
                 (locked.1)(Told::Ended {
                     step,
                     end,
-                    status: values.iter().find_map(|value| match value {
-                        Val::Number(status) => Some(*status),
-                        _ => None,
-                    }),
+                    timed_out,
+                    status,
                     output: texts.next().unwrap_or_default(),
                     errors: texts.next().unwrap_or_default(),
+                    duration,
                 });
                 locked.0.insert(step.to_owned(), end);
                 drop(locked);
@@ -148,19 +232,18 @@ impl Made {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
     use std::process::Command;
 
     use crate::steps::{Step, Steps};
-    use crate::{End, Told};
+    use crate::{End, RunOptions, Stream, Told};
 
     /// How the one step of a description ends when it runs, with its status
     /// when it fails, and what it writes as output.
     fn ran(run: &[&str]) -> (End, Option<i64>, String) {
         let step = Step {
             run: run.iter().map(|&command| command.to_owned()).collect(),
-            files: Vec::new(),
-            needs: Vec::new(),
-            after: Vec::new(),
+            ..Step::default()
         };
         let steps = Steps::new(BTreeMap::from([("one".to_owned(), step)])).expect("is sound");
         let made = steps
@@ -259,5 +342,172 @@ mod tests {
         // A command is read alone: two halves do not make one.
         let (end, _, output) = ran(&["printf a", "printf \"b", "printf c\""]);
         assert_eq!((end, output.as_str()), (End::Failed, "a"));
+    }
+
+    /// `exec` runs with no shell, per-step `dir` and `env` isolate work,
+    /// `timeout` kills timed-out steps, `retries` re-runs flaky steps, and
+    /// `fail_fast`, `stream`, `jobs`, and `logs` work together.
+    #[test]
+    fn step_and_run_controls_work() {
+        let dir = std::env::temp_dir().join(format!("cimple-controls-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).expect("dir made");
+        let logs = dir.join("logs");
+
+        // 1. `exec` (no shell expansion!), `dir`, `env`, `stream`, `logs`.
+        let step_exec = Step {
+            exec: vec![
+                "printf".to_owned(),
+                "%s".to_owned(),
+                "$HOME {{raw}}".to_owned(),
+            ],
+            ..Step::default()
+        };
+        let step_env_dir = Step {
+            run: vec!["printf '%s:%s\n' \"$GREET\" \"$(basename \"$PWD\")\"".to_owned()],
+            dir: Some("sub".to_owned()),
+            env: BTreeMap::from([("GREET".to_owned(), "hello".to_owned())]),
+            ..Step::default()
+        };
+        let steps = Steps::new(BTreeMap::from([
+            ("no-shell".to_owned(), step_exec),
+            ("scoped".to_owned(), step_env_dir),
+        ]))
+        .expect("sound");
+        let made = steps
+            .machine(["no-shell", "scoped"])
+            .expect("written")
+            .expect("non-empty");
+        let mut lines = Vec::new();
+        let mut outputs = BTreeMap::new();
+        let ends = made
+            .run_with(
+                &RunOptions {
+                    dir: Some(&dir),
+                    jobs: Some(1),
+                    logs: Some(&logs),
+                    stream: true,
+                    cancel: None,
+                },
+                |told| match told {
+                    Told::Line { step, stream, line } => {
+                        lines.push((step.to_owned(), stream, line.to_owned()));
+                    }
+                    Told::Ended { step, output, .. } => {
+                        outputs.insert(step.to_owned(), output.to_owned());
+                    }
+                    _ => {}
+                },
+            )
+            .expect("runs");
+        assert_eq!(ends["no-shell"], End::Passed);
+        assert_eq!(ends["scoped"], End::Passed);
+        assert_eq!(outputs["no-shell"], "$HOME {{raw}}");
+        assert_eq!(outputs["scoped"], "hello:sub");
+        assert!(lines.contains(&("scoped".to_owned(), Stream::Stdout, "hello:sub".to_owned())));
+        assert!(logs.exists());
+
+        // 2. `timeout` marks step timed out and fails.
+        let timed = Step {
+            run: vec!["sleep 5".to_owned()],
+            timeout: Some("100ms".to_owned()),
+            ..Step::default()
+        };
+        let steps = Steps::new(BTreeMap::from([("slow".to_owned(), timed)])).expect("sound");
+        let made = steps.machine(["slow"]).expect("written").expect("step");
+        let mut saw_timeout = false;
+        let ends = made
+            .run(|told| {
+                if let Told::Ended { timed_out, .. } = told {
+                    saw_timeout = timed_out;
+                }
+            })
+            .expect("runs");
+        assert_eq!(ends["slow"], End::Failed);
+        assert!(saw_timeout);
+
+        // 3. `retries` retries a flaky step until it passes, and preserves last
+        //    failure status when retries exhaust.
+        let flaky_script = format!(
+            "count=$(cat {0}/n 2>/dev/null || echo 0); count=$((count + 1)); \
+             echo $count > {0}/n; test $count -ge 2",
+            dir.display()
+        );
+        let flaky = Step {
+            run: vec![flaky_script],
+            retries: 2,
+            ..Step::default()
+        };
+        let always_bad = Step {
+            run: vec!["exit 7".to_owned()],
+            retries: 1,
+            ..Step::default()
+        };
+        let steps = Steps::new(BTreeMap::from([
+            ("flaky".to_owned(), flaky),
+            ("bad".to_owned(), always_bad),
+        ]))
+        .expect("sound");
+        let made = steps
+            .machine(["flaky", "bad"])
+            .expect("written")
+            .expect("steps");
+        let mut retries_seen = Vec::new();
+        let mut bad_status = None;
+        let ends = made
+            .run(|told| match told {
+                Told::Retrying {
+                    step,
+                    attempt,
+                    max_attempts,
+                    ..
+                } => retries_seen.push((step.to_owned(), attempt, max_attempts)),
+                Told::Ended {
+                    step: "bad",
+                    status,
+                    ..
+                } => bad_status = status,
+                _ => {}
+            })
+            .expect("runs");
+        assert_eq!(ends["flaky"], End::Passed);
+        assert_eq!(ends["bad"], End::Failed);
+        assert_eq!(bad_status, Some(7));
+        assert!(retries_seen.contains(&("flaky".to_owned(), 1, 3)));
+        assert!(retries_seen.contains(&("bad".to_owned(), 1, 2)));
+
+        // 4. `fail_fast` cancels slow parallel siblings immediately on failure.
+        let steps = Steps::new(BTreeMap::from([
+            (
+                "fast-fail".to_owned(),
+                Step {
+                    run: vec!["exit 1".to_owned()],
+                    ..Step::default()
+                },
+            ),
+            (
+                "slow-ok".to_owned(),
+                Step {
+                    run: vec!["sleep 10".to_owned()],
+                    ..Step::default()
+                },
+            ),
+        ]))
+        .expect("sound");
+        let made = steps
+            .machine_with(["fast-fail", "slow-ok"], true)
+            .expect("written")
+            .expect("steps");
+        assert!(made.text.contains("use std: fail-fast"));
+        let start = std::time::Instant::now();
+        let ends = made.run(|_| ()).expect("runs");
+        assert!(
+            start.elapsed().as_secs() < 3,
+            "fail_fast must cancel slow-ok"
+        );
+        assert_eq!(ends["fast-fail"], End::Failed);
+        assert_eq!(ends["slow-ok"], End::Blocked);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,13 +4,13 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 
 ## Scope
 
-- Read steps and optional named file sets (`[files]`). Each step has a name, a command or a list of commands, ordered include/exclude file patterns (supporting `!pattern` and `@group`), hard prerequisites (`needs`), and soft ordering gates (`after`).
-- Run the commands of a list in order, in one shell, and end the step at the first that fails.
+- Read steps and optional named file sets (`[files]`). Each step has a name, a shell command (`run`, one or a list) or no-shell argument list (`exec`), ordered include/exclude file patterns (`!pattern` and `@group`), hard prerequisites (`needs`), soft ordering gates (`after`), and optional `dir`, `env`, `timeout`, and `retries`.
+- Run the commands of a `run` list in order, in one shell, and end the step at the first that fails.
 - Ask git which files changed since the work of a repository left a commit.
 - Say which steps a change needs: those matching a changed file plus any prerequisites pulled in through `needs` (`after` orders steps when both run without pulling skipped steps in).
 - Write the needed steps as one machine of the `machine` library: a static dependency graph where steps with no order between them run side by side, and every step waits for the steps it needs or comes after.
-- Run that machine. Steps with no order between them run at the same time, and a step that fails blocks only the steps that wait for it.
-- Tell when each step starts, and how it ended, with what it wrote, whole.
+- Run that machine with optional concurrency cap (`jobs`), `fail_fast`, live prefixed `stream` output, and per-step `logs` files.
+- Tell when each step starts, retries, and ends with its elapsed time and output.
 - The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which the `clic` library reads.
 
 ## The command
@@ -18,8 +18,9 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 - `cimple run` says what changed and which steps are needed, runs them, and says how each step ended: passed, failed, blocked or not needed.
 - `cimple machine` prints the machine that a run would run.
 - `-c` / `--config` loads one or more TOML or JSON files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed (and runs from the current folder if not inside a git repository).
+- Optional run controls: `--jobs <n>` (max concurrent steps), `--fail-fast` (cancel remaining steps on first failure), `--stream` (stream `[<step>]` prefixed lines live instead of buffering), and `--logs <dir>` (keep per-step stdout/stderr files).
 - Every step is needed too when git cannot say what changed, and when a configuration file of the description changed.
-- Patterns and commands start at the root of the repository that holds the folder of the command (or the current folder with `--everything` outside a repository).
+- Patterns and commands start at the root of the repository that holds the folder of the command (or the current folder with `--everything` outside a repository), unless a step sets `dir`.
 - It ends with 0 when no step failed, with 1 when one did, with 128 + signal when stopped by `SIGINT` or `SIGTERM` (terminating active child process trees), and with 125 when it cannot do what it is asked.
 
 ## What it does not do
@@ -27,7 +28,6 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 - Know a language or a host: it reads no environment variable, and prints no mark of a host.
 - Install anything, or keep a record of what passed.
 - Start the command of a step itself: `machine` does.
-- Show what a step writes before the step has ended.
 - Stop a command of several lines at its first line that fails: the shell runs a command as it is written. A list of commands is what stops.
 
 ## What it must not know
@@ -75,7 +75,8 @@ needs = "links"
 after = "spelling"
 
 [steps.licence]
-run = "test -s LICENCE"
+# A program and its arguments, run with no shell.
+exec = ["test", "-s", "LICENCE"]
 files = ["LICENCE"]
 ```
 
@@ -85,7 +86,7 @@ files = ["LICENCE"]
 use std: all
 
 book = $ cat notes/*.md | wc -l
-licence = $ test -s LICENCE
+licence = ["test", "-s", "LICENCE"]
 links = $ eval 'cd notes' && eval 'test -e index.md'
 spelling = $ ! grep --line-number 'teh' notes/*.md
 check = all(licence & links & spelling & book < (links, spelling))
@@ -102,10 +103,10 @@ After a change to one note that misspells a word, `cimple run -c check.toml --ba
 ==> spelling is needed by notes/intro.md
 ==> links started
 ==> spelling started
-==> links passed
-==> spelling failed with status 1
+==> links passed (2ms)
+==> spelling failed with status 1 (3ms)
 notes/intro.md:1:teh first note
-==> how each step ended:
+==> how each step ended (5ms):
     book      blocked
     licence   not needed
     links     passed
@@ -127,6 +128,7 @@ fn main() -> Result<(), Vec<String>> {
         files: texts(files),
         needs: texts(needs),
         after: texts(after),
+        ..Step::default()
     };
     // Named file sets and steps, described in code. All faults are reported together.
     let files = BTreeMap::from([(
@@ -159,7 +161,11 @@ fn main() -> Result<(), Vec<String>> {
             ),
             (
                 "licence".to_owned(),
-                step(&["test -s LICENCE"], &["LICENCE"], &[], &[]),
+                Step {
+                    exec: texts(&["test", "-s", "LICENCE"]),
+                    files: texts(&["LICENCE"]),
+                    ..Step::default()
+                },
             ),
         ]),
         files,
