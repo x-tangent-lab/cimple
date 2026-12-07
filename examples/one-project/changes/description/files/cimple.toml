@@ -4,29 +4,33 @@
 # The commands are stand-ins, so that the example needs no tool: each one
 # fails when a file that it reads holds its word.
 
+[files]
+sources = ["src/**", "tests/**"]
+manifest = ["project.toml", "project.lock"]
+
 [steps.format]
 run = "! grep --recursive --line-number 'BADLY FORMATTED' src tests"
-files = ["src/**", "tests/**"]
+files = ["@sources"]
 
 [steps.lints]
 run = "! grep --recursive --line-number 'LINT' src tests"
-files = ["src/**", "tests/**", "project.toml", "project.lock"]
+files = ["@sources", "@manifest"]
 
 [steps.tests]
 run = [
     "! grep --recursive --line-number 'FAILS' src tests",
     "echo 'every test passed'",
 ]
-files = ["src/**", "tests/**", "project.toml", "project.lock", "README.md"]
-needs = "lints"
+files = ["@sources", "@manifest", "README.md"]
+after = "lints"
 
 [steps.docs]
 run = [
     "! grep --recursive --line-number 'DEAD LINK' src README.md",
     "echo 'the documentation is built'",
 ]
-files = ["src/**", "project.toml", "project.lock", "README.md"]
-needs = "lints"
+files = ["src/**", "@manifest", "README.md"]
+after = "lints"
 
 [steps.package]
 run = [
@@ -34,4 +38,4 @@ run = [
     "echo 'the package is made'",
 ]
 files = ["**"]
-needs = ["tests", "docs"]
+after = ["tests", "docs"]

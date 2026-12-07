@@ -6,9 +6,9 @@ This describes cimple as it is on `main` on 6 December 2026. It stands alone: wh
 
 ## Scope
 
-- It reads steps. Each has a name, a command or a list of commands, patterns for the files that it reads, and the names of the steps that it needs.
+- It reads steps and optional named file sets (`[files]`). Each step has a name, a command or a list of commands, ordered include/exclude file patterns (with `!pattern` and `@group`), hard prerequisites (`needs`), and soft ordering gates (`after`).
 - It asks git which files changed since the work of a repository left a commit.
-- It decides which steps a change needs: those that read a file that changed.
+- It decides which steps a change needs: those matching a changed file plus any prerequisites pulled in transitively through `needs` (`after` orders without pulling in).
 - It writes the needed steps as one static dependency graph in the `machine` library, and that library runs it. What `machine` does with parallel branches and `<` dependencies is the whole of the order: nothing else decides what runs or what is blocked.
 - It adds what `machine` does not know: which steps a change needs, and how each step ended.
 - It says what it will do before anything runs, each step as it starts and as it ends, and how every step ended.
@@ -26,24 +26,27 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 
 | Key | Type | When it is left out | What it says |
 | --- | --- | --- | --- |
+| `files.<name>` | a list of patterns | no named file sets | A reusable file set referenced as `@<name>` (union) or `!@<name>` (difference) in step `files` or other file sets. |
 | `steps.<name>.run` | text, or a list of texts | it is an error | The command of the step, or its commands, each a command line for the shell. |
-| `steps.<name>.files` | a list of patterns | it is an error | The files that the step reads. `**` says every file. |
-| `steps.<name>.needs` | text, or a list of texts | the step waits for nothing | The steps that must pass before it starts, by name. |
+| `steps.<name>.files` | a list of patterns | it is an error | Ordered include/exclude patterns and `@<name>` file-set references. `**` says every file. |
+| `steps.<name>.needs` | text, or a list of texts | no hard prerequisites | Steps that are pulled into the run whenever this step is needed, and must pass before it starts. |
+| `steps.<name>.after` | text, or a list of texts | no soft gates | Steps that must pass before this step starts when both are needed, without pulling them in when skipped. |
 | `base` | text | it is an error, unless `everything` is `true` | The commit to compare with. |
 | `everything` | `true` or `false` | `false` | Every step is needed, whatever changed. |
 
 - A key that is none of these is an error.
 - Steps are named tables, never a list of tables, so that a second config file or CLI override changes one step by its name.
 - A description with no step is refused.
-- A step's name is a lowercase letter, then lowercase letters, digits and `-`.
-- Five names are refused, because the machine that is made keeps them: `check`, the name of the whole, `all`, and the words `use`, `as` and `type` of the machine language.
+- A step's name (and a file set's name) is a lowercase letter, then lowercase letters, digits and `-`.
+- Five step names are refused, because the machine that is made keeps them: `check`, the name of the whole, `all`, and the words `use`, `as` and `type` of the machine language.
 - A `run` that is an empty list is refused, and so is a command that is empty or blank.
-- A pattern that is empty, or that starts with `/`, is refused: it would match no file.
-- A list of files may be empty. Such a step is needed only when every step is.
-- `needs` names steps of the description. A name that no step has is refused.
-- A step that needs itself, directly or through others, is refused.
+- A pattern that is empty, bare `!`, starts with `/` (or `!/`), or references an unknown `@<name>` file set is refused.
+- A file set that includes itself, directly or through others, is refused.
+- A list of files may be empty. Such a step is needed only when every step is, or when pulled in via `needs`.
+- `needs` and `after` name steps of the description. A name that no step has is refused.
+- A step that waits for itself, directly or through others across `needs` and `after`, is refused.
 - Every acyclic dependency graph is accepted.
-- What is wrong with each step is said all at once, one sentence for each thing. Cycles are checked once every step is sound on its own.
+- What is wrong with each file set and step is said all at once, one sentence for each thing. Cycles in `[files]` and in `[steps]` are checked once individual entries are sound.
 
 One example, used below:
 
@@ -65,17 +68,17 @@ run = [
     "cargo test --locked --doc",
 ]
 files = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md"]
-needs = "lints"
+after = "lints"
 
 [steps.docs]
 run = "cargo doc --locked"
 files = ["src/**", "Cargo.toml", "Cargo.lock", "README.md"]
-needs = "lints"
+after = "lints"
 
 [steps.package]
 run = "cargo package --locked"
 files = ["**"]
-needs = "tests"
+after = "tests"
 ```
 
 It is run as `cimple run -c check.toml --base origin/main` (or `cimple run -c check.toml base=origin/main`).
@@ -86,7 +89,9 @@ It is run as `cimple run -c check.toml --base origin/main` (or `cimple run -c ch
 - `*` stands for any characters but `/`. `src/*` matches `src/a.rs`, and not `src/a/b.rs`.
 - `**` stands for any characters. `src/**` matches `src/a.rs` and `src/a/b.rs`, and not `src` or `srcs/a.rs`.
 - `**/` where the name of a folder would start stands for any number of folders, none included. `**/notes.md` matches `notes.md` and `a/b/notes.md`, and not `a/my-notes.md`.
-- Every other character stands for itself. There is no `?`, no `[...]`, and no pattern that takes files away.
+- Entries in `files` are evaluated in order: a plain pattern includes matching paths, and a leading `!` excludes matching paths (allowing later entries to re-include narrower paths, as in `["**", "!docs/**", "docs/api.md"]`).
+- `@<name>` includes paths matching the named file set `[files.<name>]` as a set union (exclusions inside the set never undo earlier matches outside it); `!@<name>` excludes paths matching that set (set difference).
+- Every other character stands for itself. There is no `?` and no `[...]`.
 
 ### The files that changed
 
@@ -101,11 +106,11 @@ It is run as `cimple run -c check.toml --base origin/main` (or `cimple run -c ch
 
 ### Which steps are needed
 
-- A step is needed when a file that changed matches one of its patterns.
+- A step is needed directly when a file that changed matches its `files` rules.
+- Every step listed in a needed step's `needs` (transitively) is also pulled into the run as a hard prerequisite.
+- A step listed only in `after` is never pulled in on its own: if it is not needed, it does not run and blocks nothing, while any step waiting on it still waits for the steps it waits for.
 - Every step is needed when a configuration file of the description (`-c` / `--config`), or its symlink target inside the repository, changed.
 - Every step is needed when git cannot say what changed, and with `everything`.
-- Whether a step is needed never hangs on another step. A change to the files of `lints` alone does not make `tests` needed.
-- A step that is not needed does not run, and blocks nothing. The steps that need it wait, in its place, for the steps that it needs.
 
 With the description above, as the command says it:
 
@@ -119,10 +124,10 @@ With the description above, as the command says it:
 
 ### The order between steps
 
-- A step waits for the steps that it needs, and for those that they need.
+- A step waits for the steps in its `needs` and `after`, and for those that they wait for.
 - Steps with no order between them run at the same time. Nothing limits how many.
 - A step that fails blocks the steps that wait for it, and no other step.
-- A step in the middle that is not needed keeps the order around it. Suppose that `tests` needs `lints`, and that `lints` needs `format`: when `lints` is not needed and `format` fails, `tests` is blocked. So what a failure blocks is the same for every change.
+- A skipped `after` step in the middle keeps the order around it. Suppose that `tests` comes `after` `lints`, and that `lints` comes `after` `format`: when `lints` is not needed and `format` fails, `tests` is blocked. So what a failure blocks is the same for every change.
 - Every acyclic order of steps is accepted, including non-series-parallel DAGs (such as `end-to-end` needing `api-build` and `web-build` while `api-tests` needs `api-build` alone and runs beside `end-to-end`, shown in `examples/monorepo`).
 - The needed steps are ordered by wave (longest dependency path from a root, ties broken by name), and each step carries only its minimal direct dependencies among the needed steps (transitive reduction).
 
@@ -189,7 +194,7 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 
 - Every step needed: `==> every step is needed:` and why. The reason is one of "`everything` is set", "git cannot say what changed since `<base>`", and "`<file>` of the description changed".
 - Otherwise the files: `==> no file changed since` and the commit, or `==> 1 file changed since` or `==> 3 files changed since` and the commit, then one line for each file, after four spaces.
-- Then one line for each step, in the order of the names: `==> lints is needed by Cargo.lock`, with `and 2 more` when other files make it needed too, or `==> format is not needed`.
+- Then one line for each step, in the order of the names: `==> lints is needed by Cargo.lock` (with `and 2 more` when other files match too), `==> api-build is needed for end-to-end` (with `and 1 more` when pulled in by multiple steps via `needs` and matching no file directly), or `==> format is not needed`.
 - When no step is needed: `==> no step is needed: nothing is to run`.
 - `==> lints started` when a step starts.
 - When a step ends: `==> lints passed`, `==> lints failed with status 1`, or `==> lints failed` when it has no status. Then what it wrote: its output, then its errors, each when it is not empty.
@@ -238,9 +243,9 @@ Reasoned, and not run: cimple can check a repository whose crate it depends on, 
 
 A program that uses the library can:
 
-- Describe a step, with `Step`: its `run`, its `files` and its `needs`. A step is also read from TOML, where `run` and `needs` are one text or a list.
-- Read steps by name, with `Steps::new`. It gives steps that are sound, or everything that is wrong with them. `Steps::all` gives them back.
-- Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with the files that make it needed.
+- Describe a step, with `Step`: its `run`, its `files`, its hard `needs`, and its soft `after`. A step is also read from TOML or JSON, where `run`, `needs`, and `after` are one text or a list.
+- Read steps by name, with `Steps::new` or `Steps::with_files` (supplying `[files]` sets). It gives steps that are sound, or everything that is wrong with them. `Steps::all` and `Steps::files` give them back.
+- Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with a `Need` naming the changed `files` that matched it and the needed `steps` that pulled it in through `needs`.
 - Make the machine of some steps, with `Steps::machine`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
 - Run it, with `Made::run` (in the current folder) or `Made::run_in` (in a given working directory, with an optional `Cancel` handle). `tell` (`impl FnMut(Told) + Send`) is told each `Told::Started` and each `Told::Ended`, one at a time: the step, its `End`, the status of a command that failed, its output and its errors. It gets back the `End` of each step of the machine: `Passed`, `Failed` or `Blocked`.
 - Ask git for the root of the repository that holds a folder, with `root`, and for the files that changed since the work left a commit, with `changed`, which gives nothing when git cannot say.
@@ -314,7 +319,7 @@ The README holds the examples that the tests run: a description, the machine tha
 
 The tests check these properties:
 
-- **Step validation collects all faults.** Empty descriptions, bad and reserved names (`check`, `all`, `use`, `as`, `type`), empty or blank commands, empty or leading-`/` patterns, and unknown `needs` are all refused together; empty `files = []` is accepted and matches nothing.
+- **Hard prerequisites (`needs`), soft gates (`after`), exclusions, and `[files]`.** `needs` pulls upstream steps in transitively while `after` orders only when both run; ordered `!` exclusions and `@group` / `!@group` set union and difference work with cycle detection across `[files]` and across `needs` + `after`.
 - **Cycle detection and minimal DAG ordering.** Direct, 2-step, and prefixed multi-step cycles are refused without non-cycle prefix noise; across all 64 4-step acyclic graphs and every non-empty subset, `order::dag` is strictly topological, transitively reduced, and preserves exact reachability.
 - **A machine blocks exactly the steps that wait for a failure.** For every way four steps can need each other (all 64 acyclic DAGs, including non-series-parallel ones), every set of them that a change can need, and every set of those that can fail: the machine is written, the steps that start are exactly those that wait for no failing step, and the machine succeeds when no step that started failed. It runs with no process.
 - **Every five-step DAG makes a machine.** All 1,024 acyclic dependency graphs on five steps are accepted and produce a valid flat machine.
@@ -354,10 +359,10 @@ Not confirmed by the owner. Each is settled from how the common tools work, and 
 
 | What | The choice | What it follows |
 | --- | --- | --- |
-| The word for "waits for" | `needs`, on a step. | GitHub and GitLab both write `needs`. |
-| A step that needs several steps | `needs` takes one name or a list. | GitHub: `needs` "can be a string or array of strings". Every acyclic graph is accepted. |
+| The word for "waits for" | `needs` (hard prerequisite, pulls upstream in) and `after` (soft ordering gate, does not pull in). | Owner approved on 6 December 2026: combines hard build prerequisites with GitLab-style optional ordering. |
+| A step that waits for several steps | `needs` and `after` each take one name or a list. | GitHub: `needs` "can be a string or array of strings". Every acyclic graph is accepted. |
 | Steps that wait for nothing | They run at the same time. | GitHub: jobs "run in parallel by default". |
-| A step that is not needed | Currently blocks nothing (`tests` runs even when `lints` is not needed). Will split into hard `needs` and soft `after` in Milestone 3. | GitLab has soft dependencies as `optional: true`. |
+| A step that is not needed | Soft `after` gates block nothing when skipped; hard `needs` pull their prerequisites in so clean runners never miss build artifacts. | Combines fail-fast gating with clean-runner build correctness. |
 | A step in the middle that is not needed | The order around it stays. | No tool was followed: so that what a failure blocks is the same for every change. |
 | What is shown | What a step wrote, whole, when the step ends, under its name. | Ninja: "Command output is always buffered." make has it as `--output-sync`, and Turborepo groups the output by task in CI. |
 | Where patterns and commands start | At the root of the repository that is checked, wherever the description is kept. | GitHub: path patterns "start from the repository's root", and the repository's folder is "the default working directory" of steps. |
@@ -375,7 +380,6 @@ The investigation that led here compares about fifty tools, with its sources. It
 
 ## Not built
 
-- Hard prerequisites (`needs` pulling upstream steps in) vs soft fail-fast gates (`after`), negated patterns (`!pattern`), and named `[files]` sets.
 - Per-step `dir`, `env`, `timeout`, `retries`, and no-shell `exec`.
 - Run-level `jobs` (concurrency limit), `fail_fast`, `stream` (live prefixed lines), `logs` (per-step output folder), and step durations.
 - `cimple plan`: prints what a run would do, as JSON, and runs nothing, plus step subsetting (`only`) for multi-runner fan-out.

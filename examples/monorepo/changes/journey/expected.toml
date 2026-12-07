@@ -1,10 +1,10 @@
-about = "The journey changed, which the step that spans both services alone reads. It needs the tests of each, which are not needed, and runs."
+about = "The journey changed, which the step spanning both services alone reads. Its `needs` pull in both service builds on a clean runner, while unit tests (`after`) stay skipped."
 status = 0
 
 [ends]
-api-build = "not needed"
+api-build = "passed"
 api-tests = "not needed"
 end-to-end = "passed"
 shared-tests = "not needed"
-web-build = "not needed"
+web-build = "passed"
 web-tests = "not needed"
