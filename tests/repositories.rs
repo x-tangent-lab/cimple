@@ -167,9 +167,10 @@ fn git_says_what_changed_since_the_work_left_a_commit() {
 }
 
 /// The README shows a description, the machine that the command prints for
-/// it, and what a run says after a change. The steps that run at the same
-/// time may tell in another order, so what a run says before its last part
-/// is compared line by line, in any order.
+/// it, and what a run says after a change. The header and summary must match
+/// verbatim; concurrent step event blocks may interleave in any order as long
+/// as each step's output stays attached to its `==> <step> ...` line and
+/// every step starts before it ends.
 #[test]
 fn the_readme_shows_what_the_command_does() {
     let folder = repository("readme");
@@ -190,18 +191,215 @@ fn the_readme_shows_what_the_command_does() {
     write(&folder, &[("notes/intro.md", "teh first note\n")]);
     let run = cimple(&folder, &["run", "-c", "check.toml", "--base", "main"]);
     assert_eq!(run.status.code(), Some(1));
-    let parts = |said: &str| {
+
+    let split_run = |said: &str| {
         let (before, ends) = said
             .split_once("==> how each step ended:\n")
             .expect("has ends");
-        let mut before: Vec<String> = before.lines().map(str::to_owned).collect();
-        before.sort();
-        (before, ends.to_owned())
+        let mut header = Vec::new();
+        let mut events: Vec<String> = Vec::new();
+        for line in before.lines() {
+            if events.is_empty() && !(line.starts_with("==> ") && line.ends_with(" started")) {
+                header.push(line.to_owned());
+                continue;
+            }
+            if line.starts_with("==> ") {
+                events.push(line.to_owned());
+            } else {
+                let current = events.last_mut().expect("output follows an event header");
+                current.push('\n');
+                current.push_str(line);
+            }
+        }
+        for step in ["links", "spelling"] {
+            let start_pos = events
+                .iter()
+                .position(|block| block == &format!("==> {step} started"))
+                .expect("step started");
+            let end_pos = events
+                .iter()
+                .position(|block| {
+                    block.starts_with(&format!("==> {step} passed"))
+                        || block.starts_with(&format!("==> {step} failed"))
+                })
+                .expect("step ended");
+            assert!(start_pos < end_pos, "{step} ended before it started");
+        }
+        events.sort();
+        (header, events, ends.to_owned())
     };
     assert_eq!(
-        parts(&String::from_utf8_lossy(&run.stdout)),
-        parts(&block("text"))
+        split_run(&String::from_utf8_lossy(&run.stdout)),
+        split_run(&block("text"))
     );
+}
+
+/// CLI edge cases: missing `base`, git-free `--everything`, running from a
+/// subdirectory, multi-file TOML/JSON chains with `--unset` and overrides,
+/// symlinked description files, `cimple machine` with nothing needed, and
+/// usage refusals.
+#[test]
+fn cli_handles_edge_cases_and_refusals() {
+    // 1. Non-git folder (outside this repository): fails without `--everything`,
+    //    runs in `.` with `--everything`.
+    let plain = std::env::temp_dir().join(format!("cimple-non-git-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&plain);
+    fs::create_dir_all(&plain).expect("folder made");
+    write(
+        &plain,
+        &[
+            ("marker.txt", "ok\n"),
+            (
+                "cimple.toml",
+                "[steps.check-marker]\nrun = \"test -f marker.txt\"\nfiles = [\"**\"]\n",
+            ),
+        ],
+    );
+    let cimple_no_git = |arguments: &[&str]| {
+        let mut cmd = alone(env!("CARGO_BIN_EXE_cimple"));
+        cmd.current_dir(&plain)
+            .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+            .args(arguments);
+        cmd.output().expect("the command starts")
+    };
+    let no_base = cimple_no_git(&["run", "-c", "cimple.toml"]);
+    assert_eq!(no_base.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&no_base.stderr).contains("`base` gives no commit"));
+
+    let outside = cimple_no_git(&["run", "-c", "cimple.toml", "--base", "main"]);
+    assert_eq!(outside.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("in no git repository"));
+
+    let git_free = cimple_no_git(&["run", "-c", "cimple.toml", "--everything"]);
+    assert_eq!(git_free.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&git_free.stdout).contains("check-marker  passed"));
+
+    let bad_verb = cimple_no_git(&["bogus"]);
+    assert_eq!(bad_verb.status.code(), Some(125));
+    let _ = fs::remove_dir_all(&plain);
+
+    // 2. Subdirectory inside a git repo: commands start at repo root, relative
+    //    `-c ../cimple.toml` changes are detected, and `machine` with no changes
+    //    prints nothing to stdout and exits 0.
+    let folder = repository("cli-edges");
+    write(
+        &folder,
+        &[
+            ("root-only.txt", "here\n"),
+            ("sub/file.txt", "v1\n"),
+            (
+                "cimple.toml",
+                "[steps.from-root]\nrun = \"test -f root-only.txt\"\nfiles = [\"sub/**\"]\n\
+                 [steps.dropped]\nrun = \"false\"\nfiles = [\"**\"]\n",
+            ),
+            (
+                "override.json",
+                "{\"steps\": {\"from-root\": {\"run\": \"test -f root-only.txt && echo json-ok\"}}}\n",
+            ),
+        ],
+    );
+    commit(&folder);
+    let sub = folder.join("sub");
+
+    let empty_machine = cimple(
+        &sub,
+        &[
+            "machine",
+            "-c",
+            "../cimple.toml",
+            "--unset",
+            "steps.dropped",
+            "--base",
+            "main",
+        ],
+    );
+    assert_eq!(empty_machine.status.code(), Some(0));
+    assert!(empty_machine.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&empty_machine.stderr),
+        "cimple: no step is needed, so there is no machine\n"
+    );
+
+    let sub_everything = cimple(
+        &sub,
+        &[
+            "run",
+            "-c",
+            "../cimple.toml",
+            "-c",
+            "../override.json",
+            "--unset",
+            "steps.dropped",
+            "--everything",
+        ],
+    );
+    assert_eq!(sub_everything.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&sub_everything.stdout);
+    assert!(out.contains("json-ok"), "{out}");
+    assert!(!out.contains("dropped"), "{out}");
+
+    // Changing the second config file in the chain triggers every step.
+    write(
+        &folder,
+        &[(
+            "override.json",
+            "{\"steps\": {\"from-root\": {\"run\": \"test -f root-only.txt && echo edited\"}}}\n",
+        )],
+    );
+    let second_changed = cimple(
+        &sub,
+        &[
+            "run",
+            "-c",
+            "../cimple.toml",
+            "-c",
+            "../override.json",
+            "--unset",
+            "steps.dropped",
+            "--base",
+            "main",
+        ],
+    );
+    assert_eq!(second_changed.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&second_changed.stdout);
+    assert!(
+        out.contains("every step is needed: `override.json` of the description changed"),
+        "{out}"
+    );
+    assert!(out.contains("edited"), "{out}");
+
+    // 3. Symlinked config file retargeted to an unchanged file still triggers every step.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym = repository("cli-symlink");
+        write(
+            &sym,
+            &[
+                (
+                    "a.toml",
+                    "[steps.one]\nrun = \"echo from-a\"\nfiles = [\"never/**\"]\n",
+                ),
+                (
+                    "b.toml",
+                    "[steps.one]\nrun = \"echo from-b\"\nfiles = [\"never/**\"]\n",
+                ),
+            ],
+        );
+        symlink("a.toml", sym.join("cimple.toml")).expect("symlink created");
+        commit(&sym);
+
+        fs::remove_file(sym.join("cimple.toml")).expect("remove old link");
+        symlink("b.toml", sym.join("cimple.toml")).expect("retarget symlink");
+        let run = cimple(&sym, &["run", "-c", "cimple.toml", "--base", "main"]);
+        assert_eq!(run.status.code(), Some(0));
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            out.contains("every step is needed: `cimple.toml` of the description changed"),
+            "{out}"
+        );
+        assert!(out.contains("from-b"), "{out}");
+    }
 }
 
 /// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the

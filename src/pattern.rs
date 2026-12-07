@@ -1,6 +1,7 @@
 //! Whether the path of a file matches a pattern.
 
-/// One piece of a pattern.
+/// One piece of a parsed pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Piece {
     /// A character, as it is.
     Character(char),
@@ -12,77 +13,130 @@ enum Piece {
     Folders,
 }
 
-/// Whether `path`, written from the root of its repository with `/` between
-/// its folders, matches `pattern` as a whole.
-///
-/// `*` stands for any characters but `/`, and `**` for any characters. `**/`
-/// where the name of a folder would start stands for any number of folders,
-/// none included: `**/notes.md` matches `notes.md` and `a/b/notes.md`. Every
-/// other character stands for itself.
-pub(crate) fn matches(pattern: &str, path: &str) -> bool {
-    let path: Vec<char> = path.chars().collect();
-    let end = path.len();
-    // The places of the path that the pieces read so far can lead to.
-    let mut reached = vec![false; end + 1];
-    reached[0] = true;
-    for piece in pieces(pattern) {
-        let mut next = vec![false; end + 1];
-        for from in (0..=end).filter(|&from| reached[from]) {
+/// A parsed glob pattern ready to match many paths without re-parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pattern {
+    pieces: Vec<Piece>,
+}
+
+impl Pattern {
+    /// Parses a pattern into its minimal sequence of pieces.
+    ///
+    /// `*` stands for any characters but `/`, and `**` for any characters.
+    /// `**/` where the name of a folder would start stands for any number of
+    /// folders, none included: `**/notes.md` matches `notes.md` and
+    /// `a/b/notes.md`. Every other character stands for itself.
+    pub(crate) fn parse(pattern: &str) -> Pattern {
+        let mut pieces = Vec::new();
+        let mut rest = pattern;
+        // Whether the name of a folder or of a file would start here.
+        let mut start = true;
+        while let Some(character) = rest.chars().next() {
+            let (piece, read) = if start && rest.starts_with("**/") {
+                (Piece::Folders, 3)
+            } else if rest.starts_with("**") {
+                (Piece::Anything, 2)
+            } else if character == '*' {
+                (Piece::Name, 1)
+            } else {
+                (Piece::Character(character), character.len_utf8())
+            };
+            start = matches!(piece, Piece::Folders | Piece::Character('/'));
+            match (pieces.last_mut(), piece) {
+                (
+                    Some(last @ (Piece::Name | Piece::Anything | Piece::Folders)),
+                    Piece::Anything,
+                ) => {
+                    *last = Piece::Anything;
+                }
+                (Some(Piece::Anything), Piece::Name) => {}
+                (Some(Piece::Folders), Piece::Folders) => {}
+                _ => pieces.push(piece),
+            }
+            rest = &rest[read..];
+        }
+        Pattern { pieces }
+    }
+}
+
+/// Reusable NFA state buffers for matching parsed patterns against paths
+/// in linear time per pattern piece with no per-match heap allocation.
+#[derive(Default)]
+pub(crate) struct Matcher {
+    reached: Vec<bool>,
+    next: Vec<bool>,
+}
+
+impl Matcher {
+    /// Whether `path`, written from the root of its repository with `/`
+    /// between its folders, matches `pattern` as a whole.
+    pub(crate) fn matches(&mut self, pattern: &Pattern, path: &[char]) -> bool {
+        let end = path.len();
+        self.reached.clear();
+        self.reached.resize(end + 1, false);
+        self.next.clear();
+        self.next.resize(end + 1, false);
+        self.reached[0] = true;
+
+        for &piece in &pattern.pieces {
+            self.next.fill(false);
             match piece {
                 Piece::Character(character) => {
-                    if path.get(from) == Some(&character) {
-                        next[from + 1] = true;
+                    for from in 0..end {
+                        if self.reached[from] && path[from] == character {
+                            self.next[from + 1] = true;
+                        }
                     }
                 }
                 Piece::Name => {
-                    let name = path[from..].iter().take_while(|&&one| one != '/').count();
-                    next[from..=from + name].fill(true);
+                    let mut active = false;
+                    for at in 0..=end {
+                        active |= self.reached[at];
+                        self.next[at] = active;
+                        if at < end && path[at] == '/' {
+                            active = false;
+                        }
+                    }
                 }
-                Piece::Anything => next[from..].fill(true),
+                Piece::Anything => {
+                    if let Some(first) = self.reached.iter().position(|&hit| hit) {
+                        self.next[first..].fill(true);
+                    }
+                }
                 Piece::Folders => {
-                    next[from] = true;
-                    for to in from + 1..=end {
-                        next[to] |= path[to - 1] == '/';
+                    if let Some(first) = self.reached.iter().position(|&hit| hit) {
+                        self.next[first..].copy_from_slice(&self.reached[first..]);
+                        for to in first + 1..=end {
+                            if path[to - 1] == '/' {
+                                self.next[to] = true;
+                            }
+                        }
                     }
                 }
             }
+            std::mem::swap(&mut self.reached, &mut self.next);
+            if !self.reached.iter().any(|&hit| hit) {
+                return false;
+            }
         }
-        reached = next;
+        self.reached[end]
     }
-    reached[end]
-}
-
-/// The pieces of a pattern, in its order.
-fn pieces(pattern: &str) -> Vec<Piece> {
-    let mut pieces = Vec::new();
-    let mut rest = pattern;
-    // Whether the name of a folder or of a file would start here.
-    let mut start = true;
-    while let Some(character) = rest.chars().next() {
-        let (piece, read) = if start && rest.starts_with("**/") {
-            (Piece::Folders, 3)
-        } else if rest.starts_with("**") {
-            (Piece::Anything, 2)
-        } else if character == '*' {
-            (Piece::Name, 1)
-        } else {
-            (Piece::Character(character), character.len_utf8())
-        };
-        start = matches!(piece, Piece::Folders | Piece::Character('/'));
-        pieces.push(piece);
-        rest = &rest[read..];
-    }
-    pieces
 }
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::{Matcher, Pattern};
+
+    fn matches(pattern: &str, path: &str) -> bool {
+        let pattern = Pattern::parse(pattern);
+        let path: Vec<char> = path.chars().collect();
+        Matcher::default().matches(&pattern, &path)
+    }
 
     /// Each pattern with paths that match it, then paths that do not.
     #[test]
     fn a_pattern_matches_whole_paths_only() {
-        let cases: [(&str, &[&str], &[&str]); 12] = [
+        let cases: [(&str, &[&str], &[&str]); 15] = [
             (
                 "notes.md",
                 &["notes.md"],
@@ -119,14 +173,38 @@ mod tests {
             ("a**/b", &["a/b", "ax/y/b"], &["ab", "b"]),
             ("*/*", &["a/b"], &["a", "a/b/c"]),
             ("é*/ü", &["éa/ü"], &["é/a/ü"]),
+            (
+                "a/**/**/b",
+                &["a/b", "a/x/b", "a/x/y/b"],
+                &["a/xb", "ab", "a/b/c"],
+            ),
+            ("**/**/**.rs", &["a.rs", "x/y/z.rs"], &["a.rs.bak", "rs"]),
+            ("**/*/*.rs", &["a/b.rs", "x/y/z.rs"], &["b.rs", "a/b.md"]),
         ];
+        let mut matcher = Matcher::default();
         for (pattern, matching, others) in cases {
+            let parsed = Pattern::parse(pattern);
             for path in matching {
-                assert!(matches(pattern, path), "{pattern} matches {path}");
+                let chars: Vec<char> = path.chars().collect();
+                assert!(matcher.matches(&parsed, &chars), "{pattern} matches {path}");
             }
             for path in others {
-                assert!(!matches(pattern, path), "{pattern} does not match {path}");
+                let chars: Vec<char> = path.chars().collect();
+                assert!(
+                    !matcher.matches(&parsed, &chars),
+                    "{pattern} does not match {path}"
+                );
             }
         }
+    }
+
+    /// Reusing one `Matcher` across paths of varying lengths and pathological
+    /// repeated wildcards stays fast and produces exact results.
+    #[test]
+    fn repeated_wildcards_coalesce_and_stay_linear() {
+        let nasty = format!("{}z", "**/**/**/".repeat(20));
+        let path = format!("{}/a", "x/".repeat(40));
+        assert!(!matches(&nasty, &path));
+        assert!(matches(&nasty, &format!("{path}/z")));
     }
 }

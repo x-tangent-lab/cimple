@@ -17,9 +17,9 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 
 - `cimple run` says what changed and which steps are needed, runs them, and says how each step ended: passed, failed, blocked or not needed.
 - `cimple machine` prints the machine that a run would run.
-- `-c` / `--config` loads one or more TOML or JSON files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed.
+- `-c` / `--config` loads one or more TOML or JSON files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed (and runs from the current folder if not inside a git repository).
 - Every step is needed too when git cannot say what changed, and when a configuration file of the description changed.
-- Patterns and commands start at the root of the repository that holds the folder of the command.
+- Patterns and commands start at the root of the repository that holds the folder of the command (or the current folder with `--everything` outside a repository).
 - It ends with 0 when no step failed, with 1 when one did, with 128 + signal when stopped by `SIGINT` or `SIGTERM` (terminating active child process trees), and with 125 when it cannot do what it is asked.
 
 ## What it does not do

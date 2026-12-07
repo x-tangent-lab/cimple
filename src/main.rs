@@ -4,7 +4,7 @@
 //! it will do before it runs anything, each step as it starts and as it
 //! ends, and how each step ended once all is done.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -106,35 +106,23 @@ fn act(
 ) -> Result<u8, Vec<String>> {
     let one = |wrong: String| vec![wrong];
     let steps = Steps::new(steps)?;
-    let root = cimple::root(Path::new(".")).map_err(one)?;
-    let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    // The files of the description, as git names them from the repository root.
-    let files: Vec<String> = config_files
-        .iter()
-        .filter_map(|file| {
-            let file = fs::canonicalize(file).ok()?;
-            Some(
-                file.strip_prefix(&canonical_root)
-                    .ok()?
-                    .to_str()?
-                    .to_owned(),
-            )
-        })
-        .collect();
-
-    let change = if everything {
-        Change::Every("`everything` is set".to_owned())
+    let (work_dir, change) = if everything {
+        let dir = cimple::root(Path::new(".")).unwrap_or_else(|_| PathBuf::from("."));
+        (dir, Change::Every("`everything` is set".to_owned()))
     } else {
         let base = base.ok_or_else(|| {
             one("`base` gives no commit to compare with, and `everything` is not set".to_owned())
         })?;
-        match cimple::changed(&root, &base).map_err(one)? {
+        let root = cimple::root(Path::new(".")).map_err(one)?;
+        let files = config_paths(&root, config_files);
+        let change = match cimple::changed(&root, &base).map_err(one)? {
             None => Change::Every(format!("git cannot say what changed since `{base}`")),
-            Some(changed) => match changed.iter().find(|file| files.contains(file)) {
+            Some(changed) => match changed.iter().find(|file| files.contains(file.as_str())) {
                 Some(file) => Change::Every(format!("`{file}` of the description changed")),
                 None => Change::Files(base, changed),
             },
-        }
+        };
+        (root, change)
     };
     let changed = match &change {
         Change::Every(_) => &[][..],
@@ -182,7 +170,7 @@ fn act(
         Some(made) => {
             let cancel = Cancel::new();
             let guard = signals::Guard::install(cancel.clone());
-            let ran = made.run_in(Some(&root), Some(&cancel), told);
+            let ran = made.run_in(Some(&work_dir), Some(&cancel), told);
             if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
                 return Ok(clic::exit::signaled(sig));
             }
@@ -214,6 +202,39 @@ fn act(
     } else {
         clic::exit::OK
     })
+}
+
+/// The paths of the loaded description files relative to `root`, as git
+/// names them: both each file's own path (catching symlink retargeting) and
+/// its canonical target (catching edits to the target file).
+fn config_paths(root: &Path, config_files: &[PathBuf]) -> BTreeSet<String> {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let relative = |path: &Path| -> Option<String> {
+        Some(
+            path.strip_prefix(&canonical_root)
+                .ok()?
+                .to_str()?
+                .to_owned(),
+        )
+    };
+    let mut paths = BTreeSet::new();
+    for file in config_files {
+        if let Ok(target) = fs::canonicalize(file)
+            && let Some(rel) = relative(&target)
+        {
+            paths.insert(rel);
+        }
+        let parent = file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let (Ok(parent), Some(name)) = (fs::canonicalize(parent), file.file_name())
+            && let Some(rel) = relative(&parent.join(name))
+        {
+            paths.insert(rel);
+        }
+    }
+    paths
 }
 
 /// Says what a run tells: a step that starts, and a step that ended, with
