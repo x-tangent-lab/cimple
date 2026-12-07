@@ -48,7 +48,7 @@ fn several<'de, D: Deserializer<'de>>(data: D) -> Result<Vec<String>, D::Error> 
 
 /// The steps of a description, read and found sound: each has a name that a
 /// machine can hold, commands, and needs that name other steps, with no
-/// loop and nothing that a machine cannot say.
+/// loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Steps {
     steps: BTreeMap<String, Step>,
@@ -73,8 +73,6 @@ impl Steps {
             .iter()
             .map(|(name, step)| (name.clone(), step.needs.clone()));
         let waits = order::waits(&needs.collect()).map_err(|loops| vec![loops])?;
-        let all = steps.keys().map(String::as_str).collect();
-        order::written(&all, &waits).map_err(|crossed| vec![crossed])?;
         Ok(Steps { steps, waits })
     }
 
