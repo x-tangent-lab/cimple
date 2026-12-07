@@ -82,7 +82,7 @@ impl Steps {
 
         let ordered = order::dag(&needed, self.waits());
         let (uses, whole) = if ordered.len() == 1 {
-            (Vec::new(), call(ordered[0].0))
+            (Vec::new(), call(ordered[0].step))
         } else {
             let combinator = if fail_fast { "fail-fast" } else { "all" };
             let uses = vec![Use {
@@ -100,13 +100,13 @@ impl Steps {
             }];
             let branches: Vec<Term> = ordered
                 .into_iter()
-                .map(|(name, after)| {
-                    if after.is_empty() {
-                        call(name)
+                .map(|item| {
+                    if item.after.is_empty() {
+                        call(item.step)
                     } else {
                         Term::After {
-                            term: Box::new(call(name)),
-                            after: after.into_iter().map(str::to_owned).collect(),
+                            term: Box::new(call(item.step)),
+                            after: item.after.into_iter().map(str::to_owned).collect(),
                             place: Place::default(),
                         }
                     }

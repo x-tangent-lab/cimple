@@ -62,11 +62,20 @@ fn visit<'a>(
     Ok(())
 }
 
+/// One scheduled step in a DAG: its name, its 0-based execution wave, and
+/// its minimal direct predecessors among the scheduled steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Scheduled<'a> {
+    pub(crate) step: &'a str,
+    pub(crate) wave: usize,
+    pub(crate) after: Vec<&'a str>,
+}
+
 /// Orders `steps` by wave (longest dependency chain from a root, then name)
-/// so every predecessor appears earlier, paired with its minimal direct
-/// predecessors among `steps` (the transitive reduction of `waits`
-/// restricted to `steps`).
-pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<(&'a str, Vec<&'a str>)> {
+/// so every predecessor appears earlier, paired with its wave index and its
+/// minimal direct predecessors among `steps` (the transitive reduction of
+/// `waits` restricted to `steps`).
+pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<Scheduled<'a>> {
     let ancestors: BTreeMap<&str, BTreeSet<&str>> = steps
         .iter()
         .map(|&step| {
@@ -111,7 +120,11 @@ pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<(&'a str,
     ordered.sort_by_key(|&step| (depth[step], step));
     ordered
         .into_iter()
-        .map(|step| (step, direct.remove(step).unwrap_or_default()))
+        .map(|step| Scheduled {
+            step,
+            wave: depth[step],
+            after: direct.remove(step).unwrap_or_default(),
+        })
         .collect()
 }
 
@@ -189,43 +202,49 @@ mod tests {
                 let pos: BTreeMap<&str, usize> = ordered
                     .iter()
                     .enumerate()
-                    .map(|(idx, (step, _))| (*step, idx))
+                    .map(|(idx, item)| (item.step, idx))
                     .collect();
                 let edges: BTreeMap<&str, BTreeSet<&str>> = ordered
                     .iter()
-                    .map(|(step, deps)| (*step, deps.iter().copied().collect()))
+                    .map(|item| (item.step, item.after.iter().copied().collect()))
                     .collect();
 
                 // Topological order: every direct predecessor appears strictly earlier.
-                for (step, deps) in &ordered {
-                    for dep in deps {
-                        assert!(pos[dep] < pos[step], "{dep} must precede {step}");
+                for item in &ordered {
+                    for dep in &item.after {
+                        assert!(
+                            pos[dep] < pos[item.step],
+                            "{dep} must precede {}",
+                            item.step
+                        );
                     }
                 }
 
                 // Compute reachability of `dag` and verify exact equality with restricted `waits`.
                 let mut reach: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-                for (step, deps) in &ordered {
+                for item in &ordered {
                     let mut all = BTreeSet::new();
-                    for dep in deps {
+                    for dep in &item.after {
                         all.insert(*dep);
                         all.extend(reach[dep].iter().copied());
                     }
-                    let expected: BTreeSet<&str> = closure[*step]
+                    let expected: BTreeSet<&str> = closure[item.step]
                         .iter()
                         .filter_map(|other| subset.get(other.as_str()).copied())
                         .collect();
                     assert_eq!(all, expected);
                     // Minimal (transitively reduced): no direct edge is reachable via another edge.
-                    for dep in deps {
+                    for dep in &item.after {
                         assert!(
-                            !deps
+                            !item
+                                .after
                                 .iter()
                                 .any(|other| other != dep && reach[other].contains(dep)),
-                            "redundant edge {step} < {dep} in {ordered:?}"
+                            "redundant edge {} < {dep} in {ordered:?}",
+                            item.step
                         );
                     }
-                    reach.insert(*step, all);
+                    reach.insert(item.step, all);
                 }
                 assert_eq!(edges.len(), subset.len());
             }
