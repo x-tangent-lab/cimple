@@ -27,19 +27,29 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 | Key | Type | When it is left out | What it says |
 | --- | --- | --- | --- |
 | `files.<name>` | a list of patterns | no named file sets | A reusable file set referenced as `@<name>` (union) or `!@<name>` (difference) in step `files` or other file sets. |
-| `steps.<name>.run` | text, or a list of texts | it is an error | The command of the step, or its commands, each a command line for the shell. |
+| `steps.<name>.run` | text, or a list of texts | required unless `exec` is set | The shell command of the step, or its commands, run in order in one `/bin/sh`. Mutually exclusive with `exec`. |
+| `steps.<name>.exec` | a list of texts | required unless `run` is set | Program and arguments run with no shell. Mutually exclusive with `run`. |
 | `steps.<name>.files` | a list of patterns | it is an error | Ordered include/exclude patterns and `@<name>` file-set references. `**` says every file. |
 | `steps.<name>.needs` | text, or a list of texts | no hard prerequisites | Steps that are pulled into the run whenever this step is needed, and must pass before it starts. |
 | `steps.<name>.after` | text, or a list of texts | no soft gates | Steps that must pass before this step starts when both are needed, without pulling them in when skipped. |
+| `steps.<name>.dir` | text | repository root | Working directory for the step, relative to the repository root. |
+| `steps.<name>.env` | table of texts | none | Environment variables applied to the step. |
+| `steps.<name>.timeout` | duration text | no limit | Time limit for one attempt (e.g. `30s`, `10m`, `1h30m`). |
+| `steps.<name>.retries` | whole number | `0` | Number of retries after an initial failure or timeout. |
 | `base` | text | it is an error, unless `everything` is `true` | The commit to compare with. |
 | `everything` | `true` or `false` | `false` | Every step is needed, whatever changed. |
+| `jobs` | positive whole number | unlimited | Maximum number of steps running at once. |
+| `fail_fast` | `true` or `false` | `false` | Cancel remaining steps immediately when one fails. |
+| `stream` | `true` or `false` | `false` | Stream step output lines live, prefixed with `[<step>]`. |
+| `logs` | path | none | Folder where each step's stdout and stderr logs are written. |
 
 - A key that is none of these is an error.
 - Steps are named tables, never a list of tables, so that a second config file or CLI override changes one step by its name.
 - A description with no step is refused.
 - A step's name (and a file set's name) is a lowercase letter, then lowercase letters, digits and `-`.
-- Five step names are refused, because the machine that is made keeps them: `check`, the name of the whole, `all`, and the words `use`, `as` and `type` of the machine language.
-- A `run` that is an empty list is refused, and so is a command that is empty or blank.
+- Six step names are refused, because the machine that is made keeps them: `check`, `all`, `fail-fast`, and the words `use`, `as` and `type` of the machine language.
+- A step must give exactly one of `run` or `exec`; an empty list, blank shell command, or blank `exec` program is refused.
+- `dir` must be non-empty and relative; `env` keys cannot be empty or contain `=` or `\0`; `timeout` must be a positive duration (`d`, `h`, `m`, `s`, `ms`, `us`, `ns`).
 - A pattern that is empty, bare `!`, starts with `/` (or `!/`), or references an unknown `@<name>` file set is refused.
 - A file set that includes itself, directly or through others, is refused.
 - A list of files may be empty. Such a step is needed only when every step is, or when pulled in via `needs`.
@@ -134,9 +144,9 @@ With the description above, as the command says it:
 ### The machine that is made
 
 - The needed steps are built directly as a `machine::syntax::Module`, formatted canonically with `machine::format_module` (which `cimple machine` prints), and loaded via `Program::of` and `flatten`.
-- Each needed step is one line: its name, and its command.
-- When one step alone is needed, `check = <step>`, with no `use std: all`.
-- When two or more steps are needed, `check = all(...)` lists them in wave/topological order joined by `&`, with minimal `< dep` or `< (dep1, dep2)` dependency edges.
+- Each needed step without `timeout` or `retries` is one line: its name and its command (`$ ...` or `[...]`). A step with `timeout` and/or `retries` is a single-state machine carrying its work time limit and/or retry visit cap `[retries + 1]`.
+- When one step alone is needed, `check = <step>`, with no `use std: ...`.
+- When two or more steps are needed, `check = all(...)` (or `check = fail-fast(...)` when `fail_fast` is `true`) lists them in wave/topological order joined by `&`, with minimal `< dep` or `< (dep1, dep2)` dependency edges.
 - The whole has the name `check`.
 - A step that is not needed is not written. When no step is needed, no machine is made.
 - Anything that `machine` refuses during formatting, loading, flattening, or checking is an error, shown with the machine text.
@@ -167,25 +177,25 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 
 ### A command
 
-- A command is a command line for `/bin/sh`. It starts at the root of the repository (passed via `machine::Running.dir` without mutating process working directory), wherever the files of the description are kept.
-- It reaches the shell as the description wrote it. `{{` is doubled to `{{{{` for `machine`, and any command that holds a line break, has leading or trailing whitespace, or ends with `\` is emitted as a `machine` argument list `["/bin/sh", "-c", "..."]` so `$` trimming and line continuations cannot alter it.
-- One command of several lines ends as the shell ends it. It does not stop at a line that fails.
-- A list of commands runs in order in one shell, so a folder or a variable of one command holds for the next. The first command that fails ends the step, with its status. The list ends as its commands joined by `&&` would.
+- A step executes either `run` (through `/bin/sh`) or `exec` (program and arguments directly with no shell). It starts at the root of the repository (or `<root>/<dir>` when `dir` is set), with any `env` entries applied via `machine::Running`.
+- It reaches the shell or program as the description wrote it. `{{` is doubled to `{{{{` for `machine`, and any `run` command that holds a line break, has leading or trailing whitespace, or ends with `\` is emitted as `["/bin/sh", "-c", "..."]` so `$` trimming and line continuations cannot alter it.
+- One `run` command of several lines ends as the shell ends it. It does not stop at a line that fails.
+- A list of `run` commands runs in order in one shell, so a folder or a variable of one command holds for the next. The first command that fails ends the step, with its status. The list ends as its commands joined by `&&` would.
 - A list is written in the machine file as one command line, `eval 'first' && eval 'second'`, with each `'` of a command as `'\''`, and a leading space inside `'...'` when a command starts with `-` (so shells like `bash` do not parse it as an `eval` option while staying portable on `dash`). So each command is read whole: two halves of a command, in two items, do not make one.
 - A command of a list sees what a command alone sees: no argument, and no variable of cimple.
 - A list of one command is that command alone.
 - This is stricter than a shell started with `-e`, which goes on past a failing command that starts with `!`.
-- A command takes a time limit from `timeout`, in its own line.
+- `timeout` compiles to a native `machine` work-state time limit (`@timeout`, terminating the step's Unix process group). `retries` compiles to a visit cap `[retries + 1]` on the step's state.
 
 ### A run
 
 - A step passes when its command ends with status 0.
-- It fails when its command ends with another status, when a signal ends it, and when it cannot start.
-- It is blocked when a step that it waits for failed or was blocked. It never starts.
+- It fails when its command ends with another status, times out, is ended by a signal, or cannot start (after exhausting any `retries`).
+- It is blocked when a step that it waits for failed or was blocked, or when `fail_fast` stopped the run before it finished.
 - So each step of a description ends as one of four: passed, failed, blocked, not needed.
-- One thing is told at a time: a step that starts, or a step that ended with what it wrote, whole. Two steps are never mixed.
-- What a step wrote is two texts, its output and its errors, each without its last line break. The order between the two is lost. A command that ends with `2>&1` gives one text, in order.
-- Nothing of what a step writes shows before the step has ended.
+- One thing is told at a time: a step start, a streamed line (when `stream` is `true`), a retry notice, or a step end with its duration and (when buffered) what it wrote, whole. Two steps are never mixed mid-line.
+- What a step wrote is two texts, its output and its errors, each without its last line break. The order between the two is lost unless combined (`2>&1`) or streamed (`stream = true`).
+- `jobs` caps how many steps run concurrently (`RunOptions.concurrency`). `logs` writes per-step stdout/stderr files via `machine::Running.logs`.
 - Stopping `cimple` with `SIGINT` or `SIGTERM` cancels the run via `Cancel`, terminates active child process groups (`SIGTERM`, brief grace, `SIGKILL`), suppresses bogus failure lines for cancelled steps, and exits with `128 + signal`.
 
 ### What the command says
@@ -196,9 +206,11 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 - Otherwise the files: `==> no file changed since` and the commit, or `==> 1 file changed since` or `==> 3 files changed since` and the commit, then one line for each file, after four spaces.
 - Then one line for each step, in the order of the names: `==> lints is needed by Cargo.lock` (with `and 2 more` when other files match too), `==> api-build is needed for end-to-end` (with `and 1 more` when pulled in by multiple steps via `needs` and matching no file directly), or `==> format is not needed`.
 - When no step is needed: `==> no step is needed: nothing is to run`.
-- `==> lints started` when a step starts.
-- When a step ends: `==> lints passed`, `==> lints failed with status 1`, or `==> lints failed` when it has no status. Then what it wrote: its output, then its errors, each when it is not empty.
-- At the end, `==> how each step ended:` and one line for each step of the description: four spaces, its name, and one of `passed`, `failed`, `blocked`, `not needed`.
+- `==> lints started` (or `==> lints started (attempt 2)` on retries).
+- With `stream = true`: `[<step>] <line>` as each line arrives.
+- On a failed attempt with retries remaining: `==> lints failed with status 1 (12ms), retrying (1/3)`.
+- When a step ends: `==> lints passed (12ms)`, `==> lints timed out (10.0s)`, `==> lints failed with status 1 (15ms)`, or `==> lints failed (15ms)`. When `stream` is `false`, its output then its errors follow when non-empty.
+- At the end, `==> how each step ended (<total>):` and one line for each step of the description: four spaces, its name, and one of `passed`, `failed`, `blocked`, `not needed`.
 - What it cannot do is said on its standard error, one line for each thing, after `cimple:`.
 - When its reader has left, the lines are lost and the run goes on.
 
@@ -213,10 +225,10 @@ A run of the example of the README, after a change to one note. The two steps th
 ==> spelling is needed by notes/intro.md
 ==> links started
 ==> spelling started
-==> links passed
-==> spelling failed with status 1
+==> links passed (2ms)
+==> spelling failed with status 1 (3ms)
 notes/intro.md:1:teh first note
-==> how each step ended:
+==> how each step ended (5ms):
     book      blocked
     licence   not needed
     links     passed
@@ -243,11 +255,11 @@ Reasoned, and not run: cimple can check a repository whose crate it depends on, 
 
 A program that uses the library can:
 
-- Describe a step, with `Step`: its `run`, its `files`, its hard `needs`, and its soft `after`. A step is also read from TOML or JSON, where `run`, `needs`, and `after` are one text or a list.
+- Describe a step, with `Step`: `run` or `exec`, `files`, hard `needs`, soft `after`, and optional `dir`, `env`, `timeout`, and `retries`.
 - Read steps by name, with `Steps::new` or `Steps::with_files` (supplying `[files]` sets). It gives steps that are sound, or everything that is wrong with them. `Steps::all` and `Steps::files` give them back.
 - Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with a `Need` naming the changed `files` that matched it and the needed `steps` that pulled it in through `needs`.
-- Make the machine of some steps, with `Steps::machine`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
-- Run it, with `Made::run` (in the current folder) or `Made::run_in` (in a given working directory, with an optional `Cancel` handle). `tell` (`impl FnMut(Told) + Send`) is told each `Told::Started` and each `Told::Ended`, one at a time: the step, its `End`, the status of a command that failed, its output and its errors. It gets back the `End` of each step of the machine: `Passed`, `Failed` or `Blocked`.
+- Make the machine of some steps, with `Steps::machine` or `Steps::machine_with(needed, fail_fast)`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
+- Run it, with `Made::run` (in the current folder) or `Made::run_with(&RunOptions { dir, jobs, logs, stream, cancel }, tell)`. `tell` (`impl FnMut(Told) + Send`) is told `Told::Started`, `Told::Line` (when streaming), `Told::Retrying`, and `Told::Ended` (with `end`, `timed_out`, `status`, `output`, `errors`, `duration`), one at a time. It gets back the `End` of each step of the machine: `Passed`, `Failed` or `Blocked`.
 - Ask git for the root of the repository that holds a folder, with `root`, and for the files that changed since the work left a commit, with `changed`, which gives nothing when git cannot say.
 
 A step that is not needed is a step that is not in the machine. Only the command says "not needed".
@@ -279,8 +291,6 @@ It ends with one of four classes of codes:
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
 - CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
 - cimple has no version. Nothing else uses it.
-- Nothing limits how many steps run at once yet, and no key gives a time limit yet (both are now supported in `machine v0.2.0` and planned for Milestone 3).
-- Every command goes through a shell. A description cannot say a program and its arguments, run with no shell yet.
 
 Relevant `machine v0.2.0` contracts that `cimple` relies on:
 
@@ -330,6 +340,7 @@ The tests check these properties:
 - **Git says what changed since the work left a commit.** In a repository made for the test: each of the five things that count, what changed in the base only, what git ignores, a commit that git does not know, a name that git would read as an option, and work that never left the base.
 - **The README shows what the command does.** The machine that the command prints is the one shown, and a run matches the header and summary verbatim while keeping every step's output attached to its event line and verifying every step starts before it ends.
 - **CLI edge cases and refusals.** Missing `base`, non-git folder refusal vs git-free `--everything`, running from a subdirectory, multi-file TOML/JSON chains with `--unset`, symlinked config file retargeting, `cimple machine` with nothing needed, and unknown verbs.
+- **Step and run controls.** Library and CLI tests cover `exec` (no shell expansion), per-step `dir` and `env`, `timeout` (process-group termination and `@timeout` reporting), `retries` (retry until pass and preserving last failure status on exhaustion), `fail_fast` (early cancellation of slow parallel siblings), `jobs` concurrency cap, `stream` live prefixed output, `logs` file writing, and elapsed durations.
 - **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
 - **The examples end as they say.** Each of the thirteen changes runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
@@ -380,8 +391,6 @@ The investigation that led here compares about fifty tools, with its sources. It
 
 ## Not built
 
-- Per-step `dir`, `env`, `timeout`, `retries`, and no-shell `exec`.
-- Run-level `jobs` (concurrency limit), `fail_fast`, `stream` (live prefixed lines), `logs` (per-step output folder), and step durations.
 - `cimple plan`: prints what a run would do, as JSON, and runs nothing, plus step subsetting (`only`) for multi-runner fan-out.
 - The key `results`, a path: a file where the end of each step is written, as JSON.
 - cimple as the check of a repository on a host, with what a pull request and a push give, and a way for that repository to get the command.
@@ -401,6 +410,5 @@ Left for later, each with why it waits:
 ## Open
 
 - **Real events of a host.** The owner was offered a small mock repository on GitHub with cimple as its check, to see real pull requests and pushes. It is a second repository, which needs the owner's yes, and the owner did not answer.
-- **The form with no shell.** Whether to restore it as `exec = [...]` in Milestone 3.
 - **Not tried:** cimple checking a repository whose crate it depends on.
 - **The machine of a list is hard to read** when its commands hold quotes, since each `'` becomes `'\''`. It is exact, and no other way of writing it was looked for.

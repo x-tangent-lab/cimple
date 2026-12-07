@@ -166,11 +166,29 @@ fn git_says_what_changed_since_the_work_left_a_commit() {
     assert_eq!(cimple::changed(&folder, "main"), Ok(None));
 }
 
+/// Replaces an elapsed duration suffix like ` (12ms)` or ` (1.2s)` with
+/// ` (<time>)`, returning whether a duration was found.
+fn strip_duration(line: &str) -> (String, bool) {
+    let (body, colon) = match line.strip_suffix(':') {
+        Some(body) => (body, ":"),
+        None => (line, ""),
+    };
+    if let Some((prefix, rest)) = body.rsplit_once(" (")
+        && let Some(dur) = rest.strip_suffix(')')
+        && !dur.is_empty()
+        && dur.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && (dur.ends_with("ms") || dur.ends_with('s'))
+    {
+        return (format!("{prefix} (<time>){colon}"), true);
+    }
+    (line.to_owned(), false)
+}
+
 /// The README shows a description, the machine that the command prints for
 /// it, and what a run says after a change. The header and summary must match
-/// verbatim; concurrent step event blocks may interleave in any order as long
-/// as each step's output stays attached to its `==> <step> ...` line and
-/// every step starts before it ends.
+/// verbatim (modulo elapsed durations); concurrent step event blocks may
+/// interleave in any order as long as each step's output stays attached to
+/// its `==> <step> ...` line and every step starts before it ends.
 #[test]
 fn the_readme_shows_what_the_command_does() {
     let folder = repository("readme");
@@ -193,24 +211,37 @@ fn the_readme_shows_what_the_command_does() {
     assert_eq!(run.status.code(), Some(1));
 
     let split_run = |said: &str| {
-        let (before, ends) = said
-            .split_once("==> how each step ended:\n")
-            .expect("has ends");
+        let mut lines = said.lines();
         let mut header = Vec::new();
         let mut events: Vec<String> = Vec::new();
-        for line in before.lines() {
+        let mut summary_header = None;
+        let mut ends = Vec::new();
+        for line in lines.by_ref() {
+            if line.starts_with("==> how each step ended") {
+                let (norm, has_dur) = strip_duration(line);
+                assert!(has_dur, "missing duration in `{line}`");
+                summary_header = Some(norm);
+                break;
+            }
             if events.is_empty() && !(line.starts_with("==> ") && line.ends_with(" started")) {
                 header.push(line.to_owned());
                 continue;
             }
             if line.starts_with("==> ") {
-                events.push(line.to_owned());
+                if line.ends_with(" started") {
+                    events.push(line.to_owned());
+                } else {
+                    let (norm, has_dur) = strip_duration(line);
+                    assert!(has_dur, "missing duration in `{line}`");
+                    events.push(norm);
+                }
             } else {
                 let current = events.last_mut().expect("output follows an event header");
                 current.push('\n');
                 current.push_str(line);
             }
         }
+        ends.extend(lines.map(str::to_owned));
         for step in ["links", "spelling"] {
             let start_pos = events
                 .iter()
@@ -226,12 +257,93 @@ fn the_readme_shows_what_the_command_does() {
             assert!(start_pos < end_pos, "{step} ended before it started");
         }
         events.sort();
-        (header, events, ends.to_owned())
+        (header, events, summary_header.expect("has summary"), ends)
     };
     assert_eq!(
         split_run(&String::from_utf8_lossy(&run.stdout)),
         split_run(&block("text"))
     );
+}
+
+/// CLI end-to-end check for step controls (`exec`, `dir`, `env`, `timeout`,
+/// `retries`) and run controls (`--jobs`, `--fail-fast`, `--stream`, `--logs`).
+#[test]
+fn cli_supports_step_and_run_controls() {
+    let folder = repository("cli-controls");
+    write(
+        &folder,
+        &[
+            ("sub/hello.txt", "ok\n"),
+            (
+                "cimple.toml",
+                "[steps.no-shell]\n\
+                 exec = [\"printf\", \"%s\\n\", \"$RAW\"]\n\
+                 files = [\"**\"]\n\
+                 \n\
+                 [steps.scoped]\n\
+                 run = \"test -f hello.txt && echo $FLAG\"\n\
+                 dir = \"sub\"\n\
+                 env = { FLAG = \"set-from-toml\" }\n\
+                 files = [\"**\"]\n\
+                 \n\
+                 [steps.flaky]\n\
+                 run = \"n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count; test $n -ge 2\"\n\
+                 retries = 2\n\
+                 timeout = \"5s\"\n\
+                 files = [\"**\"]\n",
+            ),
+        ],
+    );
+    commit(&folder);
+
+    let run = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--jobs",
+            "2",
+            "--stream",
+            "--logs",
+            "ci-logs",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("[no-shell] $RAW"), "{out}");
+    assert!(out.contains("[scoped] set-from-toml"), "{out}");
+    assert!(out.contains("retrying (1/3)"), "{out}");
+    assert!(out.contains("flaky     passed"), "{out}");
+    assert!(folder.join("ci-logs").is_dir());
+
+    // `--fail-fast` prints `use std: fail-fast` in `cimple machine` and cancels slow siblings.
+    write(
+        &folder,
+        &[(
+            "fast.toml",
+            "[steps.boom]\nrun = \"exit 1\"\nfiles = [\"**\"]\n\
+             [steps.slow]\nrun = \"sleep 10\"\nfiles = [\"**\"]\n",
+        )],
+    );
+    let m = cimple(
+        &folder,
+        &["machine", "-c", "fast.toml", "--everything", "--fail-fast"],
+    );
+    assert_eq!(m.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&m.stdout).contains("use std: fail-fast"));
+
+    let t = Instant::now();
+    let ff = cimple(
+        &folder,
+        &["run", "-c", "fast.toml", "--everything", "--fail-fast"],
+    );
+    assert_eq!(ff.status.code(), Some(1));
+    assert!(t.elapsed().as_secs() < 3);
+    let out = String::from_utf8_lossy(&ff.stdout);
+    assert!(out.contains("boom  failed"), "{out}");
+    assert!(out.contains("slow  blocked"), "{out}");
 }
 
 /// CLI edge cases: missing `base`, git-free `--everything`, running from a
@@ -524,8 +636,9 @@ fn the_examples_end_as_they_say() {
             let ended = status.map_or("a signal".to_owned(), |status| format!("status {status}"));
             println!("=== ended with {ended}\n");
 
-            let ends = said.split_once("==> how each step ended:\n");
-            let ends = ends
+            let ends = said
+                .split_once("==> how each step ended")
+                .and_then(|(_, rest)| rest.split_once('\n'))
                 .map_or("", |(_, ends)| ends)
                 .lines()
                 .filter_map(|line| {
