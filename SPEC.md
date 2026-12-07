@@ -297,7 +297,7 @@ It ends with one of three codes:
 - `machine` and `clic` come from private repositories, which the manifest names. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says, so the machine needs a key that reads them.
 - `machine` is named by a commit, since it has no version. `clic` is named by its version `v0.1.0`. The `main` of `clic` has since moved to another design, which cimple does not use. Of `clic`, cimple uses four things: `chain`, `described`, `files` and `FAILED`.
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
-- CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. Each job runs there as the user who set the runner up, which is acceptable only while the repository is private and every author is trusted.
+- CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
 - cimple has no version. Nothing else uses it.
 - One order of steps is refused: see "The order between steps".
 - Nothing limits how many steps run at once, and no key gives a time limit.
@@ -337,7 +337,7 @@ What `machine` does, as it was tried. Each is a fact about the library as it is,
 - `examples/one-project`: one project with five steps, and seven changes.
 - `examples/monorepo`: two services, a library that both use, and a step that spans both services, with six changes.
 - `.github/workflows/ci.yml`: checks every pull request, and `main` after every merge.
-- `.github/runner.md`: the machine that CI runs on, and how to set one up.
+- `.github/runner.md`: the machine that CI runs on, and what this repository needs of it.
 
 ## Tests
 
@@ -361,7 +361,7 @@ No test covers a stop from outside, a reader that has left, or a run from a fold
 
 ## Decisions
 
-The owner's, all of 5 December 2026:
+The owner's, of 5 December 2026 unless a date is given:
 
 - **A tool that knows no language and no host.** "could ci be language agnostic, and described just in term of rules and command lines ? (e.g. if files change, run build X; if linter doesn't pass, block step). It should also work well with github actions, but should not be dependent on it (or even know it exists)."
 - **Generic.** "can we investigate making a very generic CI tool, that would cover all the main common cases, be simple, generic and tool agnostic."
@@ -374,6 +374,7 @@ The owner's, all of 5 December 2026:
 - **No version yet.** "don't worry about managing the version of the tool for now, since nothing else uses it."
 - **A list of commands.** "run should optionally be a list of commands (for readability)".
 - **The spec is this file.** "write the spec to markdown file for cimple like you did before, I'll continue this project with another agent". Before that it was a page outside the repository, which is no longer kept.
+- **One runner for every repository.** On 6 December 2026: "we want only one runner on this machines (called adeptus-mechanicus on github) with many slots so all our repos can use it without being blocked." Until then the repository had a runner of its own, since its build fetches private repositories.
 
 Not confirmed by the owner. Each is settled from how the common tools work, and says what it follows. Where one goes apart from GitHub Actions, it says so, and why:
 
@@ -396,7 +397,6 @@ Not confirmed by the owner either:
 - **A file of the description that changed makes every step needed.**
 - **The command ends with 125** when it cannot do what it is asked, the code that `clic` gives for this.
 - **`machine` is fetched at a commit** from the repository that holds it. Its move to a repository of its own is the owner's, and was not asked for this.
-- **The repository has a runner of its own**, since its build fetches private repositories.
 - **An example is a folder** with stand-in commands, and one test runs them all.
 
 The investigation that led here compares about fifty tools, with its sources. It is `specs/ci-investigation.md` in the repository that holds `machine`, and need not be done again.
