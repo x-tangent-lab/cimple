@@ -15,11 +15,15 @@ use crate::steps::Steps;
 
 /// A cloneable, thread-safe handle that cancels a run and terminates any
 /// active child process groups.
+///
+/// Pass a reference inside [`RunOptions::cancel`] and call [`Cancel::cancel`]
+/// from another thread (for example, a signal handler thread) to stop all
+/// running steps cleanly.
 #[derive(Clone, Default)]
 pub struct Cancel(machine::Cancel);
 
 impl Cancel {
-    /// Creates a new cancellation handle.
+    /// Creates a new, uncancelled handle.
     pub fn new() -> Cancel {
         Cancel::default()
     }
@@ -29,23 +33,26 @@ impl Cancel {
         self.0.cancel();
     }
 
-    /// Whether cancellation has been triggered.
+    /// Returns `true` if [`Cancel::cancel`] has been called.
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
 }
 
-/// Which output stream of a step produced a streamed line.
+/// Which output stream of a step produced a [`Told::Line`] event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
+    /// Standard output (`stdout`).
     Stdout,
+    /// Standard error (`stderr`).
     Stderr,
 }
 
-/// Execution options for [`Made::run_with`].
+/// Execution options for [`Made::run_with`] and [`Made::run_report`].
 #[derive(Default)]
 pub struct RunOptions<'a> {
     /// Base working directory (repository root). Defaults to the current folder.
+    /// Individual steps with `dir` run relative to this directory.
     pub dir: Option<&'a Path>,
     /// Maximum number of steps running at once (`None` or `Some(0)` = unlimited).
     pub jobs: Option<usize>,
@@ -57,13 +64,16 @@ pub struct RunOptions<'a> {
     pub cancel: Option<&'a Cancel>,
 }
 
-/// How a step of a run ended.
+/// How a scheduled step ended during [`Made::run`] or [`Made::run_with`].
+///
+/// For a report that covers every step in the description (including
+/// [`StepStatus::NotNeeded`]), see [`Made::run_report`] and [`StepStatus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     /// Its command ended with status 0.
     Passed,
     /// Its command ended with another status, timed out, was ended by a
-    /// signal, or could not start.
+    /// signal, or could not start (after exhausting any retries).
     Failed,
     /// A step that it waits for failed, or `fail_fast` stopped the run
     /// before it finished.
@@ -71,6 +81,9 @@ pub enum End {
 }
 
 /// Final outcome of a step in a [`Report`].
+///
+/// Serializes in kebab-case: `"passed"`, `"failed"`, `"blocked"`, or
+/// `"not-needed"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StepStatus {
@@ -87,6 +100,9 @@ pub enum StepStatus {
 }
 
 /// Structured outcome of one step in a [`Report`].
+///
+/// `timed_out` (when `false`) and `exit_status` (when `None`) are omitted
+/// from JSON output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepResult {
     /// Final outcome of the step.
@@ -104,18 +120,39 @@ pub struct StepResult {
 }
 
 /// Structured summary of a completed run, serializable as JSON.
+///
+/// Produced by [`Made::run_report`] (or [`Report::not_needed`] when no step
+/// was scheduled) and written by `cimple run --results <file>`.
+///
+/// # JSON format
+///
+/// ```json
+/// {
+///   "passed": false,
+///   "duration_ms": 142,
+///   "steps": {
+///     "after-bad": { "status": "blocked", "attempts": 0, "duration_ms": 0 },
+///     "bad": { "status": "failed", "exit_status": 9, "attempts": 2, "duration_ms": 8 },
+///     "left-out": { "status": "not-needed", "attempts": 0, "duration_ms": 0 },
+///     "ok": { "status": "passed", "attempts": 1, "duration_ms": 3 },
+///     "slow": { "status": "failed", "timed_out": true, "attempts": 1, "duration_ms": 105 }
+///   }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
-    /// Whether no step failed.
+    /// `true` when no step failed (`blocked` and `not-needed` do not fail a run
+    /// on their own, though `blocked` only occurs alongside a failure).
     pub passed: bool,
-    /// Total elapsed duration of the run, in milliseconds.
+    /// Total elapsed wall-clock duration of the run, in milliseconds.
     pub duration_ms: u64,
-    /// Outcome of every step in the description, by name.
+    /// Outcome of every step in the description, keyed by step name.
     pub steps: BTreeMap<String, StepResult>,
 }
 
 impl Report {
-    /// Builds a passing report where no step of `steps` was needed.
+    /// Builds a passing report where every step in `steps` is marked
+    /// [`StepStatus::NotNeeded`].
     pub fn not_needed(steps: &Steps, duration: Duration) -> Report {
         let steps = steps
             .all()
@@ -141,6 +178,10 @@ impl Report {
     }
 
     /// Formats the report as pretty-printed JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
     pub fn to_json(&self) -> Result<String, String> {
         serde_json::to_string_pretty(self).map_err(|err| err.to_string())
     }
@@ -154,52 +195,90 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// What a run tells, as it goes.
+/// Progress event delivered to the callback of [`Made::run`],
+/// [`Made::run_with`], and [`Made::run_report`].
+///
+/// Events are serialized behind a mutex so two concurrent steps never invoke
+/// the callback at the same time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Told<'a> {
-    /// A step starts (1-based `attempt` counter).
-    Started { step: &'a str, attempt: u32 },
-    /// One line written by a running step (emitted only when `stream` is true).
-    Line {
+    /// A step started running an attempt.
+    Started {
+        /// Name of the step.
         step: &'a str,
+        /// 1-based attempt number (`1` on first try, `2` on first retry, ...).
+        attempt: u32,
+    },
+    /// One line written by a running step (emitted only when
+    /// [`RunOptions::stream`] is `true`).
+    Line {
+        /// Name of the step.
+        step: &'a str,
+        /// Whether the line came from stdout or stderr.
         stream: Stream,
+        /// Line text without its trailing newline.
         line: &'a str,
     },
     /// An attempt failed or timed out and will be retried.
     Retrying {
+        /// Name of the step.
         step: &'a str,
+        /// 1-based attempt number that just failed.
         attempt: u32,
+        /// Total attempts allowed (`retries + 1`).
         max_attempts: u32,
+        /// Whether this attempt hit the step's `timeout`.
         timed_out: bool,
+        /// Exit status code if the process exited normally with a non-zero code.
         status: Option<i64>,
+        /// Elapsed wall-clock duration of this failed attempt.
         duration: Duration,
     },
-    /// A step ended, with what its command wrote, each without its last
-    /// line break, whether it timed out, the status of a command that failed,
-    /// and how long the final attempt ran.
+    /// A step reached its final outcome (either passed or exhausted retries).
     Ended {
+        /// Name of the step.
         step: &'a str,
+        /// Final step outcome ([`End::Passed`] or [`End::Failed`]).
         end: End,
+        /// Whether the final attempt hit the step's `timeout`.
         timed_out: bool,
+        /// Exit status code when the final attempt failed with a status code.
         status: Option<i64>,
+        /// Captured stdout of the final attempt, without its last trailing newline.
         output: &'a str,
+        /// Captured stderr of the final attempt, without its last trailing newline.
         errors: &'a str,
+        /// Elapsed wall-clock duration of the final attempt.
         duration: Duration,
     },
 }
 
 impl Made {
-    /// Runs the machine, with the command of each step as its work, in the
-    /// folder where the program is. Steps with no order between them run at
-    /// the same time, and a step that fails stops only the steps that wait
-    /// for it. `tell` is told when a step starts and when it ends, one thing
-    /// at a time. Gives how each step of the machine ended.
+    /// Runs the machine in the current working directory with default
+    /// [`RunOptions`].
+    ///
+    /// Independent steps run concurrently; a step that fails blocks only the
+    /// steps that wait for it. `tell` receives [`Told`] events one at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `machine` runtime fails to start or
+    /// aborts unexpectedly.
     pub fn run(&self, tell: impl FnMut(Told) + Send) -> Result<BTreeMap<String, End>, String> {
         self.run_with(&RunOptions::default(), tell)
     }
 
     /// Runs the machine with explicit [`RunOptions`] (working directory,
     /// concurrency limit, log folder, live streaming, and cancellation).
+    ///
+    /// Returns the final [`End`] of every step in [`Made::steps`]. Steps that
+    /// never completed because an ancestor failed or `fail_fast` cancelled
+    /// them are reported as [`End::Blocked`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `machine` runtime fails to start or
+    /// aborts unexpectedly.
     pub fn run_with(
         &self,
         options: &RunOptions<'_>,
@@ -315,9 +394,14 @@ impl Made {
     }
 
     /// Runs the machine with explicit [`RunOptions`] and returns a structured
-    /// [`Report`] covering every step in `all_steps` (recording `not-needed`
-    /// for steps absent from this machine), per-step attempt counts, exit
-    /// statuses, timeouts, and elapsed durations.
+    /// [`Report`] covering every step in `all_steps` (marking steps absent
+    /// from this machine as [`StepStatus::NotNeeded`]), including attempt
+    /// counts, exit statuses, timeouts, and cumulative durations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `machine` runtime fails to start or
+    /// aborts unexpectedly.
     pub fn run_report(
         &self,
         all_steps: &Steps,

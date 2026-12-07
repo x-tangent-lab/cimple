@@ -1,4 +1,44 @@
+#![warn(missing_docs)]
 #![doc = include_str!("../README.md")]
+//!
+//! ## Library guide
+//!
+//! Every capability of the `cimple` command is exposed through the library
+//! under the same concepts, arranged as a five-stage pipeline:
+//!
+//! 1. **Discover changed files** (optional — callers can supply any path list):
+//!    [`root`] locates the git repository root and [`changed`] lists paths
+//!    differing from the merge-base with a commit.
+//! 2. **Describe and validate steps**:
+//!    Build [`Step`] definitions (with shell `run` or no-shell `exec`, ordered
+//!    `files` patterns, hard `needs`, soft `after`, `dir`, `env`, `timeout`,
+//!    and `retries`) and validate them all at once with [`Steps::new`] or
+//!    [`Steps::with_files`].
+//! 3. **Select, subset, and plan**:
+//!    Call [`Steps::needed`] to get the [`Need`] (matching files and pulling
+//!    steps) for each affected step, or [`Steps::plan`] with a [`Selection`]
+//!    and optional `only` subset to build a JSON-serializable [`Plan`]
+//!    (topological `order`, parallel `waves`, and per-step [`StepPlan`]
+//!    details, formatted with [`Plan::to_json`]).
+//! 4. **Compile to a `machine`**:
+//!    Call [`Steps::machine`] or [`Steps::machine_with`] (with `fail_fast`)
+//!    to produce a [`Made`] containing the canonical `.machine` text and flat
+//!    executable graph.
+//! 5. **Run, stream, cancel, and report**:
+//!    Run a [`Made`] with [`Made::run`], [`Made::run_with`], or
+//!    [`Made::run_report`], passing [`RunOptions`] (working directory, `jobs`
+//!    cap, `logs` folder, live `stream`, and a [`Cancel`] handle). The callback
+//!    receives serialized [`Told`] events (including [`Stream`] lines), and
+//!    execution returns either per-step [`End`] values or a JSON-serializable
+//!    [`Report`] ([`StepResult`], [`StepStatus`], [`Report::not_needed`],
+//!    [`Report::to_json`]).
+//!
+//! ## Crate features
+//!
+//! - **`command`** *(enabled by default)*: builds the `cimple` binary and
+//!   enables `clic` configuration and CLI parsing.
+//! - Without default features (`--no-default-features`), only the library is
+//!   built, depending on `machine` (with `run`), `serde`, and `serde_json`.
 
 mod change;
 mod made;

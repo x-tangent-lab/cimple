@@ -17,7 +17,36 @@ pub(crate) const WHOLE: &str = "check";
 /// `cimple` imports, and the words of the language.
 const KEPT: [&str; 5] = ["all", "fail-fast", "use", "as", "type"];
 
-/// A step, as a description gives it.
+/// One step of a description, before validation by [`Steps::new`] or
+/// [`Steps::with_files`].
+///
+/// # Execution mode
+///
+/// A step specifies **exactly one** of [`run`](Self::run) (one or more shell
+/// commands run sequentially in a single `/bin/sh`, stopping at the first
+/// failure) or [`exec`](Self::exec) (a program and its arguments run directly
+/// without a shell). When deserialized with `serde`, `run`, `needs`, and
+/// `after` accept either a single string or a list of strings.
+///
+/// # File matching rules
+///
+/// Entries in [`files`](Self::files) are evaluated in order against repository-root
+/// relative paths using `/` separators:
+/// - `*` matches any characters except `/`.
+/// - `**` matches any characters including `/`.
+/// - `**/` at a path segment boundary matches zero or more directories.
+/// - `!pattern` excludes matching paths (later positive entries can re-include).
+/// - `@group` unions a named file set from `[files]`; `!@group` subtracts it.
+///
+/// # Ordering and prerequisites
+///
+/// - [`needs`](Self::needs): hard prerequisites. Whenever this step is needed,
+///   every step in `needs` (transitively) is pulled into the run and must pass
+///   before this step starts.
+/// - [`after`](Self::after): soft ordering gates. If a step in `after` is also
+///   needed, it must pass before this step starts; if it is not needed, it is
+///   skipped without blocking anything, while preserving transitive order
+///   through it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -55,13 +84,13 @@ pub struct Step {
     pub retries: u32,
 }
 
-/// Why a change needs a step.
+/// Why a change needs a step, returned by [`Steps::needed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Need<'a> {
-    /// The changed files that matched the step's patterns, in their order.
+    /// Changed files that directly matched the step's `files` rules, in input order.
     pub files: Vec<&'a str>,
-    /// The needed steps that directly pull this step in through `needs`,
-    /// in the order of their names.
+    /// Needed steps that directly pulled this step in through hard `needs`,
+    /// sorted by step name.
     pub steps: Vec<&'a str>,
 }
 
@@ -120,9 +149,17 @@ pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
     (!total.is_zero()).then_some(total)
 }
 
-/// The steps of a description, read and found sound: each has a name that a
-/// machine can hold, commands, sound patterns and file-set references, and
-/// acyclic `needs` and `after` edges.
+/// A validated collection of [`Step`] definitions and optional named file sets.
+///
+/// Constructing a `Steps` value guarantees:
+/// - At least one step is present.
+/// - Every step and file-set name matches `[a-z][a-z0-9-]*`, and no step uses
+///   a reserved machine name (`check`, `all`, `fail-fast`, `use`, `as`, `type`).
+/// - Every step specifies exactly one of `run` or `exec`, with valid `dir`,
+///   `env`, `timeout`, and `files` entries.
+/// - Both `[files]` group references and the combined `needs` + `after` graph
+///   are acyclic.
+/// - All glob patterns are pre-compiled for linear-time matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Steps {
     steps: BTreeMap<String, Step>,
@@ -133,14 +170,26 @@ pub struct Steps {
 }
 
 impl Steps {
-    /// Reads steps, by name, with no named file sets. Everything wrong with
-    /// them is an error, one sentence for each thing.
+    /// Validates steps by name with no named file sets.
+    ///
+    /// Equivalent to [`Steps::with_files`] with an empty `files` map.
+    ///
+    /// # Errors
+    ///
+    /// Returns every validation fault found, one sentence per issue.
     pub fn new(steps: BTreeMap<String, Step>) -> Result<Steps, Vec<String>> {
         Steps::with_files(steps, BTreeMap::new())
     }
 
-    /// Reads steps and named file sets (`[files]`), by name. Everything
-    /// wrong with them is an error, one sentence for each thing.
+    /// Validates steps and named file sets (`[files]`), by name.
+    ///
+    /// Individual step and file-set errors are collected and reported all at
+    /// once. Once all entries are valid on their own, cycles in `[files]`
+    /// references and in the combined `needs` + `after` graph are checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns every validation fault found, one sentence per issue.
     pub fn with_files(
         steps: BTreeMap<String, Step>,
         files: BTreeMap<String, Vec<String>>,
@@ -219,12 +268,12 @@ impl Steps {
         })
     }
 
-    /// The steps, by name.
+    /// Returns the validated steps, keyed by name.
     pub fn all(&self) -> &BTreeMap<String, Step> {
         &self.steps
     }
 
-    /// The named file sets, by name.
+    /// Returns the validated named file sets (`[files]`), keyed by name.
     pub fn files(&self) -> &BTreeMap<String, Vec<String>> {
         &self.files
     }
@@ -240,10 +289,15 @@ impl Steps {
         &self.waits
     }
 
-    /// The steps that a change needs: those matching `changed` directly,
-    /// plus every step pulled in transitively through hard `needs`. Soft
-    /// `after` gates are not pulled in. `changed` holds paths from the root
-    /// of the repository, with `/` between folders.
+    /// Determines which steps a change needs from repository-relative file
+    /// paths (`/`-separated).
+    ///
+    /// A step is included if at least one path in `changed` matches its `files`
+    /// rules, or if another needed step pulls it in transitively through hard
+    /// `needs`. Steps referenced only via soft `after` are not pulled in.
+    ///
+    /// For full topological ordering, parallel waves, and `only` subsetting,
+    /// see [`Steps::plan`].
     pub fn needed<'a>(&'a self, changed: &'a [String]) -> BTreeMap<&'a str, Need<'a>> {
         let paths: Vec<(&str, Vec<char>)> = changed
             .iter()

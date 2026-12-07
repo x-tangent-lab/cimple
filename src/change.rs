@@ -3,20 +3,42 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The root of the repository that holds `folder`.
+/// Finds the root folder of the git repository that holds `folder`
+/// (`git rev-parse --show-toplevel`).
+///
+/// # Errors
+///
+/// Returns an error if `git` cannot be started or if `folder` is not inside a
+/// git repository.
 pub fn root(folder: &Path) -> Result<PathBuf, String> {
     let root = git(folder, &["rev-parse", "--show-toplevel"])?;
     let root = root.ok_or_else(|| format!("{} is in no git repository", folder.display()))?;
     Ok(PathBuf::from(root.trim_end_matches('\n')))
 }
 
-/// The files that differ from the commit where the work of a repository
-/// left `base`, as paths from its root, in their order: what was committed
-/// since, what is not committed yet, a new file that git does not ignore, a
-/// removed file, and a moved file at both of its paths.
+/// Lists the files that differ from the commit where the work of a repository
+/// left `base` (`git merge-base <base> HEAD`), as sorted, deduplicated paths
+/// relative to `root` separated by `/`.
 ///
-/// None when git cannot say: it does not know the commit, or the work never
-/// left it.
+/// Counts five kinds of changes:
+/// - edits committed since the merge-base,
+/// - uncommitted working-tree or staged changes,
+/// - untracked files not ignored by git,
+/// - removed files,
+/// - moved files at both their old and new paths (`--no-renames`).
+///
+/// Changes made only on `base` after the branch diverged and git-ignored files
+/// are excluded.
+///
+/// Returns `Ok(None)` when git cannot determine a diff: `base` is unknown,
+/// `HEAD` shares no common ancestor with `base`, or `base` starts with `-`
+/// (which git would parse as an option). Callers typically fall back to
+/// [`Selection::Everything`](crate::Selection::Everything) in that case.
+///
+/// # Errors
+///
+/// Returns an error if `git` cannot be started or if `git diff` /
+/// `git ls-files` fails unexpectedly.
 pub fn changed(root: &Path, base: &str) -> Result<Option<Vec<String>>, String> {
     // Git would read such a name as one of its options.
     if base.starts_with('-') {
