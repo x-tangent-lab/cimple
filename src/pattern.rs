@@ -1,4 +1,4 @@
-//! Whether the path of a file matches a pattern.
+//! Whether the path of a file matches a pattern or ordered list of rules.
 
 /// One piece of a parsed pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +17,19 @@ enum Piece {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pattern {
     pieces: Vec<Piece>,
+}
+
+/// One compiled file-selection rule, evaluated in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// Includes paths matching this pattern.
+    Include(Pattern),
+    /// Excludes paths matching this pattern.
+    Exclude(Pattern),
+    /// Includes paths matched by a named file set (set union).
+    IncludeGroup(Vec<Rule>),
+    /// Excludes paths matched by a named file set (set difference).
+    ExcludeGroup(Vec<Rule>),
 }
 
 impl Pattern {
@@ -121,11 +134,34 @@ impl Matcher {
         }
         self.reached[end]
     }
+
+    /// Whether `path` matches an ordered list of include/exclude rules.
+    pub(crate) fn matches_rules(&mut self, rules: &[Rule], path: &[char]) -> bool {
+        let mut matched = false;
+        for rule in rules {
+            match rule {
+                Rule::Include(pattern) if !matched => {
+                    matched = self.matches(pattern, path);
+                }
+                Rule::Exclude(pattern) if matched && self.matches(pattern, path) => {
+                    matched = false;
+                }
+                Rule::IncludeGroup(group) if !matched => {
+                    matched = self.matches_rules(group, path);
+                }
+                Rule::ExcludeGroup(group) if matched && self.matches_rules(group, path) => {
+                    matched = false;
+                }
+                _ => {}
+            }
+        }
+        matched
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Matcher, Pattern};
+    use super::{Matcher, Pattern, Rule};
 
     fn matches(pattern: &str, path: &str) -> bool {
         let pattern = Pattern::parse(pattern);
@@ -206,5 +242,51 @@ mod tests {
         let path = format!("{}/a", "x/".repeat(40));
         assert!(!matches(&nasty, &path));
         assert!(matches(&nasty, &format!("{path}/z")));
+    }
+
+    /// Ordered include/exclude rules and group union/difference follow exact
+    /// set algebra without a group's internal exclusions clobbering earlier
+    /// matches.
+    #[test]
+    fn ordered_rules_support_exclusions_reinclusions_and_group_algebra() {
+        let mut matcher = Matcher::default();
+        let eval = |matcher: &mut Matcher, rules: &[Rule], path: &str| {
+            let chars: Vec<char> = path.chars().collect();
+            matcher.matches_rules(rules, &chars)
+        };
+
+        // Exclude then re-include.
+        let rules = vec![
+            Rule::Include(Pattern::parse("**")),
+            Rule::Exclude(Pattern::parse("docs/**")),
+            Rule::Include(Pattern::parse("docs/api.md")),
+        ];
+        assert!(eval(&mut matcher, &rules, "src/lib.rs"));
+        assert!(!eval(&mut matcher, &rules, "docs/guide.md"));
+        assert!(eval(&mut matcher, &rules, "docs/api.md"));
+
+        // IncludeGroup is a set union: an exclusion inside the group cannot
+        // remove a file matched before the group.
+        let code_group = vec![
+            Rule::Include(Pattern::parse("src/**")),
+            Rule::Exclude(Pattern::parse("src/generated/**")),
+        ];
+        let union = vec![
+            Rule::Include(Pattern::parse("src/generated/keep.rs")),
+            Rule::IncludeGroup(code_group.clone()),
+        ];
+        assert!(eval(&mut matcher, &union, "src/generated/keep.rs"));
+        assert!(!eval(&mut matcher, &union, "src/generated/drop.rs"));
+        assert!(eval(&mut matcher, &union, "src/main.rs"));
+
+        // ExcludeGroup is exact set difference: `**` minus `code_group` keeps
+        // `src/generated/drop.rs` because `code_group` does not match it.
+        let diff = vec![
+            Rule::Include(Pattern::parse("**")),
+            Rule::ExcludeGroup(code_group),
+        ];
+        assert!(!eval(&mut matcher, &diff, "src/main.rs"));
+        assert!(eval(&mut matcher, &diff, "src/generated/drop.rs"));
+        assert!(eval(&mut matcher, &diff, "README.md"));
     }
 }

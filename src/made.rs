@@ -193,6 +193,7 @@ mod tests {
                     run: vec!["true".to_owned()],
                     files: Vec::new(),
                     needs: needs.map(|other| NAMES[other].to_owned()).collect(),
+                    after: Vec::new(),
                 };
                 (NAMES[step].to_owned(), step_of)
             });
@@ -290,6 +291,7 @@ mod tests {
                 run: vec!["true".to_owned()],
                 files: Vec::new(),
                 needs: needs.into_iter().map(str::to_owned).collect(),
+                after: Vec::new(),
             };
             (name.to_owned(), step)
         });
