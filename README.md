@@ -8,28 +8,27 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 - Run the commands of a list in order, in one shell, and end the step at the first that fails.
 - Ask git which files changed since the work of a repository left a commit.
 - Say which steps a change needs: those that read a file that changed.
-- Write the needed steps as one machine of the `machine` library: a step and the steps that need it one after the other, steps with no order between them side by side.
+- Write the needed steps as one machine of the `machine` library: a static dependency graph where steps with no order between them run side by side, and every step waits for the steps it needs.
 - Run that machine. Steps with no order between them run at the same time, and a step that fails blocks only the steps that wait for it.
 - Tell when each step starts, and how it ended, with what it wrote, whole.
-- The command `cimple` does all this from a chain of TOML files and operations, which the `clic` library reads.
+- The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which the `clic` library reads.
 
 ## The command
 
 - `cimple run` says what changed and which steps are needed, runs them, and says how each step ended: passed, failed, blocked or not needed.
 - `cimple machine` prints the machine that a run would run.
-- `base` is the commit to compare with. With `everything = true`, every step is needed and git is not asked.
-- Every step is needed too when git cannot say what changed, and when a file of the description changed.
+- `-c` / `--config` loads one or more TOML or JSON files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed.
+- Every step is needed too when git cannot say what changed, and when a configuration file of the description changed.
 - Patterns and commands start at the root of the repository that holds the folder of the command.
-- It ends with 0 when no step failed, with 1 when one did, and with 125 when it cannot do what it is asked.
+- It ends with 0 when no step failed, with 1 when one did, with 128 + signal when stopped by `SIGINT` or `SIGTERM` (terminating active child process trees), and with 125 when it cannot do what it is asked.
 
 ## What it does not do
 
-- Know a language or a host: it reads no variable of a host, and prints no mark of one.
+- Know a language or a host: it reads no environment variable, and prints no mark of a host.
 - Install anything, or keep a record of what passed.
 - Start the command of a step itself: `machine` does.
 - Show what a step writes before the step has ended.
 - Stop a command of several lines at its first line that fails: the shell runs a command as it is written. A list of commands is what stops.
-- Write every order of steps. Two steps with no order between them, where both wait for a third step and one of them alone waits for a fourth, are refused.
 
 ## What it must not know
 
@@ -76,7 +75,7 @@ run = "test -s LICENCE"
 files = ["LICENCE"]
 ```
 
-`cimple machine check.toml everything=true` prints the machine of every step. `spelling` and `links` run at the same time, then `book`, and `licence` beside them. The two commands of `links` are one command line, where the shell reads each one whole and goes on while they pass:
+`cimple machine -c check.toml --everything` prints the machine of every step. `licence`, `links` and `spelling` run at the same time, and `book` starts once `links` and `spelling` pass. The two commands of `links` are one command line, where the shell reads each one whole and goes on while they pass:
 
 ```machine
 use std: all
@@ -85,11 +84,10 @@ book = $ cat notes/*.md | wc -l
 licence = $ test -s LICENCE
 links = $ eval 'cd notes' && eval 'test -e index.md'
 spelling = $ ! grep --line-number 'teh' notes/*.md
-
-check = all((all(links & spelling), book) & licence)
+check = all(licence & links & spelling & book < (links, spelling))
 ```
 
-After a change to one note that misspells a word, `cimple run check.toml base=main` runs three of the four steps and ends with 1. The two steps that run at the same time may tell in another order:
+After a change to one note that misspells a word, `cimple run -c check.toml --base main` runs three of the four steps and ends with 1. The two steps that run at the same time may tell in another order:
 
 ```text
 ==> 1 file changed since `main`:
@@ -157,7 +155,10 @@ fn main() -> Result<(), Vec<String>> {
 
     // The machine of those steps, as a machine file.
     let made = steps.machine(names)?.expect("a step is needed");
-    assert!(made.text.ends_with("check = all(links & spelling), book\n"));
+    assert!(
+        made.text
+            .ends_with("check = all(links & spelling & book < (links, spelling))\n")
+    );
 
     // A run, in the folder of the program, which is told what happens as it
     // goes. That folder holds no note here, so `links` fails, and `book`

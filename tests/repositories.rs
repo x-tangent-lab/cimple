@@ -1,13 +1,16 @@
 //! The tests that need a git repository: what git says changed, the
-//! examples of the README, and the mock repositories of `examples/`, run
-//! with the command.
+//! examples of the README, signal cancellation, and the mock repositories
+//! of `examples/`, run with the command.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use clic::{Clic, Outcome, ParseOptions};
 
 /// A new repository, in the folder that tests keep under this name.
 fn repository(name: &str) -> PathBuf {
@@ -181,11 +184,11 @@ fn the_readme_shows_what_the_command_does() {
         ],
     );
     commit(&folder);
-    let machine = cimple(&folder, &["machine", "check.toml", "everything=true"]);
+    let machine = cimple(&folder, &["machine", "-c", "check.toml", "--everything"]);
     assert_eq!(String::from_utf8_lossy(&machine.stdout), block("machine"));
 
     write(&folder, &[("notes/intro.md", "teh first note\n")]);
-    let run = cimple(&folder, &["run", "check.toml", "base=main"]);
+    let run = cimple(&folder, &["run", "-c", "check.toml", "--base", "main"]);
     assert_eq!(run.status.code(), Some(1));
     let parts = |said: &str| {
         let (before, ends) = said
@@ -201,20 +204,80 @@ fn the_readme_shows_what_the_command_does() {
     );
 }
 
+/// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the
+/// child process tree of running steps without leaving orphans.
+#[cfg(unix)]
+#[test]
+fn a_signal_stops_the_command_and_its_children() {
+    const SIGTERM: i32 = 15;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    let folder = repository("signal");
+    let pid_file = folder.join("child.pid");
+    write(
+        &folder,
+        &[(
+            "cimple.toml",
+            "[steps.slow]\n\
+             run = \"sleep 30 & echo $! > child.pid; wait\"\n\
+             files = [\"**\"]\n",
+        )],
+    );
+    commit(&folder);
+
+    let mut child = alone(env!("CARGO_BIN_EXE_cimple"))
+        .current_dir(&folder)
+        .args(["run", "-c", "cimple.toml", "--everything"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the command starts");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sleep_pid: i32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "child pid file never appeared");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let cimple_pid = i32::try_from(child.id()).expect("valid pid");
+    unsafe {
+        kill(cimple_pid, SIGTERM);
+    }
+    let status = child.wait().expect("cimple exits");
+    assert_eq!(status.code(), Some(128 + SIGTERM));
+
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { kill(sleep_pid, 0) } == 0 {
+        assert!(
+            Instant::now() < kill_deadline,
+            "grandchild process {sleep_pid} survived SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// What a change to an example must give.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clic)]
+#[clic(no_env)]
 struct Expected {
     /// What the change is about.
     about: String,
-    /// What follows the description in the chain, in place of `base` and
-    /// the commit before the change.
+    /// What follows `-c cimple.toml` on the command line, in place of
+    /// `--base <commit>`.
     chain: Option<Vec<String>>,
     /// The status that the command ends with.
     status: i32,
     /// What the command says when it cannot do what it is asked.
     refusal: Option<String>,
     /// How each step ends.
+    #[clic(default)]
     ends: BTreeMap<String, String>,
 }
 
@@ -232,8 +295,16 @@ fn the_examples_end_as_they_say() {
             continue;
         }
         for (change, changed) in held(&folder.join("changes")) {
-            let expected: Expected =
-                clic::described([changed.join("expected.toml")]).expect("is read");
+            let expected_path = changed.join("expected.toml");
+            let Outcome::Run(parsed) = Expected::parse_with(
+                [OsStr::new("-c"), expected_path.as_os_str()],
+                Vec::<(&str, &str)>::new(),
+                ParseOptions::default(),
+            )
+            .expect("is read") else {
+                panic!("expected Run");
+            };
+            let expected = parsed.value;
             let repository = repository(&format!("{example}-{change}"));
             copy(&folder.join("repository"), &repository);
             let base = commit(&repository);
@@ -243,8 +314,8 @@ fn the_examples_end_as_they_say() {
             }
             let chain = expected
                 .chain
-                .unwrap_or_else(|| vec![format!("base={base}")]);
-            let mut asked = vec!["run", "cimple.toml"];
+                .unwrap_or_else(|| vec!["--base".to_owned(), base]);
+            let mut asked = vec!["run", "-c", "cimple.toml"];
             asked.extend(chain.iter().map(String::as_str));
             let run = cimple(&repository, &asked);
             let said = String::from_utf8_lossy(&run.stdout);
