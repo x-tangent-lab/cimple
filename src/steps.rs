@@ -77,11 +77,45 @@ pub struct Step {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Optional time limit for one attempt (e.g. `"30s"`, `"10m"`, `"1h30m"`).
+    /// Inherits [`Defaults::timeout`] when `None`.
     #[serde(default)]
     pub timeout: Option<String>,
-    /// Number of retries after an initial failure or timeout (`0` = run once).
+    /// Number of retries after an initial failure or timeout (`Some(0)` = run
+    /// once, overriding any [`Defaults::retries`]; `None` inherits the default
+    /// or `0`).
     #[serde(default)]
-    pub retries: u32,
+    pub retries: Option<u32>,
+}
+
+/// Shared default settings inherited by every [`Step`] that leaves the
+/// corresponding field unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Defaults {
+    /// Default working directory relative to the repository root.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Default environment variables merged under each step's own `env`
+    /// (step keys win on conflict).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Default time limit for one attempt (e.g. `"30s"`, `"10m"`, `"1h30m"`).
+    #[serde(default)]
+    pub timeout: Option<String>,
+    /// Default number of retries after an initial failure or timeout.
+    #[serde(default)]
+    pub retries: Option<u32>,
+}
+
+/// Full unvalidated description passed to [`Steps::from_description`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Description {
+    /// Named reusable file pattern sets (`[files]`).
+    pub files: BTreeMap<String, Vec<String>>,
+    /// Shared default settings inherited by steps (`[defaults]`).
+    pub defaults: Defaults,
+    /// Steps, keyed by name (`[step.<name>]`).
+    pub steps: BTreeMap<String, Step>,
 }
 
 /// Why a change needs a step, returned by [`Steps::needed`].
@@ -164,28 +198,31 @@ pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
 pub struct Steps {
     steps: BTreeMap<String, Step>,
     files: BTreeMap<String, Vec<String>>,
+    defaults: Defaults,
     rules: BTreeMap<String, Vec<Rule>>,
     timeouts: BTreeMap<String, Duration>,
     waits: Waits,
 }
 
 impl Steps {
-    /// Validates steps by name with no named file sets.
+    /// Validates steps by name with no named file sets or defaults.
     ///
-    /// Equivalent to [`Steps::with_files`] with an empty `files` map.
+    /// Equivalent to [`Steps::from_description`] with empty `files` and
+    /// default [`Defaults`].
     ///
     /// # Errors
     ///
     /// Returns every validation fault found, one sentence per issue.
     pub fn new(steps: BTreeMap<String, Step>) -> Result<Steps, Vec<String>> {
-        Steps::with_files(steps, BTreeMap::new())
+        Steps::from_description(Description {
+            steps,
+            ..Description::default()
+        })
     }
 
     /// Validates steps and named file sets (`[files]`), by name.
     ///
-    /// Individual step and file-set errors are collected and reported all at
-    /// once. Once all entries are valid on their own, cycles in `[files]`
-    /// references and in the combined `needs` + `after` graph are checked.
+    /// Equivalent to [`Steps::from_description`] with default [`Defaults`].
     ///
     /// # Errors
     ///
@@ -194,6 +231,30 @@ impl Steps {
         steps: BTreeMap<String, Step>,
         files: BTreeMap<String, Vec<String>>,
     ) -> Result<Steps, Vec<String>> {
+        Steps::from_description(Description {
+            files,
+            steps,
+            ..Description::default()
+        })
+    }
+
+    /// Validates a full [`Description`] (named `[files]`, shared `[defaults]`,
+    /// and `[step.<name>]` definitions), resolving defaults onto every step.
+    ///
+    /// Individual default, step, and file-set errors are collected and
+    /// reported all at once. Once all entries are valid on their own, cycles
+    /// in `[files]` references and in the combined `needs` + `after` graph are
+    /// checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns every validation fault found, one sentence per issue.
+    pub fn from_description(description: Description) -> Result<Steps, Vec<String>> {
+        let Description {
+            files,
+            defaults,
+            mut steps,
+        } = description;
         let mut wrong = Vec::new();
         for (name, entries) in &files {
             if !valid_name(name) {
@@ -206,17 +267,19 @@ impl Steps {
                 check_file_entry(&format!("@{name}"), entry, &files, &mut wrong);
             }
         }
+        check_controls(
+            "defaults",
+            defaults.dir.as_deref(),
+            &defaults.env,
+            defaults.timeout.as_deref(),
+            defaults.retries,
+            &mut wrong,
+        );
         if steps.is_empty() {
             wrong.push("no step is described".to_owned());
         }
-        let mut timeouts = BTreeMap::new();
         for (name, step) in &steps {
             wrong.extend(refused(name, step, &steps, &files));
-            if let Some(raw) = &step.timeout
-                && let Some(duration) = parse_duration(raw)
-            {
-                timeouts.insert(name.clone(), duration);
-            }
         }
         if !wrong.is_empty() {
             return Err(wrong);
@@ -255,6 +318,29 @@ impl Steps {
             .collect();
         let waits = order::waits(&combined).map_err(|loops| vec![loops])?;
 
+        let mut timeouts = BTreeMap::new();
+        for (name, step) in &mut steps {
+            if step.dir.is_none() {
+                step.dir = defaults.dir.clone();
+            }
+            if !defaults.env.is_empty() {
+                let mut merged = defaults.env.clone();
+                merged.extend(std::mem::take(&mut step.env));
+                step.env = merged;
+            }
+            if step.timeout.is_none() {
+                step.timeout = defaults.timeout.clone();
+            }
+            if step.retries.is_none() {
+                step.retries = defaults.retries;
+            }
+            if let Some(raw) = &step.timeout
+                && let Some(duration) = parse_duration(raw)
+            {
+                timeouts.insert(name.clone(), duration);
+            }
+        }
+
         let rules = steps
             .iter()
             .map(|(name, step)| (name.clone(), compile_entries(&step.files, &compiled_groups)))
@@ -262,13 +348,14 @@ impl Steps {
         Ok(Steps {
             steps,
             files,
+            defaults,
             rules,
             timeouts,
             waits,
         })
     }
 
-    /// Returns the validated steps, keyed by name.
+    /// Returns the validated steps (with [`Defaults`] resolved), keyed by name.
     pub fn all(&self) -> &BTreeMap<String, Step> {
         &self.steps
     }
@@ -276,6 +363,11 @@ impl Steps {
     /// Returns the validated named file sets (`[files]`), keyed by name.
     pub fn files(&self) -> &BTreeMap<String, Vec<String>> {
         &self.files
+    }
+
+    /// Returns the validated shared step defaults (`[defaults]`).
+    pub fn defaults(&self) -> &Defaults {
+        &self.defaults
     }
 
     /// Parsed timeout duration for a step, if set.
@@ -417,6 +509,44 @@ fn compile_entries(entries: &[String], groups: &BTreeMap<String, Vec<Rule>>) -> 
         .collect()
 }
 
+/// Validates shared execution controls (`dir`, `env`, `timeout`, `retries`)
+/// on either `defaults` or a named step.
+fn check_controls(
+    owner: &str,
+    dir: Option<&str>,
+    env: &BTreeMap<String, String>,
+    timeout: Option<&str>,
+    retries: Option<u32>,
+    wrong: &mut Vec<String>,
+) {
+    if let Some(dir) = dir
+        && (dir.is_empty() || Path::new(dir).is_absolute())
+    {
+        wrong.push(format!(
+            "`{owner}` has `dir = \"{dir}\"`: a working directory must be relative to the \
+             repository root"
+        ));
+    }
+    for key in env.keys() {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            wrong.push(format!(
+                "`{owner}` has an invalid environment variable name `{key}`"
+            ));
+        }
+    }
+    if let Some(raw) = timeout
+        && parse_duration(raw).is_none()
+    {
+        wrong.push(format!(
+            "`{owner}` has `timeout = \"{raw}\"`: expected a positive duration such as `30s`, \
+             `10m`, or `1h30m`"
+        ));
+    }
+    if retries == Some(u32::MAX) {
+        wrong.push(format!("`{owner}` has too many retries"));
+    }
+}
+
 /// What is wrong with one step, on its own or in what it needs or comes after.
 fn refused(
     name: &str,
@@ -456,32 +586,14 @@ fn refused(
             }
         }
     }
-    if let Some(dir) = &step.dir
-        && (dir.is_empty() || Path::new(dir).is_absolute())
-    {
-        wrong.push(format!(
-            "`{name}` has `dir = \"{dir}\"`: a working directory must be relative to the \
-             repository root"
-        ));
-    }
-    for key in step.env.keys() {
-        if key.is_empty() || key.contains('=') || key.contains('\0') {
-            wrong.push(format!(
-                "`{name}` has an invalid environment variable name `{key}`"
-            ));
-        }
-    }
-    if let Some(raw) = &step.timeout
-        && parse_duration(raw).is_none()
-    {
-        wrong.push(format!(
-            "`{name}` has `timeout = \"{raw}\"`: expected a positive duration such as `30s`, \
-             `10m`, or `1h30m`"
-        ));
-    }
-    if step.retries == u32::MAX {
-        wrong.push(format!("`{name}` has too many retries"));
-    }
+    check_controls(
+        name,
+        step.dir.as_deref(),
+        &step.env,
+        step.timeout.as_deref(),
+        step.retries,
+        &mut wrong,
+    );
     for pattern in &step.files {
         check_file_entry(name, pattern, files, &mut wrong);
     }
@@ -507,7 +619,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use super::{KEPT, Need, Step, Steps, WHOLE, parse_duration};
+    use super::{Defaults, Description, KEPT, Need, Step, Steps, WHOLE, parse_duration};
 
     fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
         let own = |list: &[&str]| list.iter().map(|&one| one.to_owned()).collect();
@@ -720,5 +832,74 @@ mod tests {
         let steps = Steps::new(map).expect("empty files list is sound");
         let changed = vec!["src/lib.rs".to_owned()];
         assert!(steps.needed(&changed).is_empty());
+    }
+
+    #[test]
+    fn defaults_are_validated_inherited_and_overridable() {
+        // Invalid defaults are reported together with step errors.
+        let bad = Steps::from_description(Description {
+            defaults: Defaults {
+                dir: Some("/abs".to_owned()),
+                env: BTreeMap::from([("NO=EQ".to_owned(), "1".to_owned())]),
+                timeout: Some("0s".to_owned()),
+                retries: Some(u32::MAX),
+            },
+            steps: BTreeMap::from([("ok".to_owned(), step(&["true"], &["**"], &[], &[]))]),
+            ..Description::default()
+        })
+        .expect_err("must refuse bad defaults");
+        assert!(bad.iter().any(|m| m.contains("`defaults` has `dir")));
+        assert!(bad.iter().any(|m| m.contains("`defaults` has an invalid")));
+        assert!(bad.iter().any(|m| m.contains("`defaults` has `timeout")));
+        assert!(bad.iter().any(|m| m.contains("`defaults` has too many")));
+        assert_eq!(bad.len(), 4, "{bad:?}");
+
+        // Valid defaults inherit into unset fields and allow per-step overrides,
+        // including `retries = Some(0)`, `dir = "."`, and partial `env` merge.
+        let defaults = Defaults {
+            dir: Some("app".to_owned()),
+            env: BTreeMap::from([
+                ("A".to_owned(), "default-a".to_owned()),
+                ("B".to_owned(), "default-b".to_owned()),
+            ]),
+            timeout: Some("5m".to_owned()),
+            retries: Some(2),
+        };
+        let mut custom = step(&["true"], &["**"], &[], &[]);
+        custom.dir = Some(".".to_owned());
+        custom.env = BTreeMap::from([
+            ("B".to_owned(), "step-b".to_owned()),
+            ("C".to_owned(), "step-c".to_owned()),
+        ]);
+        custom.timeout = Some("30s".to_owned());
+        custom.retries = Some(0);
+
+        let steps = Steps::from_description(Description {
+            defaults: defaults.clone(),
+            steps: BTreeMap::from([
+                ("inherited".to_owned(), step(&["true"], &["**"], &[], &[])),
+                ("overridden".to_owned(), custom),
+            ]),
+            ..Description::default()
+        })
+        .expect("sound");
+
+        assert_eq!(steps.defaults(), &defaults);
+        let inh = &steps.all()["inherited"];
+        assert_eq!(inh.dir.as_deref(), Some("app"));
+        assert_eq!(inh.env["A"], "default-a");
+        assert_eq!(inh.env["B"], "default-b");
+        assert_eq!(inh.timeout.as_deref(), Some("5m"));
+        assert_eq!(inh.retries, Some(2));
+        assert_eq!(steps.timeout("inherited"), Some(Duration::from_secs(300)));
+
+        let ov = &steps.all()["overridden"];
+        assert_eq!(ov.dir.as_deref(), Some("."));
+        assert_eq!(ov.env["A"], "default-a");
+        assert_eq!(ov.env["B"], "step-b");
+        assert_eq!(ov.env["C"], "step-c");
+        assert_eq!(ov.timeout.as_deref(), Some("30s"));
+        assert_eq!(ov.retries, Some(0));
+        assert_eq!(steps.timeout("overridden"), Some(Duration::from_secs(30)));
     }
 }

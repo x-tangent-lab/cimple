@@ -698,12 +698,12 @@ mod tests {
         );
         let flaky = Step {
             run: vec![flaky_script],
-            retries: 2,
+            retries: Some(2),
             ..Step::default()
         };
         let always_bad = Step {
             run: vec!["exit 7".to_owned()],
-            retries: 1,
+            retries: Some(1),
             ..Step::default()
         };
         let steps = Steps::new(BTreeMap::from([
@@ -798,7 +798,7 @@ mod tests {
                 "flaky".to_owned(),
                 Step {
                     run: vec![flaky_script],
-                    retries: 2,
+                    retries: Some(2),
                     ..Step::default()
                 },
             ),
@@ -806,7 +806,7 @@ mod tests {
                 "bad".to_owned(),
                 Step {
                     run: vec!["exit 7".to_owned()],
-                    retries: 1,
+                    retries: Some(1),
                     ..Step::default()
                 },
             ),
