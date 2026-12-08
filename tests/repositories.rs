@@ -802,6 +802,229 @@ fn cli_supports_matrix_steps() {
     assert_eq!(plan.order, ["test-full-auth"]);
 }
 
+/// CLI end-to-end check for `[finally.<name>]` end-of-run steps:
+/// - on main pass: `always` runs after main, `failure` is `not-needed`;
+/// - on main fail (including `--fail-fast`): both `always` and `failure` run in order;
+/// - on main pass + `always` fail: exit code is 1 and `failure` stays `not-needed`;
+/// - on main fail + `always` fail: `failure` step needing it is `blocked`;
+/// - `cimple plan` places finally waves strictly after main waves and tags `finally_on`.
+#[test]
+fn cli_supports_finally_steps() {
+    let folder = repository("cli-finally");
+    write(
+        &folder,
+        &[
+            ("app.txt", "v1\n"),
+            (
+                "cimple.toml",
+                "[step.fast]\n\
+                 run = \"echo main-fast >> trace.log && test ! -f fail.main\"\n\
+                 files = [\"**\"]\n\
+                 \n\
+                 [step.slow]\n\
+                 run = \"sleep 5\"\n\
+                 files = [\"**\"]\n\
+                 \n\
+                 [finally.teardown]\n\
+                 run = \"echo teardown >> trace.log && test ! -f fail.teardown\"\n\
+                 files = [\"**\"]\n\
+                 \n\
+                 [finally.collect-logs]\n\
+                 on = \"failure\"\n\
+                 run = \"echo collect-logs >> trace.log\"\n\
+                 needs = \"teardown\"\n\
+                 files = [\"**\"]\n",
+            ),
+        ],
+    );
+    commit(&folder);
+
+    // 1. `cimple plan` schedules finally waves strictly after main waves and records `finally_on`.
+    let plan_out = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "fast",
+            "--only",
+            "teardown",
+            "--only",
+            "collect-logs",
+        ],
+    );
+    assert_eq!(plan_out.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&plan_out.stdout).expect("valid plan");
+    assert_eq!(plan.order, ["fast", "teardown", "collect-logs"]);
+    assert_eq!(
+        plan.waves,
+        vec![
+            vec!["fast".to_owned()],
+            vec!["teardown".to_owned()],
+            vec!["collect-logs".to_owned()],
+        ]
+    );
+    assert_eq!(plan.steps["fast"].finally_on, None);
+    assert_eq!(
+        plan.steps["teardown"].finally_on,
+        Some(cimple::FinallyOn::Always)
+    );
+    assert_eq!(
+        plan.steps["collect-logs"].finally_on,
+        Some(cimple::FinallyOn::Failure)
+    );
+
+    // 2. Main passes -> `teardown` runs after `fast`; `collect-logs` is `not-needed`.
+    let pass = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "fast",
+            "--only",
+            "teardown",
+            "--only",
+            "collect-logs",
+            "--results",
+            "out/pass.json",
+        ],
+    );
+    assert_eq!(pass.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(folder.join("trace.log")).expect("trace"),
+        "main-fast\nteardown\n"
+    );
+    let report: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(folder.join("out/pass.json")).expect("results"))
+            .expect("valid report");
+    assert!(report.passed);
+    assert_eq!(report.steps["fast"].status, cimple::StepStatus::Passed);
+    assert_eq!(report.steps["teardown"].status, cimple::StepStatus::Passed);
+    assert_eq!(
+        report.steps["collect-logs"].status,
+        cimple::StepStatus::NotNeeded
+    );
+
+    // 3. Main fails with `--fail-fast` -> `slow` is cancelled, then BOTH `teardown`
+    //    and `collect-logs` run in order, and run exits 1.
+    let _ = fs::remove_file(folder.join("trace.log"));
+    write(&folder, &[("fail.main", "1\n")]);
+    let t = Instant::now();
+    let fail = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--fail-fast",
+            "--results",
+            "out/fail.json",
+        ],
+    );
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(t.elapsed().as_secs() < 3, "fail-fast must cancel slow");
+    assert_eq!(
+        fs::read_to_string(folder.join("trace.log")).expect("trace"),
+        "main-fast\nteardown\ncollect-logs\n"
+    );
+    let report: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(folder.join("out/fail.json")).expect("results"))
+            .expect("valid report");
+    assert!(!report.passed);
+    assert_eq!(report.steps["fast"].status, cimple::StepStatus::Failed);
+    assert_eq!(report.steps["slow"].status, cimple::StepStatus::Blocked);
+    assert_eq!(report.steps["teardown"].status, cimple::StepStatus::Passed);
+    assert_eq!(
+        report.steps["collect-logs"].status,
+        cimple::StepStatus::Passed
+    );
+
+    // 4. Main fails AND `teardown` fails -> `collect-logs` (needs `teardown`) is `blocked`.
+    write(&folder, &[("fail.teardown", "1\n")]);
+    let both_fail = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "fast",
+            "--only",
+            "teardown",
+            "--only",
+            "collect-logs",
+            "--results",
+            "out/both-fail.json",
+        ],
+    );
+    assert_eq!(both_fail.status.code(), Some(1));
+    let report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("out/both-fail.json")).expect("results"),
+    )
+    .expect("valid report");
+    assert_eq!(report.steps["teardown"].status, cimple::StepStatus::Failed);
+    assert_eq!(
+        report.steps["collect-logs"].status,
+        cimple::StepStatus::Blocked
+    );
+
+    // 5. Main passes AND `teardown` fails -> run fails (exit 1), `collect-logs` stays `not-needed`.
+    let _ = fs::remove_file(folder.join("fail.main"));
+    let td_fail = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "fast",
+            "--only",
+            "teardown",
+            "--only",
+            "collect-logs",
+            "--results",
+            "out/td-fail.json",
+        ],
+    );
+    assert_eq!(td_fail.status.code(), Some(1));
+    let report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("out/td-fail.json")).expect("results"),
+    )
+    .expect("valid report");
+    assert!(!report.passed);
+    assert_eq!(report.steps["fast"].status, cimple::StepStatus::Passed);
+    assert_eq!(report.steps["teardown"].status, cimple::StepStatus::Failed);
+    assert_eq!(
+        report.steps["collect-logs"].status,
+        cimple::StepStatus::NotNeeded
+    );
+
+    // 6. No main step scheduled (`--only collect-logs`) -> `on = "failure"` cannot trigger.
+    let no_main = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "collect-logs",
+        ],
+    );
+    assert_eq!(no_main.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&no_main.stdout).expect("valid plan");
+    assert!(plan.order.is_empty());
+    assert!(!plan.steps["collect-logs"].needed);
+}
+
 /// CLI edge cases: missing `base`, git-free `--everything`, running from a
 /// subdirectory, multi-file TOML/JSON chains with `--unset` and overrides,
 /// symlinked description files, `cimple machine` with nothing needed, and
