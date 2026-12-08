@@ -113,6 +113,11 @@ pub struct Step {
     /// instances with `{{param}}` substitution.
     #[serde(default)]
     pub matrix: BTreeMap<String, MatrixAxis>,
+    /// When `true`, failure or timeout of this step does not fail the run,
+    /// trigger `--fail-fast`, trigger `finally` `on = "failure"` steps, or
+    /// block downstream dependents.
+    #[serde(default)]
+    pub allow_failure: bool,
 }
 
 /// Shared default settings inherited by every [`Step`] that leaves the
@@ -187,6 +192,10 @@ pub struct FinallyStep {
     /// instances with `{{param}}` substitution.
     #[serde(default)]
     pub matrix: BTreeMap<String, MatrixAxis>,
+    /// When `true`, failure or timeout of this step does not fail the run or
+    /// block downstream `finally` dependents.
+    #[serde(default)]
+    pub allow_failure: bool,
 }
 
 impl FinallyStep {
@@ -205,6 +214,7 @@ impl FinallyStep {
                 timeout: self.timeout,
                 retries: self.retries,
                 matrix: self.matrix,
+                allow_failure: self.allow_failure,
             },
         )
     }
@@ -357,6 +367,8 @@ pub(crate) struct TemplateSpec {
     pub(crate) timeout: Option<Duration>,
     /// Resolved retry count (including `[defaults]`).
     pub(crate) retries: u32,
+    /// Whether failure is allowed without failing the run or blocking dependents.
+    pub(crate) allow_failure: bool,
 }
 
 /// Binding from one expanded concrete step back to its matrix template and
@@ -604,6 +616,7 @@ impl Steps {
                     exec: step.exec.clone(),
                     timeout: resolved_timeout,
                     retries: resolved_retries,
+                    allow_failure: step.allow_failure,
                 },
             );
             if let Some(on) = *phase {
@@ -965,6 +978,7 @@ fn instantiate_step(template: &Step, args: &BTreeMap<String, String>) -> Step {
         timeout: template.timeout.clone(),
         retries: template.retries,
         matrix: BTreeMap::new(),
+        allow_failure: template.allow_failure,
     }
 }
 

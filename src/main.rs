@@ -275,6 +275,7 @@ fn act(
         let end = match result.status {
             StepStatus::Passed => "passed",
             StepStatus::Failed => "failed",
+            StepStatus::AllowedFailure => "failed (allowed)",
             StepStatus::Blocked => "blocked",
             StepStatus::NotNeeded => "not needed",
         };
@@ -396,6 +397,15 @@ fn told(told: Told, streamed: bool) {
             let elapsed = format_duration(duration);
             match (end, timed_out, status) {
                 (End::Passed, _, _) => say!("==> {step} passed ({elapsed})"),
+                (End::AllowedFailure, true, _) => {
+                    say!("==> {step} timed out ({elapsed}) [allowed]")
+                }
+                (End::AllowedFailure, false, Some(status)) => {
+                    say!("==> {step} failed with status {status} ({elapsed}) [allowed]")
+                }
+                (End::AllowedFailure, false, None) => {
+                    say!("==> {step} failed ({elapsed}) [allowed]")
+                }
                 (_, true, _) => say!("==> {step} timed out ({elapsed})"),
                 (_, false, Some(status)) => {
                     say!("==> {step} failed with status {status} ({elapsed})")

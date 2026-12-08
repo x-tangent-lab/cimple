@@ -20,6 +20,7 @@ pub(crate) struct StepMeta {
     pub(crate) dir: Option<String>,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) retries: u32,
+    pub(crate) allow_failure: bool,
 }
 
 /// A compiled `machine` representing the needed steps and their DAG order.
@@ -96,12 +97,11 @@ impl Steps {
             .copied()
             .filter(|name| self.finally_on(name) == Some(FinallyOn::Always))
             .collect();
+        let main_can_fail = main_set.iter().any(|name| !self.all()[*name].allow_failure);
         let failure_set: BTreeSet<&str> = needed_raw
             .iter()
             .copied()
-            .filter(|name| {
-                !main_set.is_empty() && self.finally_on(name) == Some(FinallyOn::Failure)
-            })
+            .filter(|name| main_can_fail && self.finally_on(name) == Some(FinallyOn::Failure))
             .collect();
         let needed: BTreeSet<&str> = main_set
             .iter()
@@ -124,6 +124,7 @@ impl Steps {
                     dir: step.dir.clone(),
                     env: step.env.clone(),
                     retries: step.retries.unwrap_or(0),
+                    allow_failure: step.allow_failure,
                 },
             );
             if let Some(binding) = self.binding(name) {
@@ -257,7 +258,12 @@ impl Steps {
             }
         } else {
             let main_term = phase_term(&main_ordered, fail_fast);
-            let fail_cleanup_term = phase_term(&fail_cleanup_ordered, false);
+            let always_can_fail = always_set
+                .iter()
+                .any(|name| !self.all()[*name].allow_failure);
+            let fail_cleanup_can_fail = fail_cleanup_set
+                .iter()
+                .any(|name| !self.all()[*name].allow_failure);
             let ok_end = || Target::End {
                 levels: 1,
                 ending: Some(Ending::Outcome {
@@ -292,62 +298,74 @@ impl Steps {
                     arguments: Vec::new(),
                 }
             };
+            let mut main_arms = vec![outcome_arm(Head::Ok, main_ok_target)];
+            if main_can_fail {
+                main_arms.push(outcome_arm(
+                    Head::Fail,
+                    Target::State {
+                        name: "finally-fail".to_owned(),
+                        arguments: Vec::new(),
+                    },
+                ));
+            }
             states.push(StateDefinition {
                 name: "main".to_owned(),
                 parameters: Vec::new(),
                 cap: None,
                 limit: None,
                 step: MachineStep::Run(main_term),
-                arms: vec![
-                    outcome_arm(Head::Ok, main_ok_target),
-                    outcome_arm(
-                        Head::Fail,
-                        Target::State {
-                            name: "finally-fail".to_owned(),
-                            arguments: Vec::new(),
-                        },
-                    ),
-                ],
+                arms: main_arms,
                 place: Place::default(),
             });
             if !always_ordered.is_empty() {
                 let always_term = phase_term(&always_ordered, false);
+                let mut pass_arms = vec![outcome_arm(Head::Ok, ok_end())];
+                if always_can_fail {
+                    pass_arms.push(outcome_arm(Head::Fail, fail_end()));
+                }
                 states.push(StateDefinition {
                     name: "finally-pass".to_owned(),
                     parameters: Vec::new(),
                     cap: None,
                     limit: None,
                     step: MachineStep::Run(always_term),
-                    arms: vec![
-                        outcome_arm(Head::Ok, ok_end()),
-                        outcome_arm(Head::Fail, fail_end()),
-                    ],
+                    arms: pass_arms,
                     place: Place::default(),
                 });
             }
-            states.push(StateDefinition {
-                name: "finally-fail".to_owned(),
-                parameters: Vec::new(),
-                cap: None,
-                limit: None,
-                step: MachineStep::Run(fail_cleanup_term),
-                arms: vec![
-                    outcome_arm(Head::Ok, fail_end()),
-                    outcome_arm(Head::Fail, fail_end()),
-                ],
-                place: Place::default(),
-            });
+            if main_can_fail {
+                let fail_cleanup_term = phase_term(&fail_cleanup_ordered, false);
+                let mut fail_arms = vec![outcome_arm(Head::Ok, fail_end())];
+                if fail_cleanup_can_fail {
+                    fail_arms.push(outcome_arm(Head::Fail, fail_end()));
+                }
+                states.push(StateDefinition {
+                    name: "finally-fail".to_owned(),
+                    parameters: Vec::new(),
+                    cap: None,
+                    limit: None,
+                    step: MachineStep::Run(fail_cleanup_term),
+                    arms: fail_arms,
+                    place: Place::default(),
+                });
+            }
 
-            let ends = TypeExpression::Union(vec![
-                TypeExpression::Outcome {
-                    head: Head::Ok,
-                    fields: None,
-                },
-                TypeExpression::Outcome {
-                    head: Head::Fail,
-                    fields: Some(vec![TypeField::Literal(Literal::Word("failed".to_owned()))]),
-                },
-            ]);
+            let can_end_fail = main_can_fail || always_can_fail;
+            let ok_out = TypeExpression::Outcome {
+                head: Head::Ok,
+                fields: None,
+            };
+            let ends = if can_end_fail {
+                TypeExpression::Union(vec![
+                    ok_out,
+                    TypeExpression::Outcome {
+                        head: Head::Fail,
+                        fields: Some(vec![TypeField::Literal(Literal::Word("failed".to_owned()))]),
+                    },
+                ])
+            } else {
+                ok_out
+            };
             MachineDefinition {
                 name: WHOLE.to_owned(),
                 parameters: Vec::new(),
@@ -421,12 +439,14 @@ impl Steps {
             if !always_ordered.is_empty() {
                 index_phase_states(&flat, "finally-pass", &always_ordered, &mut state_steps);
             }
-            index_phase_states(
-                &flat,
-                "finally-fail",
-                &fail_cleanup_ordered,
-                &mut state_steps,
-            );
+            if main_can_fail {
+                index_phase_states(
+                    &flat,
+                    "finally-fail",
+                    &fail_cleanup_ordered,
+                    &mut state_steps,
+                );
+            }
         }
         let steps = needed.iter().map(|&name| name.to_owned()).collect();
         let main_steps = main_set.into_iter().map(str::to_owned).collect();
@@ -451,6 +471,7 @@ fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDe
         work(step),
         timeout,
         step.retries.unwrap_or(0),
+        step.allow_failure,
     )
 }
 
@@ -471,20 +492,22 @@ fn template_machine(name: &str, spec: &TemplateSpec, used_params: &[String]) -> 
         work_template(spec),
         spec.timeout,
         spec.retries,
+        spec.allow_failure,
     )
 }
 
 /// Shared builder for a step machine: a one-step machine when it has neither a
-/// timeout nor retries, or a single-state machine carrying its time limit
-/// and/or retry cap otherwise.
+/// timeout, retries, nor `allow_failure`, or a single-state machine carrying
+/// its time limit, retry cap, and/or allowed-failure conversion otherwise.
 fn build_step_machine(
     name: &str,
     parameters: Vec<Parameter>,
     work_step: MachineStep,
     timeout: Option<Duration>,
     retries: u32,
+    allow_failure: bool,
 ) -> MachineDefinition {
-    if timeout.is_none() && retries == 0 {
+    if !allow_failure && timeout.is_none() && retries == 0 {
         return MachineDefinition {
             name: name.to_owned(),
             parameters,
@@ -514,47 +537,117 @@ fn build_step_machine(
         },
         place: Place::default(),
     };
+    let allowed_type = TypeExpression::Outcome {
+        head: Head::Ok,
+        fields: Some(vec![TypeField::Literal(Literal::Word(
+            "allowed-failure".to_owned(),
+        ))]),
+    };
+    let allowed_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Ok,
+            values: vec![call("allowed-failure")],
+        }),
+    };
+    let retry_target = || Target::State {
+        name: "run".to_owned(),
+        arguments: Vec::new(),
+    };
 
     let (ends, cap, arms) = if retries > 0 {
-        let exhausted_type = TypeExpression::Outcome {
-            head: Head::Fail,
-            fields: Some(vec![TypeField::Literal(Literal::Word(
-                "exhausted".to_owned(),
-            ))]),
+        let mut arms = vec![ok_arm];
+        let end_type = if allow_failure {
+            arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Exhausted,
+                    fields: None,
+                    bind: None,
+                }],
+                target: allowed_end(),
+                place: Place::default(),
+            });
+            allowed_type
+        } else {
+            arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Exhausted,
+                    fields: None,
+                    bind: None,
+                }],
+                target: Target::End {
+                    levels: 1,
+                    ending: Some(Ending::Outcome {
+                        head: Head::Fail,
+                        values: vec![call("exhausted")],
+                    }),
+                },
+                place: Place::default(),
+            });
+            TypeExpression::Outcome {
+                head: Head::Fail,
+                fields: Some(vec![TypeField::Literal(Literal::Word(
+                    "exhausted".to_owned(),
+                ))]),
+            }
         };
-        let exhausted_arm = Arm {
-            early: false,
-            patterns: vec![Pattern::Outcome {
-                head: Head::Exhausted,
-                fields: None,
-                bind: None,
-            }],
-            target: Target::End {
-                levels: 1,
-                ending: Some(Ending::Outcome {
-                    head: Head::Fail,
-                    values: vec![call("exhausted")],
-                }),
-            },
-            place: Place::default(),
-        };
-        let retry_arm = Arm {
+        if timeout.is_some() {
+            arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Timeout,
+                    fields: None,
+                    bind: None,
+                }],
+                target: retry_target(),
+                place: Place::default(),
+            });
+        }
+        arms.push(Arm {
             early: false,
             patterns: vec![Pattern::Outcome {
                 head: Head::Fail,
                 fields: None,
                 bind: None,
             }],
-            target: Target::State {
-                name: "run".to_owned(),
-                arguments: Vec::new(),
-            },
+            target: retry_target(),
             place: Place::default(),
-        };
+        });
         (
-            TypeExpression::Union(vec![ok_type, exhausted_type]),
+            TypeExpression::Union(vec![ok_type, end_type]),
             Some(Cap::Number(u64::from(retries) + 1)),
-            vec![ok_arm, exhausted_arm, retry_arm],
+            arms,
+        )
+    } else if allow_failure {
+        let mut arms = vec![ok_arm];
+        if timeout.is_some() {
+            arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Timeout,
+                    fields: None,
+                    bind: None,
+                }],
+                target: allowed_end(),
+                place: Place::default(),
+            });
+        }
+        arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Fail,
+                fields: None,
+                bind: None,
+            }],
+            target: allowed_end(),
+            place: Place::default(),
+        });
+        (
+            TypeExpression::Union(vec![ok_type, allowed_type]),
+            None,
+            arms,
         )
     } else {
         let timed_out_type = TypeExpression::Outcome {

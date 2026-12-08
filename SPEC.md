@@ -41,6 +41,7 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 | `step.<name>.timeout` | duration text | no limit | Time limit for one attempt (e.g. `30s`, `10m`, `1h30m`). |
 | `step.<name>.retries` | whole number | `0` (or `defaults.retries`) | Number of retries after an initial failure or timeout (`0` explicitly overrides a non-zero default). |
 | `step.<name>.matrix` | table of axes | none | Parameter axes expanding one template into `<step>-<label>...` instances. Each axis is a list of lowercase suffixes or a `label = "value"` map; `{{param}}` substitutes into `run`, `exec`, `files`, `needs`, `after`, `dir`, and `env`. |
+| `step.<name>.allow_failure` | `true` or `false` | `false` | When `true`, failure or timeout of this step is reported as `allowed-failure` without failing the run, triggering `--fail-fast`, triggering `finally` `on = "failure"` steps, or blocking downstream dependents. |
 | `finally.<name>.*` | same keys as `step.<name>`, plus `on` | no end-of-run steps | End-of-run steps executed in a post-run phase after the main DAG finishes. `on` is `"always"` (default: runs whether main passed or failed) or `"failure"` (runs only if main failed). |
 | `base` | text | it is an error, unless `everything` is `true` | The commit to compare with. |
 | `everything` | `true` or `false` | `false` | Every step is needed, whatever changed. |
@@ -201,9 +202,9 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 ### A run
 
 - A step passes when its command ends with status 0.
-- It fails when its command ends with another status, times out, is ended by a signal, or cannot start (after exhausting any `retries`).
+- It fails when its command ends with another status, times out, is ended by a signal, or cannot start (after exhausting any `retries`). When `allow_failure` is `true`, that failure is recorded as `allowed-failure` instead and does not fail the run, trigger `--fail-fast`, trigger `finally` `on = "failure"` steps, or block dependents.
 - It is blocked when a step that it waits for failed or was blocked, or when `fail_fast` stopped the run before it finished.
-- So each step of a description ends as one of four: passed, failed, blocked, not needed.
+- So each step of a description ends as one of five: passed, failed, allowed failure, blocked, not needed.
 - One thing is told at a time: a step start, a streamed line (when `stream` is `true`), a retry notice, or a step end with its duration and (when buffered) what it wrote, whole. Two steps are never mixed mid-line.
 - What a step wrote is two texts, its output and its errors, each without its last line break. The order between the two is lost unless combined (`2>&1`) or streamed (`stream = true`).
 - `jobs` caps how many steps run concurrently (`RunOptions.concurrency`). `logs` writes per-step stdout/stderr files via `machine::Running.logs`.
@@ -221,8 +222,8 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 - `==> lints started` (or `==> lints started (attempt 2)` on retries).
 - With `stream = true`: `[<step>] <line>` as each line arrives.
 - On a failed attempt with retries remaining: `==> lints failed with status 1 (12ms), retrying (1/3)`.
-- When a step ends: `==> lints passed (12ms)`, `==> lints timed out (10.0s)`, `==> lints failed with status 1 (15ms)`, or `==> lints failed (15ms)`. When `stream` is `false`, its output then its errors follow when non-empty.
-- At the end, `==> how each step ended (<total>):` and one line for each step of the description: four spaces, its name, and one of `passed`, `failed`, `blocked`, `not needed`.
+- When a step ends: `==> lints passed (12ms)`, `==> lints timed out (10.0s)`, `==> lints failed with status 1 (15ms)`, or `==> lints failed (15ms)` (with ` [allowed]` when `allow_failure` is `true`). When `stream` is `false`, its output then its errors follow when non-empty.
+- At the end, `==> how each step ended (<total>):` and one line for each step of the description: four spaces, its name, and one of `passed`, `failed`, `failed (allowed)`, `blocked`, `not needed`.
 - What it cannot do is said on its standard error, one line for each thing, after `cimple:`.
 - When its reader has left, the lines are lost and the run goes on.
 
@@ -352,7 +353,7 @@ The tests check these properties:
 - **Git says what changed since the work left a commit.** In a repository made for the test: each of the five things that count, what changed in the base only, what git ignores, a commit that git does not know, a name that git would read as an option, and work that never left the base.
 - **The README shows what the command does.** The machine that the command prints is the one shown, and a run matches the header and summary verbatim while keeping every step's output attached to its event line and verifying every step starts before it ends.
 - **CLI edge cases and refusals.** Missing `base`, non-git folder refusal vs git-free `--everything`, running from a subdirectory, multi-file TOML/JSON chains with `--unset`, symlinked config file retargeting, `cimple machine` with nothing needed, and unknown verbs.
-- **Step and run controls and defaults.** Library and CLI tests cover `[defaults]` validation, inheritance, partial `env` merging, and per-step overrides (`dir = "."`, `retries = 0`), plus `exec` (no shell expansion), per-step `dir` and `env`, `timeout` (process-group termination and `@timeout` reporting), `retries` (retry until pass and preserving last failure status on exhaustion), `fail_fast` (early cancellation of slow parallel siblings), `jobs` concurrency cap, `stream` live prefixed output, `logs` file writing, and elapsed durations.
+- **Step and run controls, defaults, and `allow_failure`.** Library and CLI tests cover `[defaults]` validation, inheritance, partial `env` merging, and per-step overrides (`dir = "."`, `retries = 0`), `allow_failure` on `[step.*]` and `[finally.*]` (retrying, timeout, non-blocking, not triggering `--fail-fast` or `on = "failure"`, all-allowed main phase), plus `exec` (no shell expansion), per-step `dir` and `env`, `timeout` (process-group termination and `@timeout` reporting), `retries` (retry until pass and preserving last failure status on exhaustion), `fail_fast` (early cancellation of slow parallel siblings), `jobs` concurrency cap, `stream` live prefixed output, `logs` file writing, and elapsed durations.
 - **Matrix steps.** Library and CLI tests cover plain list and labeled map axes, Cartesian expansion, lowercase `{{param}}` substitution across `run`/`exec`/`files`/`needs`/`after`/`dir`/`env`, literal `{{{{` and non-param `{{...}}` preservation, shared parameterized `machine` definitions with labeled branches, single-instance selection, multi-command `run` with single quotes, template-name vs instance-name references in `needs`/`only`, and refusal of invalid parameter names, empty axes, bad/duplicate labels, unknown placeholders, reserved expansions, and collisions.
 - **End-of-run `finally` steps.** Library and CLI tests cover cross-phase and `always`/`failure` validation rules, name collision refusal, `Plan` wave ordering and `finally_on` tagging, `always` running on pass and fail (including after `--fail-fast`), `failure` running only when main fails (and reporting `not-needed` on pass or when no main steps run), failing `always` failing the run, and blocked dependents inside the `finally` phase.
 - **Planning, subsetting, and JSON reports.** Library and CLI tests cover `cimple plan` (empty, changed, waves, `pulled_by`, `waits_for`, JSON round-trip, no execution), `--only` subsetting across `plan`/`machine`/`run` (no re-pulling of excluded `needs`, preserved DAG edges, empty intersection, unknown name refusal), and `--results` JSON reporting across empty, passing, retried, failed, timed-out, blocked, not-needed, and unwritable paths.
