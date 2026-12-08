@@ -39,7 +39,8 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 | `step.<name>.dir` | text | repository root | Working directory for the step, relative to the repository root. |
 | `step.<name>.env` | table of texts | none | Environment variables applied to the step. |
 | `step.<name>.timeout` | duration text | no limit | Time limit for one attempt (e.g. `30s`, `10m`, `1h30m`). |
-| `step.<name>.retries` | whole number | `0` | Number of retries after an initial failure or timeout. |
+| `step.<name>.retries` | whole number | `0` (or `defaults.retries`) | Number of retries after an initial failure or timeout (`0` explicitly overrides a non-zero default). |
+| `step.<name>.matrix` | table of axes | none | Parameter axes expanding one template into `<step>-<label>...` instances. Each axis is a list of lowercase suffixes or a `label = "value"` map; `{{param}}` substitutes into `run`, `exec`, `files`, `needs`, `after`, `dir`, and `env`. |
 | `base` | text | it is an error, unless `everything` is `true` | The commit to compare with. |
 | `everything` | `true` or `false` | `false` | Every step is needed, whatever changed. |
 | `only` | a list of step names | no restriction | Restrict execution to these steps (intersected with needed steps, without re-pulling excluded `needs`). |
@@ -52,8 +53,9 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 - A key that is none of these is an error.
 - Steps are named tables, never a list of tables, so that a second config file or CLI override changes one step by its name.
 - A description with no step is refused.
-- A step's name (and a file set's name) is a lowercase letter, then lowercase letters, digits and `-`.
-- Six step names are refused, because the machine that is made keeps them: `check`, `all`, `fail-fast`, and the words `use`, `as` and `type` of the machine language.
+- A step's name (and a file set's name, and a matrix parameter's name) is a lowercase letter, then lowercase letters, digits and `-`. Matrix axis labels are non-empty lowercase letters, digits, and `-`.
+- Six step names are refused, because the machine that is made keeps them: `check`, `all`, `fail-fast`, and the words `use`, `as` and `type` of the machine language. Expanded matrix step names (`<step>-<label>...`) cannot use reserved names or collide with any other step or template.
+- Inside a matrix step, `{{param}}` substitutes the value of a declared parameter in `run`, `exec`, `files`, `needs`, `after`, `dir`, and `env` (`{{{{` writes a literal `{{`). Referencing an undeclared `{{param}}` is refused. Naming a matrix template in `needs`, `after`, or `only` selects all of its expanded instances.
 - A step must give exactly one of `run` or `exec`; an empty list, blank shell command, or blank `exec` program is refused.
 - `dir` must be non-empty and relative (on both `defaults` and each step; `dir = "."` on a step overrides an inherited `defaults.dir` back to the repository root); `env` keys cannot be empty or contain `=` or `\0`; `timeout` must be a positive duration (`d`, `h`, `m`, `s`, `ms`, `us`, `ns`).
 - A pattern that is empty, bare `!`, starts with `/` (or `!/`), or references an unknown `@<name>` file set is refused.
@@ -151,7 +153,7 @@ With the description above, as the command says it:
 ### The machine that is made
 
 - The needed steps are built directly as a `machine::syntax::Module`, formatted canonically with `machine::format_module` (which `cimple machine` prints), and loaded via `Program::of` and `flatten`.
-- Each needed step without `timeout` or `retries` is one line: its name and its command (`$ ...` or `[...]`). A step with `timeout` and/or `retries` is a single-state machine carrying its work time limit and/or retry visit cap `[retries + 1]`.
+- Each needed step without `timeout` or `retries` is one line: its name and its command (`$ ...` or `[...]`). A step with `timeout` and/or `retries` is a single-state machine carrying its work time limit and/or retry visit cap `[retries + 1]`. A matrix template compiles to a single parameterized machine definition taking the parameters used by its command, invoked via labeled branches (`step-label: step("...")`).
 - When one step alone is needed, `check = <step>`, with no `use std: ...`.
 - When two or more steps are needed, `check = all(...)` (or `check = fail-fast(...)` when `fail_fast` is `true`) lists them in wave/topological order joined by `&`, with minimal `< dep` or `< (dep1, dep2)` dependency edges.
 - The whole has the name `check`.
@@ -263,7 +265,7 @@ Reasoned, and not run: cimple can check a repository whose crate it depends on, 
 
 A program that uses the library can:
 
-- Describe steps (`Step`), optional shared defaults (`Defaults`), and named file sets inside a `Description`, validated together with `Steps::from_description` (or shorthands `Steps::new` and `Steps::with_files`). It gives steps that are sound (with defaults resolved), or everything that is wrong with them. `Steps::all`, `Steps::files`, and `Steps::defaults` give them back.
+- Describe steps (`Step`, with optional `MatrixAxis` parameter axes), optional shared defaults (`Defaults`), and named file sets inside a `Description`, validated together with `Steps::from_description` (or shorthands `Steps::new` and `Steps::with_files`). It gives concrete steps that are sound (with defaults and matrix templates resolved), or everything that is wrong with them. `Steps::all`, `Steps::files`, `Steps::defaults`, and `Steps::templates` give them back.
 - Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with a `Need` naming the changed `files` that matched it and the needed `steps` that pulled it in through `needs`.
 - Build a JSON-serializable execution `Plan` (`Selection`, `StepPlan`, `Plan::to_json`) with `Steps::plan(selection, only)`, capturing topological `order`, parallel `waves`, match reasons (`files`, `pulled_by`), and minimal `waits_for` edges while validating `only` step names.
 - Make the machine of some steps, with `Steps::machine` or `Steps::machine_with(needed, fail_fast)`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
@@ -349,6 +351,7 @@ The tests check these properties:
 - **The README shows what the command does.** The machine that the command prints is the one shown, and a run matches the header and summary verbatim while keeping every step's output attached to its event line and verifying every step starts before it ends.
 - **CLI edge cases and refusals.** Missing `base`, non-git folder refusal vs git-free `--everything`, running from a subdirectory, multi-file TOML/JSON chains with `--unset`, symlinked config file retargeting, `cimple machine` with nothing needed, and unknown verbs.
 - **Step and run controls and defaults.** Library and CLI tests cover `[defaults]` validation, inheritance, partial `env` merging, and per-step overrides (`dir = "."`, `retries = 0`), plus `exec` (no shell expansion), per-step `dir` and `env`, `timeout` (process-group termination and `@timeout` reporting), `retries` (retry until pass and preserving last failure status on exhaustion), `fail_fast` (early cancellation of slow parallel siblings), `jobs` concurrency cap, `stream` live prefixed output, `logs` file writing, and elapsed durations.
+- **Matrix steps.** Library and CLI tests cover plain list and labeled map axes, Cartesian expansion, lowercase `{{param}}` substitution across `run`/`exec`/`files`/`needs`/`after`/`dir`/`env`, literal `{{{{` and non-param `{{...}}` preservation, shared parameterized `machine` definitions with labeled branches, single-instance selection, multi-command `run` with single quotes, template-name vs instance-name references in `needs`/`only`, and refusal of invalid parameter names, empty axes, bad/duplicate labels, unknown placeholders, reserved expansions, and collisions.
 - **Planning, subsetting, and JSON reports.** Library and CLI tests cover `cimple plan` (empty, changed, waves, `pulled_by`, `waits_for`, JSON round-trip, no execution), `--only` subsetting across `plan`/`machine`/`run` (no re-pulling of excluded `needs`, preserved DAG edges, empty intersection, unknown name refusal), and `--results` JSON reporting across empty, passing, retried, failed, timed-out, blocked, not-needed, and unwritable paths.
 - **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
 - **The examples end as they say.** Each of the thirteen changes runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
@@ -408,7 +411,6 @@ Left for later, each with why it waits:
 
 | What | Why it waits |
 | --- | --- |
-| One step for several versions or platforms | `machine` does it with values given to a step. How a description says it is not thought through. |
 | A step that is a machine of the repository | For what a command line cannot say: wait for a person, custom loops. |
 | Folding the log and a summary, for a host | cimple prints no mark of a host. The text would have to come from the repository (which can read `--results`). |
 | A record of what passed | Left out with the owner's "ok". |
