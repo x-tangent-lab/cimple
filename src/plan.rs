@@ -136,9 +136,21 @@ impl Steps {
         only: impl IntoIterator<Item = &'a str>,
     ) -> Result<Plan, Vec<String>> {
         let mut wrong = Vec::new();
+        let mut has_only = false;
         let mut filter: BTreeSet<&str> = BTreeSet::new();
         for name in only {
-            if let Some((known, _)) = self.all().get_key_value(name) {
+            has_only = true;
+            if let Some(group) = name.strip_prefix('@') {
+                if let Some(members) = self.groups().get(group) {
+                    for member in members {
+                        filter.insert(member.as_str());
+                    }
+                } else {
+                    wrong.push(format!(
+                        "`only` names `@{group}`, and no step group has that name"
+                    ));
+                }
+            } else if let Some((known, _)) = self.all().get_key_value(name) {
                 filter.insert(known.as_str());
             } else if let Some(instances) = self.templates().get(name) {
                 for instance in instances {
@@ -161,12 +173,12 @@ impl Steps {
                 .all()
                 .keys()
                 .map(String::as_str)
-                .filter(|name| filter.is_empty() || filter.contains(name))
+                .filter(|name| !has_only || filter.contains(name))
                 .collect(),
             Selection::Changed { .. } => matched
                 .keys()
                 .copied()
-                .filter(|name| filter.is_empty() || filter.contains(name))
+                .filter(|name| !has_only || filter.contains(name))
                 .collect(),
         };
 

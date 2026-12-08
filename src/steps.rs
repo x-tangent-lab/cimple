@@ -359,6 +359,9 @@ impl FinallyStep {
 pub struct Description {
     /// Named reusable file pattern sets (`[files]`).
     pub files: BTreeMap<String, Vec<String>>,
+    /// Named reusable step groups (`[groups]`), referenced as `@name` in
+    /// `needs`, `after`, other groups, and `only`.
+    pub groups: BTreeMap<String, Vec<String>>,
     /// Shared default settings inherited by steps (`[defaults]`).
     pub defaults: Defaults,
     /// Main steps, keyed by name (`[step.<name>]`).
@@ -533,6 +536,7 @@ pub struct Steps {
     steps: BTreeMap<String, Step>,
     finally_on: BTreeMap<String, FinallyOn>,
     files: BTreeMap<String, Vec<String>>,
+    groups: BTreeMap<String, Vec<String>>,
     defaults: Defaults,
     templates: BTreeMap<String, Vec<String>>,
     template_specs: BTreeMap<String, TemplateSpec>,
@@ -592,6 +596,7 @@ impl Steps {
     pub fn from_description(description: Description) -> Result<Steps, Vec<String>> {
         let Description {
             files,
+            groups: raw_groups,
             defaults,
             steps: raw_steps,
             finally: raw_finally,
@@ -645,7 +650,6 @@ impl Steps {
         // matrix templates into concrete steps.
         let mut expanded: BTreeMap<String, Step> = BTreeMap::new();
         let mut finally_on: BTreeMap<String, FinallyOn> = BTreeMap::new();
-        let mut template_finally: BTreeMap<String, FinallyOn> = BTreeMap::new();
         let mut templates: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut template_specs: BTreeMap<String, TemplateSpec> = BTreeMap::new();
         let mut bindings: BTreeMap<String, InstanceBinding> = BTreeMap::new();
@@ -762,13 +766,71 @@ impl Steps {
                     allow_failure: step.allow_failure,
                 },
             );
-            if let Some(on) = *phase {
-                template_finally.insert(name.clone(), on);
-            }
             templates.insert(name.clone(), instances);
         }
 
-        // Phase 2: validate concrete steps (including phase rules for `needs`/`after`).
+        // Phase 2: validate `[groups]`, expand acyclic valid groups, and
+        // validate concrete steps (collecting all faults together).
+        let mut groups_valid = true;
+        for (group, entries) in &raw_groups {
+            if !valid_name(group) {
+                wrong.push(format!(
+                    "`{group}` is not a name for a step group: a lowercase letter, then lowercase \
+                     letters, digits and `-`"
+                ));
+                groups_valid = false;
+            }
+            for entry in entries {
+                if let Some(target) = entry.strip_prefix('@') {
+                    if target.is_empty() || !raw_groups.contains_key(target) {
+                        wrong.push(format!(
+                            "`@{group}` includes `@{target}`, and no step group has that name"
+                        ));
+                        groups_valid = false;
+                    }
+                } else if !expanded.contains_key(entry) && !templates.contains_key(entry) {
+                    wrong.push(format!(
+                        "`@{group}` includes `{entry}`, and no step has that name"
+                    ));
+                    groups_valid = false;
+                }
+            }
+        }
+
+        let mut expanded_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if groups_valid {
+            let step_group_refs: BTreeMap<String, Vec<String>> = raw_groups
+                .iter()
+                .map(|(name, entries)| {
+                    let refs = entries
+                        .iter()
+                        .filter_map(|entry| entry.strip_prefix('@').map(str::to_owned))
+                        .collect();
+                    (name.clone(), refs)
+                })
+                .collect();
+            match order::closure(&step_group_refs, "includes", "a step group includes itself") {
+                Ok(step_group_closure) => {
+                    let mut step_group_order: Vec<&String> = raw_groups.keys().collect();
+                    step_group_order.sort_by_key(|name| step_group_closure[*name].len());
+                    for group in step_group_order {
+                        let mut members: BTreeSet<String> = BTreeSet::new();
+                        for entry in &raw_groups[group] {
+                            if let Some(target) = entry.strip_prefix('@') {
+                                members.extend(expanded_groups[target].iter().cloned());
+                            } else if let Some(instances) = templates.get(entry) {
+                                members.extend(instances.iter().cloned());
+                            } else {
+                                members.insert(entry.clone());
+                            }
+                        }
+                        expanded_groups.insert(group.clone(), members.into_iter().collect());
+                    }
+                }
+                Err(loops) => wrong.push(loops),
+            }
+        }
+
         for (name, step) in &expanded {
             let skip_cmd = bindings
                 .get(name)
@@ -776,23 +838,59 @@ impl Steps {
             wrong.extend(refused_concrete(
                 name,
                 step,
-                finally_on.get(name).copied(),
                 &expanded,
-                &finally_on,
                 &templates,
-                &template_finally,
+                &raw_groups,
                 &files,
                 skip_cmd,
             ));
+            let my_phase = finally_on.get(name).copied();
+            for (verb, list) in [("needs", &step.needs), ("comes after", &step.after)] {
+                let mut checked = BTreeSet::new();
+                for raw_dep in list {
+                    let concrete_deps: Vec<&str> = if let Some(group) = raw_dep.strip_prefix('@') {
+                        expanded_groups
+                            .get(group)
+                            .map(|m| m.iter().map(String::as_str).collect())
+                            .unwrap_or_default()
+                    } else if let Some(instances) = templates.get(raw_dep) {
+                        instances.iter().map(String::as_str).collect()
+                    } else if expanded.contains_key(raw_dep) {
+                        vec![raw_dep.as_str()]
+                    } else {
+                        Vec::new()
+                    };
+                    for dep in concrete_deps {
+                        if !checked.insert(dep) {
+                            continue;
+                        }
+                        match (my_phase, finally_on.get(dep).copied()) {
+                            (None, Some(_)) => wrong.push(format!(
+                                "`{name}` {verb} `{dep}`, which is a `finally` step"
+                            )),
+                            (Some(_), None) => wrong.push(format!(
+                                "`{name}` is a `finally` step and cannot wait for main step `{dep}`"
+                            )),
+                            (Some(FinallyOn::Always), Some(FinallyOn::Failure)) => {
+                                wrong.push(format!(
+                                    "`{name}` (`on = \"always\"`) cannot wait for `{dep}` (`on = \
+                                     \"failure\"`)"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
         if !wrong.is_empty() {
             return Err(wrong);
         }
 
-        // Expand template names inside `needs` and `after` to concrete step names.
+        // Expand `@group` and template names inside `needs` and `after`.
         for step in expanded.values_mut() {
-            step.needs = expand_refs(&step.needs, &templates);
-            step.after = expand_refs(&step.after, &templates);
+            step.needs = expand_refs(&step.needs, &templates, &expanded_groups);
+            step.after = expand_refs(&step.after, &templates, &expanded_groups);
         }
 
         let group_refs: BTreeMap<String, Vec<String>> = files
@@ -859,6 +957,7 @@ impl Steps {
             steps: expanded,
             finally_on,
             files,
+            groups: expanded_groups,
             defaults,
             templates,
             template_specs,
@@ -884,6 +983,12 @@ impl Steps {
     /// Returns the validated named file sets (`[files]`), keyed by name.
     pub fn files(&self) -> &BTreeMap<String, Vec<String>> {
         &self.files
+    }
+
+    /// Returns the expanded named step groups (`[groups]`), mapping each group
+    /// name to its sorted concrete step names.
+    pub fn groups(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.groups
     }
 
     /// Returns the validated shared step defaults (`[defaults]`).
@@ -1176,12 +1281,22 @@ fn instantiate_step(template: &Step, args: &BTreeMap<String, String>) -> Step {
     }
 }
 
-/// Expands any matrix template names inside `refs` into their concrete step names.
-fn expand_refs(refs: &[String], templates: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+/// Expands `@group` and matrix template references inside `refs` into concrete step names.
+fn expand_refs(
+    refs: &[String],
+    templates: &BTreeMap<String, Vec<String>>,
+    groups: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for name in refs {
-        if let Some(instances) = templates.get(name) {
+        if let Some(group) = name.strip_prefix('@') {
+            for member in &groups[group] {
+                if seen.insert(member.as_str()) {
+                    out.push(member.clone());
+                }
+            }
+        } else if let Some(instances) = templates.get(name) {
             for instance in instances {
                 if seen.insert(instance.as_str()) {
                     out.push(instance.clone());
@@ -1294,16 +1409,13 @@ fn check_controls(
 }
 
 /// What is wrong with one concrete step (after matrix expansion), on its own
-/// or in what it needs or comes after (including cross-phase rules).
-#[allow(clippy::too_many_arguments)]
+/// or in what it needs or comes after.
 fn refused_concrete(
     name: &str,
     step: &Step,
-    my_phase: Option<FinallyOn>,
     steps: &BTreeMap<String, Step>,
-    finally_on: &BTreeMap<String, FinallyOn>,
     templates: &BTreeMap<String, Vec<String>>,
-    template_finally: &BTreeMap<String, FinallyOn>,
+    groups: &BTreeMap<String, Vec<String>>,
     files: &BTreeMap<String, Vec<String>>,
     skip_cmd_presence: bool,
 ) -> Vec<String> {
@@ -1343,31 +1455,18 @@ fn refused_concrete(
     for pattern in &step.files {
         check_file_entry(name, pattern, files, &mut wrong);
     }
-    let dep_phase = |dep: &str| {
-        finally_on
-            .get(dep)
-            .copied()
-            .or_else(|| template_finally.get(dep).copied())
-    };
     for (verb, list) in [("needs", &step.needs), ("comes after", &step.after)] {
         for dep in list {
-            if !steps.contains_key(dep) && !templates.contains_key(dep) {
+            if let Some(group) = dep.strip_prefix('@') {
+                if group.is_empty() || !groups.contains_key(group) {
+                    wrong.push(format!(
+                        "`{name}` {verb} `@{group}`, and no step group has that name"
+                    ));
+                }
+            } else if !steps.contains_key(dep) && !templates.contains_key(dep) {
                 wrong.push(format!(
                     "`{name}` {verb} `{dep}`, and no step has that name"
                 ));
-                continue;
-            }
-            match (my_phase, dep_phase(dep)) {
-                (None, Some(_)) => wrong.push(format!(
-                    "`{name}` {verb} `{dep}`, which is a `finally` step"
-                )),
-                (Some(_), None) => wrong.push(format!(
-                    "`{name}` is a `finally` step and cannot wait for main step `{dep}`"
-                )),
-                (Some(FinallyOn::Always), Some(FinallyOn::Failure)) => wrong.push(format!(
-                    "`{name}` (`on = \"always\"`) cannot wait for `{dep}` (`on = \"failure\"`)"
-                )),
-                _ => {}
             }
         }
     }
@@ -1943,5 +2042,104 @@ mod tests {
         assert!(!steps.all().contains_key("test-x64-full-mac"));
         assert!(steps.all().contains_key("test-x64-fast-mac"));
         assert!(steps.all().contains_key("test-arm64-full-linux"));
+    }
+
+    #[test]
+    fn step_groups_expand_validate_cycles_and_enforce_phase_rules() {
+        // Invalid group names, unknown members, unknown `@group` refs refused together.
+        let bad = Steps::from_description(Description {
+            groups: BTreeMap::from([
+                ("Bad".to_owned(), vec!["ok".to_owned()]),
+                (
+                    "broken".to_owned(),
+                    vec!["missing".to_owned(), "@nope".to_owned()],
+                ),
+            ]),
+            steps: BTreeMap::from([("ok".to_owned(), step(&["true"], &["**"], &["@ghost"], &[]))]),
+            ..Description::default()
+        })
+        .expect_err("must refuse bad step groups");
+        assert!(
+            bad.iter()
+                .any(|m| m.contains("`Bad` is not a name for a step group"))
+        );
+        assert!(
+            bad.iter()
+                .any(|m| m.contains("`@broken` includes `missing`"))
+        );
+        assert!(bad.iter().any(|m| m.contains("`@broken` includes `@nope`")));
+        assert!(bad.iter().any(|m| m.contains("`ok` needs `@ghost`")));
+
+        // Group cycles are refused cleanly.
+        let cyclic = Steps::from_description(Description {
+            groups: BTreeMap::from([
+                ("a".to_owned(), vec!["@b".to_owned()]),
+                ("b".to_owned(), vec!["@a".to_owned()]),
+            ]),
+            steps: BTreeMap::from([("ok".to_owned(), step(&["true"], &["**"], &[], &[]))]),
+            ..Description::default()
+        })
+        .expect_err("must refuse group cycle");
+        assert_eq!(
+            cyclic,
+            vec!["`a` includes `b` includes `a`: a step group includes itself"]
+        );
+
+        // Cross-phase reference through `@group` is refused.
+        let cross = Steps::from_description(Description {
+            groups: BTreeMap::from([("teardown".to_owned(), vec!["stop".to_owned()])]),
+            steps: BTreeMap::from([(
+                "app".to_owned(),
+                step(&["true"], &["**"], &[], &["@teardown"]),
+            )]),
+            finally: BTreeMap::from([(
+                "stop".to_owned(),
+                FinallyStep {
+                    run: vec!["true".to_owned()],
+                    files: vec!["**".to_owned()],
+                    ..FinallyStep::default()
+                },
+            )]),
+            ..Description::default()
+        })
+        .expect_err("must refuse cross-phase via group");
+        assert!(
+            cross
+                .iter()
+                .any(|m| m.contains("`app` comes after `stop`, which is a `finally` step"))
+        );
+
+        // Valid nested groups + matrix template expansion + `@group` in `needs`/`after`.
+        let mut mat = step(&["echo {{m}}"], &["**"], &[], &[]);
+        mat.matrix.axes = BTreeMap::from([(
+            "m".to_owned(),
+            MatrixAxis::Values(vec!["a".to_owned(), "b".to_owned()]),
+        )]);
+        let steps = Steps::from_description(Description {
+            groups: BTreeMap::from([
+                (
+                    "quick".to_owned(),
+                    vec!["fmt".to_owned(), "lint".to_owned()],
+                ),
+                ("ci".to_owned(), vec!["@quick".to_owned(), "mat".to_owned()]),
+                ("empty".to_owned(), vec![]),
+            ]),
+            steps: BTreeMap::from([
+                ("fmt".to_owned(), step(&["true"], &["**"], &[], &[])),
+                ("lint".to_owned(), step(&["true"], &["**"], &[], &[])),
+                ("mat".to_owned(), mat),
+                (
+                    "pack".to_owned(),
+                    step(&["true"], &["**"], &["@ci"], &["@quick"]),
+                ),
+            ]),
+            ..Description::default()
+        })
+        .expect("sound");
+        assert_eq!(steps.groups()["quick"], ["fmt", "lint"]);
+        assert_eq!(steps.groups()["ci"], ["fmt", "lint", "mat-a", "mat-b"]);
+        assert!(steps.groups()["empty"].is_empty());
+        assert_eq!(steps.all()["pack"].needs, ["fmt", "lint", "mat-a", "mat-b"]);
+        assert_eq!(steps.all()["pack"].after, ["fmt", "lint"]);
     }
 }
