@@ -89,7 +89,7 @@ impl Steps {
                 StepMeta {
                     dir: step.dir.clone(),
                     env: step.env.clone(),
-                    retries: step.retries,
+                    retries: step.retries.unwrap_or(0),
                 },
             );
         }
@@ -177,7 +177,8 @@ impl Steps {
 /// limit and/or retry cap otherwise.
 fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDefinition {
     let work_step = work(step);
-    if timeout.is_none() && step.retries == 0 {
+    let retries = step.retries.unwrap_or(0);
+    if timeout.is_none() && retries == 0 {
         return MachineDefinition {
             name: name.to_owned(),
             parameters: Vec::new(),
@@ -208,7 +209,7 @@ fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDe
         place: Place::default(),
     };
 
-    let (ends, cap, arms) = if step.retries > 0 {
+    let (ends, cap, arms) = if retries > 0 {
         let exhausted_type = TypeExpression::Outcome {
             head: Head::Fail,
             fields: Some(vec![TypeField::Literal(Literal::Word(
@@ -246,7 +247,7 @@ fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDe
         };
         (
             TypeExpression::Union(vec![ok_type, exhausted_type]),
-            Some(Cap::Number(u64::from(step.retries) + 1)),
+            Some(Cap::Number(u64::from(retries) + 1)),
             vec![ok_arm, exhausted_arm, retry_arm],
         )
     } else {
@@ -533,7 +534,7 @@ mod tests {
                 run: vec!["true".to_owned()],
                 needs: needs.into_iter().map(str::to_owned).collect(),
                 timeout: timeout.map(str::to_owned),
-                retries,
+                retries: Some(retries),
                 ..Step::default()
             };
             (name.to_owned(), step)

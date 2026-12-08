@@ -344,6 +344,57 @@ fn cli_supports_step_and_run_controls() {
     let out = String::from_utf8_lossy(&ff.stdout);
     assert!(out.contains("boom  failed"), "{out}");
     assert!(out.contains("slow  blocked"), "{out}");
+
+    // `[defaults]` provides shared dir, env, timeout, and retries, with per-step overrides.
+    write(
+        &folder,
+        &[
+            ("app/in-app.txt", "yes\n"),
+            ("in-root.txt", "yes\n"),
+            (
+                "defaults.toml",
+                "[defaults]\n\
+                 dir = \"app\"\n\
+                 env = { A = \"def-a\", B = \"def-b\" }\n\
+                 timeout = \"5s\"\n\
+                 retries = 1\n\
+                 \n\
+                 [step.inherited]\n\
+                 run = \"test -f in-app.txt && echo $A:$B && exit 3\"\n\
+                 files = [\"**\"]\n\
+                 \n\
+                 [step.overridden]\n\
+                 run = \"test -f in-root.txt && echo $A:$B && exit 4\"\n\
+                 dir = \".\"\n\
+                 env = { B = \"step-b\" }\n\
+                 retries = 0\n\
+                 files = [\"**\"]\n",
+            ),
+        ],
+    );
+    let def_run = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "defaults.toml",
+            "--everything",
+            "--results",
+            "def-results.json",
+        ],
+    );
+    assert_eq!(def_run.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&def_run.stdout);
+    assert!(out.contains("def-a:def-b"), "{out}");
+    assert!(out.contains("def-a:step-b"), "{out}");
+    let report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("def-results.json")).expect("results written"),
+    )
+    .expect("valid report");
+    assert_eq!(report.steps["inherited"].attempts, 2);
+    assert_eq!(report.steps["inherited"].exit_status, Some(3));
+    assert_eq!(report.steps["overridden"].attempts, 1);
+    assert_eq!(report.steps["overridden"].exit_status, Some(4));
 }
 
 /// CLI end-to-end check for `cimple plan`, `--only` step subsetting (without
