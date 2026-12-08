@@ -33,8 +33,8 @@ pub enum Selection {
 
 /// Planned status, selection reasons, and minimal wait edges for one step in a [`Plan`].
 ///
-/// Empty lists (`files`, `pulled_by`, `waits_for`), empty `meta`, and
-/// `wave: None` are omitted when serialized to JSON.
+/// Empty lists (`files`, `guard_files`, `pulled_by`, `waits_for`), empty `meta`,
+/// `guarded: false`, and `wave: None` are omitted when serialized to JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepPlan {
     /// Whether this step is scheduled to run.
@@ -42,6 +42,12 @@ pub struct StepPlan {
     /// Changed files that directly matched this step's `files` rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Changed files that directly matched this step's `guard.files` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_files: Vec<String>,
+    /// Whether this step's runtime `guard` will execute before its command.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub guarded: bool,
     /// Needed steps that directly pulled this step in via hard `needs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulled_by: Vec<String>,
@@ -60,6 +66,10 @@ pub struct StepPlan {
     /// `[defaults.meta]` and `[step.<name>.meta]`, with matrix parameters substituted).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Complete execution plan for a description and change, serializable as JSON.
@@ -246,16 +256,25 @@ impl Steps {
                 let finally_on = self.finally_on(key);
                 let meta = self.all()[key].meta.clone();
                 let plan = if let Some((wave, waits_for)) = by_step.remove(key) {
-                    let (files, pulled_by) = match matched.get(key) {
+                    let (files, guard_files, pulled_by, guarded) = match matched.get(key) {
                         Some(need) => (
                             need.files.iter().map(|&f| f.to_owned()).collect(),
+                            need.guard_files.iter().map(|&f| f.to_owned()).collect(),
                             need.steps.iter().map(|&s| s.to_owned()).collect(),
+                            need.guarded,
                         ),
-                        None => (Vec::new(), Vec::new()),
+                        None => (
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            self.has_unconditional_guard(key),
+                        ),
                     };
                     StepPlan {
                         needed: true,
                         files,
+                        guard_files,
+                        guarded,
                         pulled_by,
                         waits_for,
                         wave: Some(wave),
@@ -266,6 +285,8 @@ impl Steps {
                     StepPlan {
                         needed: false,
                         files: Vec::new(),
+                        guard_files: Vec::new(),
+                        guarded: false,
                         pulled_by: Vec::new(),
                         waits_for: Vec::new(),
                         wave: None,

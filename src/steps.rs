@@ -181,6 +181,98 @@ impl<'de> Deserialize<'de> for Matrix {
     }
 }
 
+/// Runtime guard evaluated before a step's command executes.
+///
+/// When the guard command matches [`skip_on`](Self::skip_on), the step is
+/// skipped cleanly (`End::Skipped` / `StepStatus::Skipped`) without running
+/// its main command, and downstream steps that `need` it cascade-skip while
+/// the overall run still passes. Any non-matching non-zero exit code or guard
+/// timeout fails the step (or becomes `allowed-failure` when the step sets
+/// `allow_failure = true`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Guard {
+    /// Shell command(s) for the guard, run in one `/bin/sh`. Mutually exclusive
+    /// with `exec`.
+    #[serde(default, deserialize_with = "several")]
+    pub run: Vec<String>,
+    /// Program and arguments for the guard, run with no shell. Mutually
+    /// exclusive with `run`.
+    #[serde(default)]
+    pub exec: Vec<String>,
+    /// Optional guarded file triggers. When non-empty, changes matching only
+    /// these patterns (and neither `step.files` nor a hard `needs` pull) run
+    /// the guard to decide; when empty, the guard runs whenever the step is
+    /// selected.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Optional time limit for the guard command itself (e.g. `"30s"`).
+    #[serde(default)]
+    pub timeout: Option<String>,
+    /// Rules controlling when the guard skips the step:
+    /// - `"exit:<n>"` (positive exit status `n >= 1`)
+    /// - `"exit:1+"` (any non-zero exit status)
+    /// - `"output:<text>"` (exact stdout on exit `0`, trailing newline stripped)
+    ///
+    /// When empty, defaults to `["exit:1"]`. When only `output:...` rules are
+    /// specified, non-zero exit statuses fail the step instead of skipping.
+    #[serde(default)]
+    pub skip_on: Vec<String>,
+}
+
+/// Validated, deduplicated `skip_on` match rules for a [`Guard`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SkipOn {
+    /// Skip on any non-zero exit status (`exit:1+`).
+    pub(crate) exit_any_nonzero: bool,
+    /// Specific positive exit statuses that trigger a skip (`exit:<n>`).
+    pub(crate) exit_codes: BTreeSet<i64>,
+    /// Exact stdout values on exit 0 (trailing newline stripped) that trigger a skip.
+    pub(crate) outputs: Vec<String>,
+}
+
+/// Parses a `guard.skip_on` list into deduplicated [`SkipOn`] rules.
+fn parse_skip_on(owner: &str, raw: &[String], wrong: &mut Vec<String>) -> SkipOn {
+    if raw.is_empty() {
+        return SkipOn {
+            exit_any_nonzero: false,
+            exit_codes: BTreeSet::from([1]),
+            outputs: Vec::new(),
+        };
+    }
+    let mut skip = SkipOn::default();
+    let mut seen_outputs = BTreeSet::new();
+    for entry in raw {
+        if entry == "exit:1+" {
+            skip.exit_any_nonzero = true;
+        } else if let Some(code_str) = entry.strip_prefix("exit:") {
+            match code_str.parse::<i64>() {
+                Ok(code) if code >= 1 => {
+                    skip.exit_codes.insert(code);
+                }
+                Ok(0) => wrong.push(format!(
+                    "`{owner}` guard `skip_on` entry `exit:0` is invalid: exit 0 runs unless \
+                     matched by `output:<text>`"
+                )),
+                _ => wrong.push(format!(
+                    "`{owner}` guard `skip_on` entry `{entry}` is invalid: expected `exit:<n>` \
+                     (with n >= 1), `exit:1+`, or `output:<text>`"
+                )),
+            }
+        } else if let Some(text) = entry.strip_prefix("output:") {
+            if seen_outputs.insert(text.to_owned()) {
+                skip.outputs.push(text.to_owned());
+            }
+        } else {
+            wrong.push(format!(
+                "`{owner}` guard `skip_on` entry `{entry}` is invalid: expected `exit:<n>` (with \
+                 n >= 1), `exit:1+`, or `output:<text>`"
+            ));
+        }
+    }
+    skip
+}
+
 /// One step of a description, before validation by [`Steps::from_description`],
 /// [`Steps::new`], or [`Steps::with_files`].
 ///
@@ -272,6 +364,9 @@ pub struct Step {
     /// [`Report`](crate::Report) JSON.
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
+    /// Optional runtime [`Guard`] evaluated before this step's command runs.
+    #[serde(default)]
+    pub guard: Option<Guard>,
 }
 
 /// Shared default settings inherited by every [`Step`] that leaves the
@@ -359,6 +454,9 @@ pub struct FinallyStep {
     /// [`Report`](crate::Report) JSON.
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
+    /// Optional runtime [`Guard`] evaluated before this step's command runs.
+    #[serde(default)]
+    pub guard: Option<Guard>,
 }
 
 impl FinallyStep {
@@ -379,6 +477,7 @@ impl FinallyStep {
                 matrix: self.matrix,
                 allow_failure: self.allow_failure,
                 meta: self.meta,
+                guard: self.guard,
             },
         )
     }
@@ -405,9 +504,13 @@ pub struct Description {
 pub struct Need<'a> {
     /// Changed files that directly matched the step's `files` rules, in input order.
     pub files: Vec<&'a str>,
+    /// Changed files that directly matched the step's `guard.files` rules, in input order.
+    pub guard_files: Vec<&'a str>,
     /// Needed steps that directly pulled this step in through hard `needs`,
     /// sorted by step name.
     pub steps: Vec<&'a str>,
+    /// Whether this step's runtime `guard` will execute before its command.
+    pub guarded: bool,
 }
 
 /// Reads one text, or a list of texts.
@@ -575,7 +678,10 @@ pub struct Steps {
     template_specs: BTreeMap<String, TemplateSpec>,
     bindings: BTreeMap<String, InstanceBinding>,
     rules: BTreeMap<String, Vec<Rule>>,
+    guard_rules: BTreeMap<String, Vec<Rule>>,
     timeouts: BTreeMap<String, Duration>,
+    guard_timeouts: BTreeMap<String, Duration>,
+    guard_skips: BTreeMap<String, SkipOn>,
     waits: Waits,
 }
 
@@ -959,6 +1065,8 @@ impl Steps {
         let waits = order::waits(&combined).map_err(|loops| vec![loops])?;
 
         let mut timeouts = BTreeMap::new();
+        let mut guard_timeouts = BTreeMap::new();
+        let mut guard_skips = BTreeMap::new();
         for (name, step) in &mut expanded {
             if step.dir.is_none() {
                 step.dir = defaults.dir.clone();
@@ -984,11 +1092,35 @@ impl Steps {
             {
                 timeouts.insert(name.clone(), duration);
             }
+            if let Some(guard) = &step.guard {
+                if let Some(raw) = &guard.timeout
+                    && let Some(duration) = parse_duration(raw)
+                {
+                    guard_timeouts.insert(name.clone(), duration);
+                }
+                let mut unused = Vec::new();
+                guard_skips.insert(
+                    name.clone(),
+                    parse_skip_on(name, &guard.skip_on, &mut unused),
+                );
+            }
         }
 
         let rules = expanded
             .iter()
             .map(|(name, step)| (name.clone(), compile_entries(&step.files, &compiled_groups)))
+            .collect();
+        let guard_rules = expanded
+            .iter()
+            .filter_map(|(name, step)| {
+                let guard = step.guard.as_ref()?;
+                (!guard.files.is_empty()).then(|| {
+                    (
+                        name.clone(),
+                        compile_entries(&guard.files, &compiled_groups),
+                    )
+                })
+            })
             .collect();
         Ok(Steps {
             steps: expanded,
@@ -1000,7 +1132,10 @@ impl Steps {
             template_specs,
             bindings,
             rules,
+            guard_rules,
             timeouts,
+            guard_timeouts,
+            guard_skips,
             waits,
         })
     }
@@ -1053,6 +1188,24 @@ impl Steps {
         self.timeouts.get(name).copied()
     }
 
+    /// Parsed timeout duration for a step's guard, if set.
+    pub(crate) fn guard_timeout(&self, name: &str) -> Option<Duration> {
+        self.guard_timeouts.get(name).copied()
+    }
+
+    /// Validated `skip_on` rules for a step's guard, if guarded.
+    pub(crate) fn guard_skip(&self, name: &str) -> Option<&SkipOn> {
+        self.guard_skips.get(name)
+    }
+
+    /// Whether `name` declares an unconditional guard (a `guard` with empty `guard.files`).
+    pub(crate) fn has_unconditional_guard(&self, name: &str) -> bool {
+        self.steps
+            .get(name)
+            .and_then(|step| step.guard.as_ref())
+            .is_some_and(|guard| guard.files.is_empty())
+    }
+
     /// Every step that each step waits for: those it needs or comes after,
     /// and those they wait for.
     pub(crate) fn waits(&self) -> &Waits {
@@ -1084,8 +1237,22 @@ impl Steps {
                 matched.insert(name.as_str(), files);
             }
         }
+        let mut guard_matched: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+        for (name, rules) in &self.guard_rules {
+            let files: Vec<&'a str> = paths
+                .iter()
+                .filter_map(|(file, chars)| matcher.matches_rules(rules, chars).then_some(*file))
+                .collect();
+            if !files.is_empty() {
+                guard_matched.insert(name.as_str(), files);
+            }
+        }
 
-        let mut selected: BTreeSet<&'a str> = matched.keys().copied().collect();
+        let mut selected: BTreeSet<&'a str> = matched
+            .keys()
+            .chain(guard_matched.keys())
+            .copied()
+            .collect();
         let mut queue: Vec<&'a str> = selected.iter().copied().collect();
         let mut pulled_by: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
         while let Some(step) = queue.pop() {
@@ -1107,11 +1274,22 @@ impl Steps {
             .into_iter()
             .map(|name| {
                 let files = matched.remove(name).unwrap_or_default();
-                let steps = pulled_by
+                let guard_files = guard_matched.remove(name).unwrap_or_default();
+                let steps: Vec<&'a str> = pulled_by
                     .remove(name)
                     .map(|set| set.into_iter().collect())
                     .unwrap_or_default();
-                (name, Need { files, steps })
+                let guarded = self.has_unconditional_guard(name)
+                    || (!guard_files.is_empty() && files.is_empty() && steps.is_empty());
+                (
+                    name,
+                    Need {
+                        files,
+                        guard_files,
+                        steps,
+                        guarded,
+                    },
+                )
             })
             .collect()
     }
@@ -1329,6 +1507,10 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
 
     // Check every `{{param}}` placeholder used in template fields against known parameters.
     let mut bad_params: BTreeSet<&str> = BTreeSet::new();
+    let guard_texts = step
+        .guard
+        .iter()
+        .flat_map(|g| g.run.iter().chain(&g.exec).chain(&g.files));
     for text in step
         .run
         .iter()
@@ -1339,6 +1521,7 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         .chain(step.dir.iter())
         .chain(step.env.values())
         .chain(step.meta.values())
+        .chain(guard_texts)
     {
         for seg in parse_template(text) {
             if let Segment::Param(p) = seg
@@ -1426,6 +1609,13 @@ fn instantiate_step(template: &Step, args: &BTreeMap<String, String>) -> Step {
             .iter()
             .map(|(k, v)| (k.clone(), sub(v)))
             .collect(),
+        guard: template.guard.as_ref().map(|g| Guard {
+            run: g.run.iter().map(sub).collect(),
+            exec: g.exec.iter().map(sub).collect(),
+            files: g.files.iter().map(sub).collect(),
+            timeout: g.timeout.clone(),
+            skip_on: g.skip_on.clone(),
+        }),
     }
 }
 
@@ -1608,6 +1798,42 @@ fn refused_concrete(
     for pattern in &step.files {
         check_file_entry(name, pattern, files, &mut wrong);
     }
+    if let Some(guard) = &step.guard {
+        match (guard.run.is_empty(), guard.exec.is_empty()) {
+            (true, true) => {
+                wrong.push(format!(
+                    "`{name}` guard has no command: give `run` or `exec`"
+                ));
+            }
+            (false, false) => {
+                wrong.push(format!(
+                    "`{name}` guard gives both `run` and `exec`: give one only"
+                ));
+            }
+            (false, true) => {
+                if guard.run.iter().any(|command| command.trim().is_empty()) {
+                    wrong.push(format!("`{name}` guard has an empty command"));
+                }
+            }
+            (true, false) => {
+                if guard.exec[0].trim().is_empty() {
+                    wrong.push(format!("`{name}` guard has an empty program in `exec`"));
+                }
+            }
+        }
+        if let Some(raw) = &guard.timeout
+            && parse_duration(raw).is_none()
+        {
+            wrong.push(format!(
+                "`{name}` guard has `timeout = \"{raw}\"`: expected a positive duration such as \
+                 `30s`, `10m`, or `1h30m`"
+            ));
+        }
+        for pattern in &guard.files {
+            check_file_entry(&format!("{name}.guard"), pattern, files, &mut wrong);
+        }
+        let _ = parse_skip_on(name, &guard.skip_on, &mut wrong);
+    }
     for (verb, list) in [("needs", &step.needs), ("comes after", &step.after)] {
         for dep in list {
             if let Some(group) = dep.strip_prefix('@') {
@@ -1632,8 +1858,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Defaults, Description, FinallyOn, FinallyStep, KEPT, Matrix, MatrixAxis, Need, Step, Steps,
-        WHOLE, parse_duration,
+        Defaults, Description, FinallyOn, FinallyStep, Guard, KEPT, Matrix, MatrixAxis, Need, Step,
+        Steps, WHOLE, parse_duration,
     };
 
     fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
@@ -1827,14 +2053,18 @@ mod tests {
                     "build",
                     Need {
                         files: vec![],
+                        guard_files: vec![],
                         steps: vec!["e2e"],
+                        guarded: false,
                     },
                 ),
                 (
                     "e2e",
                     Need {
                         files: vec!["e2e/flow.txt"],
+                        guard_files: vec![],
                         steps: vec![],
+                        guarded: false,
                     },
                 ),
             ])
@@ -2526,5 +2756,115 @@ mod tests {
             steps.templates()["run-os"],
             ["run-os-linux-fast", "run-os-linux-gpu", "run-os-mac-fast"]
         );
+    }
+
+    #[test]
+    fn guard_validates_skip_on_files_matrix_and_selection() {
+        // Validation errors on guard commands, timeout, files, skip_on, and matrix placeholders.
+        let mut no_cmd = step(&["true"], &["**"], &[], &[]);
+        no_cmd.guard = Some(Guard {
+            timeout: Some("0s".to_owned()),
+            files: vec!["/abs".to_owned(), "@ghost".to_owned()],
+            skip_on: vec!["exit:0".to_owned(), "exit:-1".to_owned(), "bad".to_owned()],
+            ..Guard::default()
+        });
+        let mut both_cmd = step(&["true"], &["**"], &[], &[]);
+        both_cmd.guard = Some(Guard {
+            run: vec!["true".to_owned()],
+            exec: vec!["true".to_owned()],
+            ..Guard::default()
+        });
+        let mut bad_mat = step(&["echo {{x}}"], &["**"], &[], &[]);
+        bad_mat.matrix.axes =
+            BTreeMap::from([("x".to_owned(), MatrixAxis::Values(vec!["a".to_owned()]))]);
+        bad_mat.guard = Some(Guard {
+            run: vec!["check {{unknown}}".to_owned()],
+            ..Guard::default()
+        });
+
+        let err = Steps::new(BTreeMap::from([
+            ("no-cmd".to_owned(), no_cmd),
+            ("both".to_owned(), both_cmd),
+            ("mat".to_owned(), bad_mat),
+        ]))
+        .expect_err("must refuse invalid guards");
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`no-cmd` guard has no command"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`no-cmd` guard has `timeout"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`no-cmd.guard` reads `/abs`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`no-cmd.guard` reads `@ghost`"))
+        );
+        assert!(err.iter().any(|m| m.contains("entry `exit:0` is invalid")));
+        assert!(err.iter().any(|m| m.contains("entry `exit:-1` is invalid")));
+        assert!(err.iter().any(|m| m.contains("entry `bad` is invalid")));
+        assert!(err.iter().any(|m| m.contains("`both` guard gives both")));
+        assert!(err.iter().any(|m| m.contains("`{{unknown}}`")));
+
+        // Selection semantics for `guard.files` vs unconditional `guard`:
+        let mut guarded_files = step(&["run-v"], &["vision/**"], &[], &[]);
+        guarded_files.guard = Some(Guard {
+            run: vec!["dep-check vision".to_owned()],
+            files: vec!["deps.lock".to_owned()],
+            ..Guard::default()
+        });
+        let downstream = step(&["run-e2e"], &["e2e/**"], &["vision"], &[]);
+        let mut precond = step(&["run-gpu"], &["gpu/**"], &[], &[]);
+        precond.guard = Some(Guard {
+            exec: vec!["test".to_owned(), "-e".to_owned(), "/dev/accel".to_owned()],
+            ..Guard::default()
+        });
+        let steps = Steps::new(BTreeMap::from([
+            ("vision".to_owned(), guarded_files),
+            ("e2e".to_owned(), downstream),
+            ("gpu".to_owned(), precond),
+        ]))
+        .expect("sound");
+
+        // 1. Only `deps.lock` changed -> `vision` is selected and guarded.
+        let lock_only = vec!["deps.lock".to_owned()];
+        let needed = steps.needed(&lock_only);
+        assert!(needed["vision"].guarded);
+        assert_eq!(needed["vision"].guard_files, ["deps.lock"]);
+        assert!(needed["vision"].files.is_empty());
+
+        // 2. Both `vision/a.txt` and `deps.lock` changed -> `vision` runs unguarded.
+        let both = vec!["vision/a.txt".to_owned(), "deps.lock".to_owned()];
+        let needed = steps.needed(&both);
+        assert!(!needed["vision"].guarded);
+        assert_eq!(needed["vision"].files, ["vision/a.txt"]);
+
+        // 3. `e2e/t.txt` + `deps.lock` -> `e2e` pulls `vision` unconditionally (unguarded).
+        let pulled = vec!["e2e/t.txt".to_owned(), "deps.lock".to_owned()];
+        let needed = steps.needed(&pulled);
+        assert!(!needed["vision"].guarded);
+        assert_eq!(needed["vision"].steps, ["e2e"]);
+
+        // 4. `gpu/a.txt` -> unconditional guard always runs (`guarded: true`).
+        let gpu_only = vec!["gpu/a.txt".to_owned()];
+        let needed = steps.needed(&gpu_only);
+        assert!(needed["gpu"].guarded);
+        assert!(needed["gpu"].guard_files.is_empty());
+
+        // 5. `--everything` bypasses `guard.files` guards, but keeps unconditional guards.
+        let plan = steps
+            .plan(
+                crate::Selection::Everything {
+                    reason: "`everything` is set".to_owned(),
+                },
+                std::iter::empty(),
+            )
+            .expect("planned");
+        assert!(!plan.steps["vision"].guarded);
+        assert!(plan.steps["gpu"].guarded);
     }
 }

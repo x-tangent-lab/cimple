@@ -1671,6 +1671,113 @@ fn cli_supports_coupled_matrix_rows() {
     assert!(!out.contains("suite-mac-gpu"), "{out}");
 }
 
+/// CLI end-to-end test for `[step.<name>.guard]` with guarded `files`,
+/// `skip_on = ["output:false", "exit:1"]`, cascade skip through `needs`,
+/// guard bypass when `step.files` changes, `plan`, and `--results`.
+#[test]
+fn cli_supports_runtime_guards() {
+    let folder = repository("runtime-guard");
+    write(
+        &folder,
+        &[
+            (
+                "cimple.toml",
+                "[step.build-mod]\n\
+                 run = \"echo built-mod\"\n\
+                 files = [\"mod/**\"]\n\
+                 [step.build-mod.guard]\n\
+                 files = [\"deps.lock\"]\n\
+                 run = \"cat flag.txt\"\n\
+                 skip_on = [\"output:false\"]\n\
+                 \n\
+                 [step.pack-mod]\n\
+                 run = \"echo packed-mod\"\n\
+                 files = [\"pack/**\"]\n\
+                 needs = [\"build-mod\"]\n\
+                 \n\
+                 [step.always-guarded]\n\
+                 run = \"echo ran-precond\"\n\
+                 files = [\"deps.lock\"]\n\
+                 [step.always-guarded.guard]\n\
+                 run = \"exit 1\"\n\
+                 \n\
+                 [step.after-precond]\n\
+                 run = \"echo ran-after\"\n\
+                 files = [\"deps.lock\"]\n\
+                 needs = [\"always-guarded\"]\n",
+            ),
+            ("mod/a.txt", "v1\n"),
+            ("pack/p.txt", "v1\n"),
+            ("deps.lock", "v1\n"),
+            ("flag.txt", "false\n"),
+        ],
+    );
+    commit(&folder);
+
+    // 1. Only `deps.lock` changed: `build-mod` is guarded (output "false" skips),
+    //    `always-guarded` skips (default exit:1) and cascades to `after-precond`.
+    write(&folder, &[("deps.lock", "v2\n")]);
+    let planned = cimple(&folder, &["plan", "-c", "cimple.toml", "--base", "main"]);
+    assert_eq!(planned.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&planned.stdout).expect("valid plan JSON");
+    assert!(plan.steps["build-mod"].needed);
+    assert!(plan.steps["build-mod"].guarded);
+    assert_eq!(plan.steps["build-mod"].guard_files, ["deps.lock"]);
+    assert!(!plan.steps["pack-mod"].needed);
+    assert!(plan.steps["always-guarded"].guarded);
+
+    let results_path = folder.join("report.json");
+    let ran = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--results",
+            results_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        out.contains("==> build-mod is guarded by deps.lock"),
+        "{out}"
+    );
+    assert!(!out.contains("built-mod"), "{out}");
+    assert!(!out.contains("ran-precond"), "{out}");
+    assert!(!out.contains("ran-after"), "{out}");
+    let report: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(&results_path).expect("report"))
+            .expect("valid report JSON");
+    assert!(report.passed);
+    assert_eq!(
+        report.steps["build-mod"].status,
+        cimple::StepStatus::Skipped
+    );
+    assert_eq!(
+        report.steps["always-guarded"].status,
+        cimple::StepStatus::Skipped
+    );
+    assert_eq!(
+        report.steps["after-precond"].status,
+        cimple::StepStatus::Skipped
+    );
+    assert_eq!(
+        report.steps["pack-mod"].status,
+        cimple::StepStatus::NotNeeded
+    );
+
+    // 2. Also edit `mod/a.txt` (matches `step.files`): `build-mod` bypasses its
+    //    `guard.files` check and runs directly even though `flag.txt` is "false".
+    write(&folder, &[("mod/a.txt", "v2\n")]);
+    let ran_direct = cimple(&folder, &["run", "-c", "cimple.toml", "--base", "main"]);
+    assert_eq!(ran_direct.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&ran_direct.stdout);
+    assert!(out.contains("built-mod"), "{out}");
+}
+
 /// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the
 /// child process tree of running steps without leaving orphans.
 #[cfg(unix)]

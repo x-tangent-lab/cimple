@@ -6,13 +6,33 @@ use std::time::Duration;
 
 use machine::syntax::{
     Argument, Arm, Body, Cap, Definition, Ending, Field, Head, Imported, Limit, Literal,
-    MachineDefinition, Module, ModulePath, Parameter, Pattern, Place, StateDefinition, States,
-    Step as MachineStep, Target, Term, TypeBody, TypeDefinition, TypeExpression, TypeField, Use,
+    MachineDefinition, Module, ModulePath, Parameter, Pattern, PatternField, Place,
+    StateDefinition, States, Step as MachineStep, Target, Term, TypeBody, TypeDefinition,
+    TypeExpression, TypeField, TypeParameter, Use,
 };
 use machine::{Diagnostic, Does, Flat, Program};
 
 use crate::order::{self, Scheduled};
-use crate::steps::{FinallyOn, Segment, Step, Steps, TemplateSpec, WHOLE, parse_template};
+use crate::plan::Plan;
+use crate::steps::{
+    FinallyOn, Guard, Segment, SkipOn, Step, Steps, TemplateSpec, WHOLE, parse_template,
+};
+
+/// Role of a `Does::Work` state inside a compiled [`Made`] flat machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkRole {
+    /// The step's main command (`run` or `exec`).
+    Step,
+    /// The step's runtime guard (`guard.run` or `guard.exec`).
+    Guard,
+}
+
+/// Ownership and role of one `Does::Work` state in `Made::flat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StateWork {
+    pub(crate) step: String,
+    pub(crate) role: WorkRole,
+}
 
 /// Per-step execution metadata carried alongside the compiled flat machine.
 #[derive(Debug, Clone)]
@@ -21,12 +41,14 @@ pub(crate) struct StepMeta {
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) retries: u32,
     pub(crate) allow_failure: bool,
+    pub(crate) guard_skip: Option<SkipOn>,
 }
 
 /// A compiled `machine` representing the needed steps and their DAG order.
 ///
-/// Built by [`Steps::machine`] or [`Steps::machine_with`], and executed via
-/// [`Made::run`], [`Made::run_with`], or [`Made::run_report`].
+/// Built by [`Steps::machine`], [`Steps::machine_with`], or
+/// [`Steps::machine_for_plan`], and executed via [`Made::run`],
+/// [`Made::run_with`], or [`Made::run_report`].
 #[derive(Debug, Clone)]
 pub struct Made {
     /// Canonical `.machine` source text formatted by `machine::format_module`.
@@ -34,10 +56,13 @@ pub struct Made {
     /// Names of the steps included in this machine, sorted alphabetically.
     pub steps: Vec<String>,
     pub(crate) flat: Flat,
-    pub(crate) state_steps: BTreeMap<String, String>,
+    pub(crate) state_work: BTreeMap<String, StateWork>,
     pub(crate) step_meta: BTreeMap<String, StepMeta>,
     pub(crate) main_steps: BTreeSet<String>,
     pub(crate) failure_only: BTreeSet<String>,
+    pub(crate) main_order: Vec<String>,
+    pub(crate) finally_order: Vec<String>,
+    pub(crate) deps: BTreeMap<String, Vec<String>>,
 }
 
 impl Steps {
@@ -77,6 +102,48 @@ impl Steps {
         fail_fast: bool,
     ) -> Result<Option<Made>, Vec<String>> {
         let needed_raw: BTreeSet<&str> = needed.into_iter().collect();
+        let active_guards: BTreeSet<&str> = needed_raw
+            .iter()
+            .copied()
+            .filter(|name| {
+                self.all()
+                    .get(*name)
+                    .is_some_and(|step| step.guard.is_some())
+            })
+            .collect();
+        self.compile_machine(needed_raw, &active_guards, fail_fast)
+    }
+
+    /// Compiles the scheduled steps from a [`Plan`] into a [`Made`] machine,
+    /// activating runtime `guard` states only for steps where
+    /// [`StepPlan::guarded`](crate::StepPlan::guarded) is `true`.
+    ///
+    /// Returns `Ok(None)` when `plan.order` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `plan` names an unknown step or if `machine`
+    /// rejects the generated module.
+    pub fn machine_for_plan(
+        &self,
+        plan: &Plan,
+        fail_fast: bool,
+    ) -> Result<Option<Made>, Vec<String>> {
+        let needed_raw: BTreeSet<&str> = plan.order.iter().map(String::as_str).collect();
+        let active_guards: BTreeSet<&str> = needed_raw
+            .iter()
+            .copied()
+            .filter(|name| plan.steps.get(*name).is_some_and(|step| step.guarded))
+            .collect();
+        self.compile_machine(needed_raw, &active_guards, fail_fast)
+    }
+
+    fn compile_machine(
+        &self,
+        needed_raw: BTreeSet<&str>,
+        active_guards: &BTreeSet<&str>,
+        fail_fast: bool,
+    ) -> Result<Option<Made>, Vec<String>> {
         if needed_raw.is_empty() {
             return Ok(None);
         }
@@ -118,6 +185,7 @@ impl Steps {
         let mut by_template: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for &name in &needed {
             let step = &self.all()[name];
+            let guard_active = active_guards.contains(name) && step.guard.is_some();
             step_meta.insert(
                 name.to_owned(),
                 StepMeta {
@@ -125,9 +193,11 @@ impl Steps {
                     env: step.env.clone(),
                     retries: step.retries.unwrap_or(0),
                     allow_failure: step.allow_failure,
+                    guard_skip: guard_active
+                        .then(|| self.guard_skip(name).expect("validated").clone()),
                 },
             );
-            if let Some(binding) = self.binding(name) {
+            if !guard_active && let Some(binding) = self.binding(name) {
                 by_template
                     .entry(binding.template.as_str())
                     .or_default()
@@ -138,8 +208,7 @@ impl Steps {
         // Decide which matrix templates compile to one shared parameterized
         // machine definition (`template(PARAM, ...) = ...` or nominal record
         // `template(ROW: TemplateRow) = ...`) vs concrete per-instance
-        // definitions (only when multi-command `run` receives a value with `'`
-        // or leading `-` at a command start).
+        // definitions (for guarded instances or multi-command `run` with quotes).
         let mut shared_templates: BTreeMap<&str, SharedTemplate> = BTreeMap::new();
         let mut used_types: BTreeSet<String> = BTreeSet::new();
         for (&tmpl_name, instances) in &by_template {
@@ -178,20 +247,31 @@ impl Steps {
             def_map.insert(tmpl_name, template_machine(tmpl_name, spec, shared));
         }
         for &name in &needed {
-            if let Some(binding) = self.binding(name)
+            let guard_active = active_guards.contains(name) && self.all()[name].guard.is_some();
+            if !guard_active
+                && let Some(binding) = self.binding(name)
                 && shared_templates.contains_key(binding.template.as_str())
             {
                 continue;
             }
             let step = &self.all()[name];
             let timeout = self.timeout(name);
-            def_map.insert(name, step_machine(name, step, timeout));
+            let guard_spec = guard_active.then(|| GuardSpec {
+                step: guard_work(step.guard.as_ref().expect("guard present")),
+                timeout: self.guard_timeout(name),
+                skip: self.guard_skip(name).expect("validated skip_on"),
+            });
+            def_map.insert(name, step_machine(name, step, timeout, guard_spec));
         }
+        let mut reserved_names: BTreeSet<String> = def_map.keys().map(|&k| k.to_owned()).collect();
+        reserved_names.insert(WHOLE.to_owned());
         let mut definitions: Vec<Definition> = type_defs;
         definitions.extend(def_map.into_values().map(Definition::Machine));
 
         let step_call = |name: &str, labeled: bool| -> Term {
-            if let Some(binding) = self.binding(name)
+            let guard_active = active_guards.contains(name) && self.all()[name].guard.is_some();
+            if !guard_active
+                && let Some(binding) = self.binding(name)
                 && let Some(shared) = shared_templates.get(binding.template.as_str())
             {
                 let mut args_vec = Vec::with_capacity(
@@ -239,53 +319,101 @@ impl Steps {
 
         let mut need_all = false;
         let mut need_fail_fast = false;
-        let mut phase_term = |ordered: &[Scheduled<'_>], use_fail_fast: bool| -> Term {
-            if ordered.len() == 1 {
-                return step_call(ordered[0].step, false);
-            }
-            let combinator = if use_fail_fast {
-                need_fail_fast = true;
-                "fail-fast"
-            } else {
-                need_all = true;
-                "all"
-            };
-            let branches: Vec<Term> = ordered
-                .iter()
-                .map(|item| {
-                    let term = step_call(item.step, true);
-                    if item.after.is_empty() {
-                        term
+        let mut helper_defs: Vec<MachineDefinition> = Vec::new();
+        let mut run_all_name: Option<String> = None;
+        let mut run_ff_name: Option<String> = None;
+        let mut run_ok_name: Option<String> = None;
+
+        let mut phase_term =
+            |ordered: &[Scheduled<'_>], use_fail_fast: bool, phase_can_fail: bool| -> Term {
+                if ordered.len() == 1 {
+                    return step_call(ordered[0].step, false);
+                }
+                let has_guard = ordered.iter().any(|item| {
+                    active_guards.contains(item.step) && self.all()[item.step].guard.is_some()
+                });
+                let combinator = if has_guard {
+                    if !phase_can_fail {
+                        run_ok_name
+                            .get_or_insert_with(|| {
+                                let name = unique_machine_name("run-all-ok", &mut reserved_names);
+                                helper_defs.push(guarded_combinator(&name, false, false));
+                                name
+                            })
+                            .clone()
+                    } else if use_fail_fast {
+                        run_ff_name
+                            .get_or_insert_with(|| {
+                                let name =
+                                    unique_machine_name("run-fail-fast", &mut reserved_names);
+                                helper_defs.push(guarded_combinator(&name, true, true));
+                                name
+                            })
+                            .clone()
                     } else {
-                        Term::After {
-                            term: Box::new(term),
-                            after: item.after.iter().map(|&dep| dep.to_owned()).collect(),
-                            place: Place::default(),
-                        }
+                        run_all_name
+                            .get_or_insert_with(|| {
+                                let name = unique_machine_name("run-all", &mut reserved_names);
+                                helper_defs.push(guarded_combinator(&name, false, true));
+                                name
+                            })
+                            .clone()
                     }
-                })
-                .collect();
-            Term::Name {
-                module: None,
-                name: combinator.to_owned(),
-                arguments: Some(vec![Argument::Given(Term::Side(branches))]),
-                place: Place::default(),
-            }
-        };
+                } else if use_fail_fast {
+                    need_fail_fast = true;
+                    "fail-fast".to_owned()
+                } else {
+                    need_all = true;
+                    "all".to_owned()
+                };
+                let branches: Vec<Term> = ordered
+                    .iter()
+                    .map(|item| {
+                        let term = step_call(item.step, true);
+                        if item.after.is_empty() {
+                            term
+                        } else {
+                            Term::After {
+                                term: Box::new(term),
+                                after: item.after.iter().map(|&dep| dep.to_owned()).collect(),
+                                place: Place::default(),
+                            }
+                        }
+                    })
+                    .collect();
+                Term::Name {
+                    module: None,
+                    name: combinator,
+                    arguments: Some(vec![Argument::Given(Term::Side(branches))]),
+                    place: Place::default(),
+                }
+            };
 
         let main_ordered = order::dag(&main_set, self.waits());
         let always_ordered = order::dag(&always_set, self.waits());
         let fail_cleanup_set: BTreeSet<&str> = always_set.union(&failure_set).copied().collect();
         let fail_cleanup_ordered = order::dag(&fail_cleanup_set, self.waits());
+        let always_can_fail = always_set
+            .iter()
+            .any(|name| !self.all()[*name].allow_failure);
+        let fail_cleanup_can_fail = fail_cleanup_set
+            .iter()
+            .any(|name| !self.all()[*name].allow_failure);
+
+        let phase_can_skip_directly = |ordered: &[Scheduled<'_>]| -> bool {
+            ordered.len() == 1
+                && active_guards.contains(ordered[0].step)
+                && self.all()[ordered[0].step].guard.is_some()
+        };
 
         let two_phase = !main_ordered.is_empty() && !fail_cleanup_ordered.is_empty();
         let check_def = if !two_phase {
-            let (ordered, use_ff) = if !main_ordered.is_empty() {
-                (&main_ordered, fail_fast)
+            let (ordered, use_ff, can_fail) = if !main_ordered.is_empty() {
+                (&main_ordered, fail_fast, main_can_fail)
             } else {
-                (&always_ordered, false)
+                (&always_ordered, false, always_can_fail)
             };
-            let whole = phase_term(ordered, use_ff);
+            let whole = phase_term(ordered, use_ff, can_fail);
             MachineDefinition {
                 name: WHOLE.to_owned(),
                 type_parameters: Vec::new(),
@@ -295,13 +423,7 @@ impl Steps {
                 place: Place::default(),
             }
         } else {
-            let main_term = phase_term(&main_ordered, fail_fast);
-            let always_can_fail = always_set
-                .iter()
-                .any(|name| !self.all()[*name].allow_failure);
-            let fail_cleanup_can_fail = fail_cleanup_set
-                .iter()
-                .any(|name| !self.all()[*name].allow_failure);
+            let main_term = phase_term(&main_ordered, fail_fast, main_can_fail);
             let ok_end = || Target::End {
                 levels: 1,
                 ending: Some(Ending::Outcome {
@@ -326,6 +448,26 @@ impl Steps {
                 target,
                 place: Place::default(),
             };
+            let ok_or_skipped_arm = |can_skip: bool, target: Target| {
+                let mut patterns = vec![Pattern::Outcome {
+                    head: Head::Ok,
+                    fields: None,
+                    bind: None,
+                }];
+                if can_skip {
+                    patterns.push(Pattern::Outcome {
+                        head: Head::Named("skipped".to_owned()),
+                        fields: None,
+                        bind: None,
+                    });
+                }
+                Arm {
+                    early: false,
+                    patterns,
+                    target,
+                    place: Place::default(),
+                }
+            };
 
             let mut states = Vec::new();
             let main_ok_target = if always_ordered.is_empty() {
@@ -336,7 +478,10 @@ impl Steps {
                     arguments: Vec::new(),
                 }
             };
-            let mut main_arms = vec![outcome_arm(Head::Ok, main_ok_target)];
+            let mut main_arms = vec![ok_or_skipped_arm(
+                phase_can_skip_directly(&main_ordered),
+                main_ok_target,
+            )];
             if main_can_fail {
                 main_arms.push(outcome_arm(
                     Head::Fail,
@@ -356,8 +501,11 @@ impl Steps {
                 place: Place::default(),
             });
             if !always_ordered.is_empty() {
-                let always_term = phase_term(&always_ordered, false);
-                let mut pass_arms = vec![outcome_arm(Head::Ok, ok_end())];
+                let always_term = phase_term(&always_ordered, false, always_can_fail);
+                let mut pass_arms = vec![ok_or_skipped_arm(
+                    phase_can_skip_directly(&always_ordered),
+                    ok_end(),
+                )];
                 if always_can_fail {
                     pass_arms.push(outcome_arm(Head::Fail, fail_end()));
                 }
@@ -372,8 +520,12 @@ impl Steps {
                 });
             }
             if main_can_fail {
-                let fail_cleanup_term = phase_term(&fail_cleanup_ordered, false);
-                let mut fail_arms = vec![outcome_arm(Head::Ok, fail_end())];
+                let fail_cleanup_term =
+                    phase_term(&fail_cleanup_ordered, false, fail_cleanup_can_fail);
+                let mut fail_arms = vec![ok_or_skipped_arm(
+                    phase_can_skip_directly(&fail_cleanup_ordered),
+                    fail_end(),
+                )];
                 if fail_cleanup_can_fail {
                     fail_arms.push(outcome_arm(Head::Fail, fail_end()));
                 }
@@ -446,6 +598,7 @@ impl Steps {
                 place: Place::default(),
             }]
         };
+        definitions.extend(helper_defs.into_iter().map(Definition::Machine));
         definitions.push(Definition::Machine(check_def));
 
         let module = Module { uses, definitions };
@@ -469,28 +622,71 @@ impl Steps {
         if !wrong.is_empty() {
             return Err(refused(wrong));
         }
-        let mut state_steps = BTreeMap::new();
+        let guarded_set: BTreeSet<&str> = needed
+            .iter()
+            .copied()
+            .filter(|name| active_guards.contains(name) && self.all()[*name].guard.is_some())
+            .collect();
+        let mut state_work = BTreeMap::new();
         if !two_phase {
             let ordered = if !main_ordered.is_empty() {
                 &main_ordered
             } else {
                 &always_ordered
             };
-            index_work_states(&flat, ordered, &mut state_steps);
+            index_work_states(&flat, ordered, &guarded_set, &mut state_work);
         } else {
-            index_phase_states(&flat, "main", &main_ordered, &mut state_steps);
+            index_phase_states(&flat, "main", &main_ordered, &guarded_set, &mut state_work);
             if !always_ordered.is_empty() {
-                index_phase_states(&flat, "finally-pass", &always_ordered, &mut state_steps);
+                index_phase_states(
+                    &flat,
+                    "finally-pass",
+                    &always_ordered,
+                    &guarded_set,
+                    &mut state_work,
+                );
             }
             if main_can_fail {
                 index_phase_states(
                     &flat,
                     "finally-fail",
                     &fail_cleanup_ordered,
-                    &mut state_steps,
+                    &guarded_set,
+                    &mut state_work,
                 );
             }
         }
+
+        let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for item in main_ordered
+            .iter()
+            .chain(&always_ordered)
+            .chain(&fail_cleanup_ordered)
+        {
+            deps.entry(item.step.to_owned())
+                .or_default()
+                .extend(item.after.iter().map(|&dep| dep.to_owned()));
+        }
+        for list in deps.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        let main_order = main_ordered
+            .iter()
+            .map(|item| item.step.to_owned())
+            .collect();
+        let finally_order = if !fail_cleanup_ordered.is_empty() {
+            fail_cleanup_ordered
+                .iter()
+                .map(|item| item.step.to_owned())
+                .collect()
+        } else {
+            always_ordered
+                .iter()
+                .map(|item| item.step.to_owned())
+                .collect()
+        };
+
         let steps = needed.iter().map(|&name| name.to_owned()).collect();
         let main_steps = main_set.into_iter().map(str::to_owned).collect();
         let failure_only = failure_set.into_iter().map(str::to_owned).collect();
@@ -498,16 +694,31 @@ impl Steps {
             text,
             steps,
             flat,
-            state_steps,
+            state_work,
             step_meta,
             main_steps,
             failure_only,
+            main_order,
+            finally_order,
+            deps,
         }))
     }
 }
 
+/// Active runtime guard specification passed to [`build_step_machine`].
+struct GuardSpec<'a> {
+    step: MachineStep,
+    timeout: Option<Duration>,
+    skip: &'a SkipOn,
+}
+
 /// Builds the machine definition for one concrete step.
-fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDefinition {
+fn step_machine(
+    name: &str,
+    step: &Step,
+    timeout: Option<Duration>,
+    guard: Option<GuardSpec<'_>>,
+) -> MachineDefinition {
     build_step_machine(
         name,
         Vec::new(),
@@ -515,6 +726,7 @@ fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDe
         timeout,
         step.retries.unwrap_or(0),
         step.allow_failure,
+        guard,
     )
 }
 
@@ -545,12 +757,13 @@ fn template_machine(name: &str, spec: &TemplateSpec, shared: &SharedTemplate) ->
         spec.timeout,
         spec.retries,
         spec.allow_failure,
+        None,
     )
 }
 
-/// Shared builder for a step machine: a one-step machine when it has neither a
-/// timeout, retries, nor `allow_failure`, or a single-state machine carrying
-/// its time limit, retry cap, and/or allowed-failure conversion otherwise.
+/// Shared builder for a step machine: a one-step machine when it has no
+/// timeout, retries, `allow_failure`, or active `guard`; otherwise a state
+/// machine carrying the optional `guard` state followed by `run`.
 fn build_step_machine(
     name: &str,
     parameters: Vec<Parameter>,
@@ -558,8 +771,9 @@ fn build_step_machine(
     timeout: Option<Duration>,
     retries: u32,
     allow_failure: bool,
+    guard: Option<GuardSpec<'_>>,
 ) -> MachineDefinition {
-    if !allow_failure && timeout.is_none() && retries == 0 {
+    if !allow_failure && timeout.is_none() && retries == 0 && guard.is_none() {
         return MachineDefinition {
             name: name.to_owned(),
             type_parameters: Vec::new(),
@@ -603,14 +817,55 @@ fn build_step_machine(
             values: vec![call("allowed-failure")],
         }),
     };
+    let timed_out_type = TypeExpression::Outcome {
+        head: Head::Fail,
+        fields: Some(vec![TypeField::Literal(Literal::Word(
+            "timed-out".to_owned(),
+        ))]),
+    };
+    let timed_out_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Fail,
+            values: vec![call("timed-out")],
+        }),
+    };
+    let fail_type = TypeExpression::Outcome {
+        head: Head::Fail,
+        fields: Some(vec![
+            TypeField::Type(TypeExpression::Number),
+            TypeField::Type(TypeExpression::Text),
+            TypeField::Type(TypeExpression::Text),
+        ]),
+    };
+    let exhausted_type = TypeExpression::Outcome {
+        head: Head::Fail,
+        fields: Some(vec![TypeField::Literal(Literal::Word(
+            "exhausted".to_owned(),
+        ))]),
+    };
+    let skipped_type = TypeExpression::Outcome {
+        head: Head::Named("skipped".to_owned()),
+        fields: None,
+    };
+    let skipped_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Named("skipped".to_owned()),
+            values: Vec::new(),
+        }),
+    };
     let retry_target = || Target::State {
         name: "run".to_owned(),
         arguments: Vec::new(),
     };
 
-    let (ends, cap, arms) = if retries > 0 {
+    let mut run_emits_exhausted = false;
+    let mut run_emits_timed_out = false;
+    let mut run_emits_fail_triple = false;
+    let (cap, run_arms) = if retries > 0 {
         let mut arms = vec![ok_arm];
-        let end_type = if allow_failure {
+        if allow_failure {
             arms.push(Arm {
                 early: false,
                 patterns: vec![Pattern::Outcome {
@@ -621,8 +876,8 @@ fn build_step_machine(
                 target: allowed_end(),
                 place: Place::default(),
             });
-            allowed_type
         } else {
+            run_emits_exhausted = true;
             arms.push(Arm {
                 early: false,
                 patterns: vec![Pattern::Outcome {
@@ -639,13 +894,7 @@ fn build_step_machine(
                 },
                 place: Place::default(),
             });
-            TypeExpression::Outcome {
-                head: Head::Fail,
-                fields: Some(vec![TypeField::Literal(Literal::Word(
-                    "exhausted".to_owned(),
-                ))]),
-            }
-        };
+        }
         if timeout.is_some() {
             arms.push(Arm {
                 early: false,
@@ -668,11 +917,7 @@ fn build_step_machine(
             target: retry_target(),
             place: Place::default(),
         });
-        (
-            TypeExpression::Union(vec![ok_type, end_type]),
-            Some(Cap::Number(u64::from(retries) + 1)),
-            arms,
-        )
+        (Some(Cap::Number(u64::from(retries) + 1)), arms)
     } else if allow_failure {
         let mut arms = vec![ok_arm];
         if timeout.is_some() {
@@ -697,43 +942,24 @@ fn build_step_machine(
             target: allowed_end(),
             place: Place::default(),
         });
-        (
-            TypeExpression::Union(vec![ok_type, allowed_type]),
-            None,
-            arms,
-        )
+        (None, arms)
     } else {
-        let timed_out_type = TypeExpression::Outcome {
-            head: Head::Fail,
-            fields: Some(vec![TypeField::Literal(Literal::Word(
-                "timed-out".to_owned(),
-            ))]),
-        };
-        let fail_type = TypeExpression::Outcome {
-            head: Head::Fail,
-            fields: Some(vec![
-                TypeField::Type(TypeExpression::Number),
-                TypeField::Type(TypeExpression::Text),
-                TypeField::Type(TypeExpression::Text),
-            ]),
-        };
-        let timeout_arm = Arm {
-            early: false,
-            patterns: vec![Pattern::Outcome {
-                head: Head::Timeout,
-                fields: None,
-                bind: None,
-            }],
-            target: Target::End {
-                levels: 1,
-                ending: Some(Ending::Outcome {
-                    head: Head::Fail,
-                    values: vec![call("timed-out")],
-                }),
-            },
-            place: Place::default(),
-        };
-        let fail_arm = Arm {
+        let mut arms = vec![ok_arm];
+        if timeout.is_some() {
+            run_emits_timed_out = true;
+            arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Timeout,
+                    fields: None,
+                    bind: None,
+                }],
+                target: timed_out_end(),
+                place: Place::default(),
+            });
+        }
+        run_emits_fail_triple = true;
+        arms.push(Arm {
             early: false,
             patterns: vec![Pattern::Outcome {
                 head: Head::Fail,
@@ -745,13 +971,169 @@ fn build_step_machine(
                 ending: Some(Ending::Value("F".to_owned())),
             },
             place: Place::default(),
-        };
-        (
-            TypeExpression::Union(vec![ok_type, timed_out_type, fail_type]),
-            None,
-            vec![ok_arm, timeout_arm, fail_arm],
-        )
+        });
+        (None, arms)
     };
+
+    let mut states = Vec::new();
+    let mut guard_emits_timed_out = false;
+    let mut guard_emits_fail_triple = false;
+    let has_guard = guard.is_some();
+    if let Some(g) = guard {
+        let mut guard_arms = Vec::new();
+        if g.timeout.is_some() {
+            let target = if allow_failure {
+                allowed_end()
+            } else {
+                guard_emits_timed_out = true;
+                timed_out_end()
+            };
+            guard_arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Timeout,
+                    fields: None,
+                    bind: None,
+                }],
+                target,
+                place: Place::default(),
+            });
+        }
+        if !g.skip.outputs.is_empty() {
+            let patterns = g
+                .skip
+                .outputs
+                .iter()
+                .map(|text| Pattern::Outcome {
+                    head: Head::Ok,
+                    fields: Some(vec![
+                        PatternField::Literal(Literal::Text(text.clone())),
+                        PatternField::Any,
+                    ]),
+                    bind: None,
+                })
+                .collect();
+            guard_arms.push(Arm {
+                early: false,
+                patterns,
+                target: skipped_end(),
+                place: Place::default(),
+            });
+        }
+        guard_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Ok,
+                fields: None,
+                bind: None,
+            }],
+            target: Target::State {
+                name: "run".to_owned(),
+                arguments: Vec::new(),
+            },
+            place: Place::default(),
+        });
+        if g.skip.exit_any_nonzero {
+            guard_arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: None,
+                    bind: None,
+                }],
+                target: skipped_end(),
+                place: Place::default(),
+            });
+        } else {
+            if !g.skip.exit_codes.is_empty() {
+                let patterns = g
+                    .skip
+                    .exit_codes
+                    .iter()
+                    .map(|&code| Pattern::Outcome {
+                        head: Head::Fail,
+                        fields: Some(vec![
+                            PatternField::Literal(Literal::Number(code)),
+                            PatternField::Any,
+                            PatternField::Any,
+                        ]),
+                        bind: None,
+                    })
+                    .collect();
+                guard_arms.push(Arm {
+                    early: false,
+                    patterns,
+                    target: skipped_end(),
+                    place: Place::default(),
+                });
+            }
+            if allow_failure {
+                guard_arms.push(Arm {
+                    early: false,
+                    patterns: vec![Pattern::Outcome {
+                        head: Head::Fail,
+                        fields: None,
+                        bind: None,
+                    }],
+                    target: allowed_end(),
+                    place: Place::default(),
+                });
+            } else {
+                guard_emits_fail_triple = true;
+                guard_arms.push(Arm {
+                    early: false,
+                    patterns: vec![Pattern::Outcome {
+                        head: Head::Fail,
+                        fields: None,
+                        bind: Some("F".to_owned()),
+                    }],
+                    target: Target::End {
+                        levels: 1,
+                        ending: Some(Ending::Value("F".to_owned())),
+                    },
+                    place: Place::default(),
+                });
+            }
+        }
+        states.push(StateDefinition {
+            name: "guard".to_owned(),
+            parameters: Vec::new(),
+            cap: None,
+            limit: g.timeout.map(Limit::Duration),
+            step: g.step,
+            arms: guard_arms,
+            place: Place::default(),
+        });
+    }
+
+    states.push(StateDefinition {
+        name: "run".to_owned(),
+        parameters: Vec::new(),
+        cap,
+        limit: timeout.map(Limit::Duration),
+        step: work_step,
+        arms: run_arms,
+        place: Place::default(),
+    });
+
+    let mut end_types = vec![ok_type];
+    if has_guard {
+        end_types.push(skipped_type);
+    }
+    if allow_failure {
+        end_types.push(allowed_type);
+    } else {
+        if run_emits_exhausted {
+            end_types.push(exhausted_type);
+        }
+        if run_emits_timed_out || guard_emits_timed_out {
+            end_types.push(timed_out_type);
+        }
+        if run_emits_fail_triple || guard_emits_fail_triple {
+            end_types.push(fail_type);
+        }
+    }
+    let ends = TypeExpression::Union(end_types);
 
     MachineDefinition {
         name: name.to_owned(),
@@ -760,12 +1142,110 @@ fn build_step_machine(
         ends: Some(ends),
         body: Body::States(States {
             shared: Vec::new(),
+            states,
+            inner: Vec::new(),
+        }),
+        place: Place::default(),
+    }
+}
+
+/// Picks a unique helper machine name that does not collide with any step or
+/// template definition in the generated module.
+fn unique_machine_name(base: &str, reserved: &mut BTreeSet<String>) -> String {
+    if reserved.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    for n in 2usize.. {
+        let candidate = format!("{base}-{n}");
+        if reserved.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Builds a local parallel-phase combinator supporting `skipped` branches (and
+/// downstream `@blocked` branches caused solely by `skipped`), distinguishing
+/// real failures (`@fail(*, ...)`, which always carry at least one value) from
+/// `@blocked` (which carries none).
+fn guarded_combinator(name: &str, fail_fast: bool, can_fail: bool) -> MachineDefinition {
+    let ok_out = TypeExpression::Outcome {
+        head: Head::Ok,
+        fields: None,
+    };
+    let fail_out = TypeExpression::Outcome {
+        head: Head::Fail,
+        fields: Some(vec![TypeField::Literal(Literal::Word("failed".to_owned()))]),
+    };
+    let mut arms = Vec::new();
+    if can_fail {
+        arms.push(Arm {
+            early: fail_fast,
+            patterns: vec![Pattern::List {
+                fields: vec![
+                    PatternField::Rest,
+                    PatternField::Pattern(Pattern::Outcome {
+                        head: Head::Fail,
+                        fields: Some(vec![PatternField::Any, PatternField::Rest]),
+                        bind: None,
+                    }),
+                    PatternField::Rest,
+                ],
+                bind: None,
+            }],
+            target: Target::End {
+                levels: 1,
+                ending: Some(Ending::Outcome {
+                    head: Head::Fail,
+                    values: vec![call("failed")],
+                }),
+            },
+            place: Place::default(),
+        });
+    }
+    arms.push(Arm {
+        early: false,
+        patterns: vec![Pattern::List {
+            fields: vec![PatternField::Rest],
+            bind: None,
+        }],
+        target: Target::End {
+            levels: 1,
+            ending: Some(Ending::Outcome {
+                head: Head::Ok,
+                values: Vec::new(),
+            }),
+        },
+        place: Place::default(),
+    });
+    let ends = if can_fail {
+        TypeExpression::Union(vec![ok_out, fail_out])
+    } else {
+        ok_out
+    };
+    MachineDefinition {
+        name: name.to_owned(),
+        type_parameters: vec![TypeParameter {
+            name: "Out".to_owned(),
+            bound: None,
+            place: Place::default(),
+        }],
+        parameters: vec![Parameter::Machine {
+            name: "jobs".to_owned(),
+            takes: Vec::new(),
+            ends: TypeExpression::List(vec![TypeExpression::Named("Out".to_owned())]),
+            default: None,
+            place: Place::default(),
+        }],
+        ends: Some(ends),
+        body: Body::States(States {
+            shared: Vec::new(),
             states: vec![StateDefinition {
                 name: "run".to_owned(),
                 parameters: Vec::new(),
-                cap,
-                limit: timeout.map(Limit::Duration),
-                step: work_step,
+                cap: None,
+                limit: None,
+                step: MachineStep::Run(call("jobs")),
                 arms,
                 place: Place::default(),
             }],
@@ -775,18 +1255,28 @@ fn build_step_machine(
     }
 }
 
-/// Maps every `Does::Work` state path in `flat` to the concrete step name
-/// that owns it, matching branches in `Does::Parallel` positionally against
-/// `ordered`.
-fn index_work_states(flat: &Flat, ordered: &[Scheduled<'_>], out: &mut BTreeMap<String, String>) {
+/// Maps every `Does::Work` state path in `flat` to its owning step name and
+/// role (`Step` or `Guard`), matching branches in `Does::Parallel` positionally
+/// against `ordered`.
+fn index_work_states(
+    flat: &Flat,
+    ordered: &[Scheduled<'_>],
+    guarded: &BTreeSet<&str>,
+    out: &mut BTreeMap<String, StateWork>,
+) {
     if ordered.len() == 1 {
-        mark_work_states(flat, ordered[0].step, out);
+        mark_work_states(
+            flat,
+            ordered[0].step,
+            guarded.contains(ordered[0].step),
+            out,
+        );
         return;
     }
     for step in flat.states().values() {
         if let Does::Parallel(branches) = &step.does {
             for (branch, item) in branches.iter().zip(ordered) {
-                mark_work_states(&branch.flat, item.step, out);
+                mark_work_states(&branch.flat, item.step, guarded.contains(item.step), out);
             }
         }
     }
@@ -798,7 +1288,8 @@ fn index_phase_states(
     flat: &Flat,
     prefix: &str,
     ordered: &[Scheduled<'_>],
-    out: &mut BTreeMap<String, String>,
+    guarded: &BTreeSet<&str>,
+    out: &mut BTreeMap<String, StateWork>,
 ) {
     let slash_prefix = format!("{prefix}/");
     for (state, step) in flat.states() {
@@ -807,11 +1298,19 @@ fn index_phase_states(
         }
         match &step.does {
             Does::Work(_) if ordered.len() == 1 => {
-                out.insert(state.clone(), ordered[0].step.to_owned());
+                let owner = ordered[0].step;
+                let role = work_role(state, guarded.contains(owner));
+                out.insert(
+                    state.clone(),
+                    StateWork {
+                        step: owner.to_owned(),
+                        role,
+                    },
+                );
             }
             Does::Parallel(branches) => {
                 for (branch, item) in branches.iter().zip(ordered) {
-                    mark_work_states(&branch.flat, item.step, out);
+                    mark_work_states(&branch.flat, item.step, guarded.contains(item.step), out);
                 }
             }
             _ => {}
@@ -820,19 +1319,40 @@ fn index_phase_states(
 }
 
 /// Assigns every `Does::Work` state in `flat` (recursively) to `owner`.
-fn mark_work_states(flat: &Flat, owner: &str, out: &mut BTreeMap<String, String>) {
+fn mark_work_states(
+    flat: &Flat,
+    owner: &str,
+    is_guarded: bool,
+    out: &mut BTreeMap<String, StateWork>,
+) {
     for (state, step) in flat.states() {
         match &step.does {
             Does::Work(_) => {
-                out.insert(state.clone(), owner.to_owned());
+                out.insert(
+                    state.clone(),
+                    StateWork {
+                        step: owner.to_owned(),
+                        role: work_role(state, is_guarded),
+                    },
+                );
             }
             Does::Parallel(branches) => {
                 for branch in branches {
-                    mark_work_states(&branch.flat, owner, out);
+                    mark_work_states(&branch.flat, owner, is_guarded, out);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Classifies a flattened `Does::Work` state as [`WorkRole::Guard`] when its
+/// owning step has an active guard and the state path ends in `guard`.
+fn work_role(state: &str, is_guarded: bool) -> WorkRole {
+    if is_guarded && (state == "guard" || state.ends_with("/guard")) {
+        WorkRole::Guard
+    } else {
+        WorkRole::Step
     }
 }
 
@@ -1107,21 +1627,27 @@ fn diagnostics(list: Vec<Diagnostic>) -> Vec<String> {
     list.into_iter().map(|one| one.to_string()).collect()
 }
 
-/// The work of a step, as a syntax-tree step: `exec` compiles directly to an
-/// argument list with no shell; `run` compiles to `$` when preserved verbatim
-/// or `["/bin/sh", "-c", ...]` whenever it holds a line break, leading or
-/// trailing whitespace, or ends with `\`. Several shell commands join via
-/// `eval '...' && eval '...'` so each runs whole in one shell until one fails.
+/// The work of a step, as a syntax-tree step.
 fn work(step: &Step) -> MachineStep {
-    if !step.exec.is_empty() {
-        return MachineStep::Arguments(
-            step.exec
-                .iter()
-                .map(|arg| arg.replace("{{", "{{{{"))
-                .collect(),
-        );
+    work_commands(&step.run, &step.exec)
+}
+
+/// The work of a runtime guard, as a syntax-tree step.
+fn guard_work(guard: &Guard) -> MachineStep {
+    work_commands(&guard.run, &guard.exec)
+}
+
+/// Compiles `run` or `exec` commands into a `machine` step: `exec` compiles
+/// directly to an argument list with no shell; `run` compiles to `$` when
+/// preserved verbatim or `["/bin/sh", "-c", ...]` whenever it holds a line
+/// break, leading or trailing whitespace, or ends with `\`. Several shell
+/// commands join via `eval '...' && eval '...'` so each runs whole in one shell
+/// until one fails.
+fn work_commands(run: &[String], exec: &[String]) -> MachineStep {
+    if !exec.is_empty() {
+        return MachineStep::Arguments(exec.iter().map(|arg| arg.replace("{{", "{{{{")).collect());
     }
-    let line = match step.run.as_slice() {
+    let line = match run {
         [one] => one.clone(),
         several => {
             let whole = |command: &String| {
@@ -1214,9 +1740,10 @@ mod tests {
                         start,
                         |task| {
                             let step = made
-                                .state_steps
+                                .state_work
                                 .get(&task.state)
                                 .expect("state mapped")
+                                .step
                                 .as_str();
                             let step = NAMES.iter().find(|name| **name == step).expect("is a step");
                             started.lock().expect("is whole").insert(*step);
@@ -1542,5 +2069,274 @@ mod tests {
         assert_eq!(outputs["suite-linux-unit"], "linux:not slow:4");
         assert_eq!(outputs["suite-linux-gpu"], "linux:gpu:1");
         assert_eq!(outputs["suite-mac-unit"], "mac:not slow:4");
+    }
+
+    #[test]
+    fn runtime_guards_skip_cascade_fail_timeout_and_interact_with_controls() {
+        use crate::steps::{Description, FinallyOn, FinallyStep, Guard};
+        use crate::{End, RunOptions, StepStatus};
+
+        // 1. Default `exit:1` skips and cascades through `needs` (`a -> b -> c`),
+        //    while independent sibling `sib` passes and overall run passes;
+        //    also verify a step literally named `guard` works cleanly.
+        let mut a = Step {
+            run: vec!["echo should-not-run".to_owned()],
+            files: vec!["**".to_owned()],
+            guard: Some(Guard {
+                run: vec!["exit 1".to_owned()],
+                ..Guard::default()
+            }),
+            ..Step::default()
+        };
+        let b = Step {
+            run: vec!["echo b-should-not-run".to_owned()],
+            files: vec!["**".to_owned()],
+            needs: vec!["a".to_owned()],
+            ..Step::default()
+        };
+        let c = Step {
+            run: vec!["echo c-should-not-run".to_owned()],
+            files: vec!["**".to_owned()],
+            needs: vec!["b".to_owned()],
+            ..Step::default()
+        };
+        let sib = Step {
+            run: vec!["echo sib-ok".to_owned()],
+            files: vec!["**".to_owned()],
+            ..Step::default()
+        };
+        let named_guard = Step {
+            run: vec!["echo ran-guard-step".to_owned()],
+            files: vec!["**".to_owned()],
+            guard: Some(Guard {
+                run: vec!["exit 0".to_owned()],
+                ..Guard::default()
+            }),
+            ..Step::default()
+        };
+        let steps = Steps::from_description(Description {
+            steps: BTreeMap::from([
+                ("a".to_owned(), a.clone()),
+                ("b".to_owned(), b.clone()),
+                ("c".to_owned(), c.clone()),
+                ("sib".to_owned(), sib.clone()),
+                ("guard".to_owned(), named_guard),
+            ]),
+            finally: BTreeMap::from([
+                (
+                    "always-clean".to_owned(),
+                    FinallyStep {
+                        on: FinallyOn::Always,
+                        run: vec!["echo cleaned".to_owned()],
+                        files: vec!["**".to_owned()],
+                        ..FinallyStep::default()
+                    },
+                ),
+                (
+                    "on-fail".to_owned(),
+                    FinallyStep {
+                        on: FinallyOn::Failure,
+                        run: vec!["echo failed-only".to_owned()],
+                        files: vec!["**".to_owned()],
+                        ..FinallyStep::default()
+                    },
+                ),
+            ]),
+            ..Description::default()
+        })
+        .expect("sound");
+        let all: Vec<&str> = steps.all().keys().map(String::as_str).collect();
+        let made = steps.machine(all).expect("written").expect("non-empty");
+        let report = made
+            .run_report(&steps, &RunOptions::default(), |_| ())
+            .expect("runs");
+        assert!(report.passed);
+        assert_eq!(report.steps["a"].status, StepStatus::Skipped);
+        assert_eq!(report.steps["a"].attempts, 0);
+        assert_eq!(report.steps["b"].status, StepStatus::Skipped);
+        assert_eq!(report.steps["c"].status, StepStatus::Skipped);
+        assert_eq!(report.steps["sib"].status, StepStatus::Passed);
+        assert_eq!(report.steps["guard"].status, StepStatus::Passed);
+        assert_eq!(report.steps["always-clean"].status, StepStatus::Passed);
+        assert_eq!(report.steps["on-fail"].status, StepStatus::NotNeeded);
+
+        // 2. Non-matching exit code (`exit 2` with default `exit:1`) fails `a`
+        //    and marks `b`/`c` as `Blocked` (not `Skipped`), firing `on-fail`.
+        a.guard = Some(Guard {
+            run: vec!["exit 2".to_owned()],
+            ..Guard::default()
+        });
+        let steps_fail = Steps::new(BTreeMap::from([
+            ("a".to_owned(), a),
+            ("b".to_owned(), b),
+            ("c".to_owned(), c),
+        ]))
+        .expect("sound");
+        let made_fail = steps_fail
+            .machine(["a", "b", "c"])
+            .expect("written")
+            .expect("non-empty");
+        let ends = made_fail.run(|_| ()).expect("runs");
+        assert_eq!(ends["a"], End::Failed);
+        assert_eq!(ends["b"], End::Blocked);
+        assert_eq!(ends["c"], End::Blocked);
+
+        // 3. `skip_on` rules: `output:false` skips on stdout "false", runs on
+        //    "true", and FAILS on exit 1; `exit:1+` skips on exit 42 while
+        //    guard timeout still FAILS; `allow_failure` converts guard failure.
+        let steps_modes = Steps::new(BTreeMap::from([
+            (
+                "out-skip".to_owned(),
+                Step {
+                    run: vec!["echo nope".to_owned()],
+                    files: vec!["**".to_owned()],
+                    guard: Some(Guard {
+                        run: vec!["echo false".to_owned()],
+                        skip_on: vec!["output:false".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "out-run".to_owned(),
+                Step {
+                    run: vec!["echo ran".to_owned()],
+                    files: vec!["**".to_owned()],
+                    guard: Some(Guard {
+                        run: vec!["echo true".to_owned()],
+                        skip_on: vec!["output:false".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "out-crash".to_owned(),
+                Step {
+                    run: vec!["echo nope".to_owned()],
+                    files: vec!["**".to_owned()],
+                    guard: Some(Guard {
+                        run: vec!["exit 1".to_owned()],
+                        skip_on: vec!["output:false".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "any-skip".to_owned(),
+                Step {
+                    run: vec!["echo nope".to_owned()],
+                    files: vec!["**".to_owned()],
+                    guard: Some(Guard {
+                        run: vec!["exit 42".to_owned()],
+                        skip_on: vec!["exit:1+".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "any-timeout".to_owned(),
+                Step {
+                    run: vec!["echo nope".to_owned()],
+                    files: vec!["**".to_owned()],
+                    guard: Some(Guard {
+                        run: vec!["sleep 5".to_owned()],
+                        timeout: Some("80ms".to_owned()),
+                        skip_on: vec!["exit:1+".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "allowed-guard".to_owned(),
+                Step {
+                    run: vec!["echo nope".to_owned()],
+                    files: vec!["**".to_owned()],
+                    allow_failure: true,
+                    guard: Some(Guard {
+                        run: vec!["exit 7".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "retried-guarded".to_owned(),
+                Step {
+                    run: vec!["exit 1".to_owned()],
+                    files: vec!["**".to_owned()],
+                    retries: Some(1),
+                    guard: Some(Guard {
+                        run: vec!["exit 0".to_owned()],
+                        skip_on: vec!["exit:1+".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+        ]))
+        .expect("sound");
+        let names: Vec<&str> = steps_modes.all().keys().map(String::as_str).collect();
+        let made_modes = steps_modes
+            .machine(names)
+            .expect("written")
+            .expect("non-empty");
+        let report_modes = made_modes
+            .run_report(&steps_modes, &RunOptions::default(), |_| ())
+            .expect("runs");
+        assert!(!report_modes.passed);
+        assert_eq!(report_modes.steps["out-skip"].status, StepStatus::Skipped);
+        assert_eq!(report_modes.steps["out-run"].status, StepStatus::Passed);
+        assert_eq!(report_modes.steps["out-crash"].status, StepStatus::Failed);
+        assert_eq!(report_modes.steps["out-crash"].exit_status, Some(1));
+        assert_eq!(report_modes.steps["any-skip"].status, StepStatus::Skipped);
+        assert_eq!(report_modes.steps["any-timeout"].status, StepStatus::Failed);
+        assert!(report_modes.steps["any-timeout"].timed_out);
+        assert_eq!(
+            report_modes.steps["allowed-guard"].status,
+            StepStatus::AllowedFailure
+        );
+        assert_eq!(
+            report_modes.steps["retried-guarded"].status,
+            StepStatus::Failed
+        );
+        assert_eq!(report_modes.steps["retried-guarded"].attempts, 2);
+
+        // 4. `--fail-fast` cancels a slow sibling on a real failure while
+        //    leaving a skipped step untouched (does NOT trigger fail-fast).
+        let ff_steps = Steps::new(BTreeMap::from([
+            (
+                "skip-fast".to_owned(),
+                Step {
+                    run: vec!["echo nope".to_owned()],
+                    files: vec!["**".to_owned()],
+                    guard: Some(Guard {
+                        run: vec!["exit 1".to_owned()],
+                        ..Guard::default()
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "slow-ok".to_owned(),
+                Step {
+                    run: vec!["sleep 0.05; echo ok".to_owned()],
+                    files: vec!["**".to_owned()],
+                    ..Step::default()
+                },
+            ),
+        ]))
+        .expect("sound");
+        let ff_made = ff_steps
+            .machine_with(["skip-fast", "slow-ok"], true)
+            .expect("written")
+            .expect("non-empty");
+        let ff_ends = ff_made.run(|_| ()).expect("runs");
+        assert_eq!(ff_ends["skip-fast"], End::Skipped);
+        assert_eq!(ff_ends["slow-ok"], End::Passed);
     }
 }
