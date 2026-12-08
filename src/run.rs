@@ -387,7 +387,14 @@ impl Made {
         );
         ran.map_err(|stopped| stopped.to_string())?;
         let (mut ends, _) = state.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let main_failed = self
+            .main_steps
+            .iter()
+            .any(|step| ends.get(step) == Some(&End::Failed));
         for step in &self.steps {
+            if !main_failed && self.failure_only.contains(step) {
+                continue;
+            }
             ends.entry(step.clone()).or_insert(End::Blocked);
         }
         Ok(ends)
