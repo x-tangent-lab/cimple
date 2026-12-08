@@ -1,0 +1,9 @@
+about = "Only `deps.lock` changed, mentioning `fast` but not `heavy`. Both matrix rows run their guard: `suite-fast` passes while `suite-heavy` skips cleanly."
+status = 0
+
+[ends]
+build = "not needed"
+package = "not needed"
+shards = "not needed"
+suite-fast = "passed"
+suite-heavy = "skipped"

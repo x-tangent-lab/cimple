@@ -1,0 +1,9 @@
+about = "Core code changed. Both coupled matrix suites bypass their lockfile guard and run directly, while `shards` runs after `build` and fans out dynamically over every record in `shards.json`."
+status = 0
+
+[ends]
+build = "passed"
+package = "not needed"
+shards = "passed"
+suite-fast = "passed"
+suite-heavy = "passed"

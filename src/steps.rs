@@ -181,6 +181,104 @@ impl<'de> Deserialize<'de> for Matrix {
     }
 }
 
+/// Expected JSON output format of a step's dynamic [`Each`] discovery command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EachFormat {
+    /// A JSON array of strings (for example `["pkg-a", "pkg-b"]`), bound to
+    /// [`Each::item`] (default `"item"`).
+    JsonList,
+    /// A JSON array of objects (for example `[{"path": "a", "workers": 4}]`)
+    /// whose keys and types match [`Each::fields`].
+    JsonRecords,
+}
+
+/// Type of a field inside an [`EachFormat::JsonRecords`] JSON object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FieldType {
+    /// JSON string (`Text` in `machine`).
+    #[default]
+    Text,
+    /// Signed 64-bit JSON integer (`Number` in `machine`).
+    Number,
+}
+
+/// Dynamic runtime fan-out configuration on a [`Step`] or [`FinallyStep`]
+/// (`[step.<name>.each]` / `[finally.<name>.each]`).
+///
+/// Runs a discovery command (`run` or `exec`) whose stdout is parsed according
+/// to [`format`](Self::format), then fans out the step's command across every
+/// item in parallel via `machine`'s `for ITEM in LIST`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Each {
+    /// Shell command(s) printing the JSON item list to stdout. Mutually
+    /// exclusive with `exec`.
+    #[serde(default, deserialize_with = "several")]
+    pub run: Vec<String>,
+    /// Program and arguments (no shell) printing the JSON item list to stdout.
+    /// Mutually exclusive with `run`.
+    #[serde(default)]
+    pub exec: Vec<String>,
+    /// Expected JSON output format (`"json-list"` or `"json-records"`).
+    pub format: EachFormat,
+    /// Placeholder parameter name for `"json-list"` items (defaults to `"item"`).
+    /// Must be `None` when `format` is `"json-records"`.
+    #[serde(default)]
+    pub item: Option<String>,
+    /// Declared object fields for `"json-records"`: accepts either a list of
+    /// field names (all `"text"`) or a `field = "text" | "number"` table.
+    /// Required and non-empty for `"json-records"`; must be empty for `"json-list"`.
+    #[serde(default, deserialize_with = "deserialize_each_fields")]
+    pub fields: BTreeMap<String, FieldType>,
+    /// Optional time limit for the discovery command itself (e.g. `"30s"`).
+    #[serde(default)]
+    pub timeout: Option<String>,
+}
+
+impl Each {
+    /// Returns the placeholder parameter name bound by a `json-list` fan-out.
+    pub fn item_name(&self) -> &str {
+        self.item.as_deref().unwrap_or("item")
+    }
+
+    /// Returns every placeholder parameter name declared by this `each` block.
+    pub(crate) fn param_names(&self) -> Vec<&str> {
+        match self.format {
+            EachFormat::JsonList => vec![self.item_name()],
+            EachFormat::JsonRecords => self.fields.keys().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// Deserializes `each.fields` from either a list of field names (all `Text`)
+/// or a `field -> FieldType` map.
+fn deserialize_each_fields<'de, D: Deserializer<'de>>(
+    data: D,
+) -> Result<BTreeMap<String, FieldType>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FieldsSpec {
+        List(Vec<String>),
+        Typed(BTreeMap<String, FieldType>),
+    }
+    match FieldsSpec::deserialize(data)? {
+        FieldsSpec::List(names) => {
+            let mut map = BTreeMap::new();
+            for name in names {
+                if map.insert(name.clone(), FieldType::Text).is_some() {
+                    return Err(de::Error::custom(format!(
+                        "duplicate field `{name}` in `each.fields`"
+                    )));
+                }
+            }
+            Ok(map)
+        }
+        FieldsSpec::Typed(map) => Ok(map),
+    }
+}
+
 /// Runtime guard evaluated before a step's command executes.
 ///
 /// When the guard command matches [`skip_on`](Self::skip_on), the step is
@@ -367,6 +465,10 @@ pub struct Step {
     /// Optional runtime [`Guard`] evaluated before this step's command runs.
     #[serde(default)]
     pub guard: Option<Guard>,
+    /// Optional dynamic fan-out ([`Each`]) discovering items at runtime and
+    /// running this step's command in parallel for each item.
+    #[serde(default)]
+    pub each: Option<Each>,
 }
 
 /// Shared default settings inherited by every [`Step`] that leaves the
@@ -457,6 +559,10 @@ pub struct FinallyStep {
     /// Optional runtime [`Guard`] evaluated before this step's command runs.
     #[serde(default)]
     pub guard: Option<Guard>,
+    /// Optional dynamic fan-out ([`Each`]) discovering items at runtime and
+    /// running this step's command in parallel for each item.
+    #[serde(default)]
+    pub each: Option<Each>,
 }
 
 impl FinallyStep {
@@ -478,6 +584,7 @@ impl FinallyStep {
                 allow_failure: self.allow_failure,
                 meta: self.meta,
                 guard: self.guard,
+                each: self.each,
             },
         )
     }
@@ -615,11 +722,14 @@ fn substitute_template(text: &str, values: &BTreeMap<String, String>) -> String 
     for seg in parse_template(text) {
         match seg {
             Segment::Literal(lit) => out.push_str(lit),
-            Segment::Param(name) => {
-                if let Some(val) = values.get(name) {
-                    out.push_str(val);
+            Segment::Param(name) => match values.get(name) {
+                Some(val) => out.push_str(val),
+                None => {
+                    out.push_str("{{");
+                    out.push_str(name);
+                    out.push_str("}}");
                 }
-            }
+            },
         }
     }
     out
@@ -682,6 +792,7 @@ pub struct Steps {
     timeouts: BTreeMap<String, Duration>,
     guard_timeouts: BTreeMap<String, Duration>,
     guard_skips: BTreeMap<String, SkipOn>,
+    each_timeouts: BTreeMap<String, Duration>,
     waits: Waits,
 }
 
@@ -1067,6 +1178,7 @@ impl Steps {
         let mut timeouts = BTreeMap::new();
         let mut guard_timeouts = BTreeMap::new();
         let mut guard_skips = BTreeMap::new();
+        let mut each_timeouts = BTreeMap::new();
         for (name, step) in &mut expanded {
             if step.dir.is_none() {
                 step.dir = defaults.dir.clone();
@@ -1104,6 +1216,12 @@ impl Steps {
                     parse_skip_on(name, &guard.skip_on, &mut unused),
                 );
             }
+            if let Some(each) = &step.each
+                && let Some(raw) = &each.timeout
+                && let Some(duration) = parse_duration(raw)
+            {
+                each_timeouts.insert(name.clone(), duration);
+            }
         }
 
         let rules = expanded
@@ -1136,6 +1254,7 @@ impl Steps {
             timeouts,
             guard_timeouts,
             guard_skips,
+            each_timeouts,
             waits,
         })
     }
@@ -1196,6 +1315,11 @@ impl Steps {
     /// Validated `skip_on` rules for a step's guard, if guarded.
     pub(crate) fn guard_skip(&self, name: &str) -> Option<&SkipOn> {
         self.guard_skips.get(name)
+    }
+
+    /// Parsed timeout duration for a step's `each` discovery command, if set.
+    pub(crate) fn each_timeout(&self, name: &str) -> Option<Duration> {
+        self.each_timeouts.get(name).copied()
     }
 
     /// Whether `name` declares an unconditional guard (a `guard` with empty `guard.files`).
@@ -1310,6 +1434,16 @@ fn valid_suffix(suffix: &str) -> bool {
         && suffix
             .chars()
             .all(|one| one.is_ascii_lowercase() || one.is_ascii_digit() || one == '-')
+}
+
+/// Whether `field` is a valid `each.fields` record field name usable directly
+/// in `machine` record definitions and `{{ITEM.field}}` interpolation
+/// (lowercase letter followed by lowercase letters/digits, not `use`/`as`/`type`).
+fn valid_record_field(field: &str) -> bool {
+    let mut chars = field.chars();
+    chars.next().is_some_and(|first| first.is_ascii_lowercase())
+        && chars.all(|one| one.is_ascii_lowercase() || one.is_ascii_digit())
+        && !matches!(field, "use" | "as" | "type")
 }
 
 /// Validated matrix axes and coupled rows ready for expansion.
@@ -1505,23 +1639,53 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         }
     }
 
+    // Dynamic `each` parameters cannot collide with static `matrix` parameters,
+    // and are allowed inside `step.run` / `step.exec` when `each` is set.
+    let mut each_params: BTreeSet<&str> = BTreeSet::new();
+    if let Some(each) = &step.each {
+        for param in each.param_names() {
+            if known_params.contains(param) {
+                wrong.push(format!(
+                    "`{name}` uses `{param}` in both `matrix` and `each`"
+                ));
+                ok = false;
+            } else {
+                each_params.insert(param);
+            }
+        }
+    }
+
     // Check every `{{param}}` placeholder used in template fields against known parameters.
     let mut bad_params: BTreeSet<&str> = BTreeSet::new();
+    for text in step.run.iter().chain(&step.exec) {
+        for seg in parse_template(text) {
+            if let Segment::Param(p) = seg
+                && !known_params.contains(p)
+                && !each_params.contains(p)
+                && bad_params.insert(p)
+            {
+                wrong.push(format!(
+                    "`{name}` references `{{{{{p}}}}}`, which is not in its `matrix`"
+                ));
+                ok = false;
+            }
+        }
+    }
     let guard_texts = step
         .guard
         .iter()
         .flat_map(|g| g.run.iter().chain(&g.exec).chain(&g.files));
+    let each_texts = step.each.iter().flat_map(|e| e.run.iter().chain(&e.exec));
     for text in step
-        .run
+        .files
         .iter()
-        .chain(&step.exec)
-        .chain(&step.files)
         .chain(&step.needs)
         .chain(&step.after)
         .chain(step.dir.iter())
         .chain(step.env.values())
         .chain(step.meta.values())
         .chain(guard_texts)
+        .chain(each_texts)
     {
         for seg in parse_template(text) {
             if let Segment::Param(p) = seg
@@ -1615,6 +1779,14 @@ fn instantiate_step(template: &Step, args: &BTreeMap<String, String>) -> Step {
             files: g.files.iter().map(sub).collect(),
             timeout: g.timeout.clone(),
             skip_on: g.skip_on.clone(),
+        }),
+        each: template.each.as_ref().map(|e| Each {
+            run: e.run.iter().map(sub).collect(),
+            exec: e.exec.iter().map(sub).collect(),
+            format: e.format,
+            item: e.item.clone(),
+            fields: e.fields.clone(),
+            timeout: e.timeout.clone(),
         }),
     }
 }
@@ -1834,6 +2006,109 @@ fn refused_concrete(
         }
         let _ = parse_skip_on(name, &guard.skip_on, &mut wrong);
     }
+    if let Some(each) = &step.each {
+        match (each.run.is_empty(), each.exec.is_empty()) {
+            (true, true) => {
+                wrong.push(format!(
+                    "`{name}` `each` has no command: give `run` or `exec`"
+                ));
+            }
+            (false, false) => {
+                wrong.push(format!(
+                    "`{name}` `each` gives both `run` and `exec`: give one only"
+                ));
+            }
+            (false, true) => {
+                if each.run.iter().any(|command| command.trim().is_empty()) {
+                    wrong.push(format!("`{name}` `each` has an empty command"));
+                }
+            }
+            (true, false) => {
+                if each.exec[0].trim().is_empty() {
+                    wrong.push(format!("`{name}` `each` has an empty program in `exec`"));
+                }
+            }
+        }
+        if let Some(raw) = &each.timeout
+            && parse_duration(raw).is_none()
+        {
+            wrong.push(format!(
+                "`{name}` `each` has `timeout = \"{raw}\"`: expected a positive duration such as \
+                 `30s`, `10m`, or `1h30m`"
+            ));
+        }
+        let mut declared: BTreeSet<&str> = BTreeSet::new();
+        let mut schema_ok = true;
+        match each.format {
+            EachFormat::JsonList => {
+                if !each.fields.is_empty() {
+                    wrong.push(format!(
+                        "`{name}` `each` with `format = \"json-list\"` cannot also declare `fields`"
+                    ));
+                    schema_ok = false;
+                }
+                let item = each.item_name();
+                if !valid_name(item) {
+                    wrong.push(format!(
+                        "`{name}` `each` item name `{item}` is not valid: a lowercase letter, \
+                         then lowercase letters, digits and `-`"
+                    ));
+                    schema_ok = false;
+                } else {
+                    declared.insert(item);
+                }
+            }
+            EachFormat::JsonRecords => {
+                if each.item.is_some() {
+                    wrong.push(format!(
+                        "`{name}` `each` with `format = \"json-records\"` cannot also set `item`"
+                    ));
+                    schema_ok = false;
+                }
+                if each.fields.is_empty() {
+                    wrong.push(format!(
+                        "`{name}` `each` with `format = \"json-records\"` must declare at least \
+                         one field in `fields`"
+                    ));
+                    schema_ok = false;
+                }
+                for field in each.fields.keys() {
+                    if !valid_record_field(field) {
+                        wrong.push(format!(
+                            "`{name}` `each` field `{field}` is invalid: record fields must start \
+                             with a lowercase letter, contain only lowercase letters and digits, \
+                             and not be `use`, `as`, or `type`"
+                        ));
+                        schema_ok = false;
+                    } else {
+                        declared.insert(field.as_str());
+                    }
+                }
+            }
+        }
+        if schema_ok {
+            let mut used_any = false;
+            let mut bad_params = BTreeSet::new();
+            for text in step.run.iter().chain(&step.exec) {
+                for seg in parse_template(text) {
+                    if let Segment::Param(p) = seg {
+                        if declared.contains(p) {
+                            used_any = true;
+                        } else if bad_params.insert(p) {
+                            wrong.push(format!(
+                                "`{name}` references `{{{{{p}}}}}`, which is not declared in `each`"
+                            ));
+                        }
+                    }
+                }
+            }
+            if !used_any && (!step.run.is_empty() || !step.exec.is_empty()) {
+                wrong.push(format!(
+                    "`{name}` declares `each` but its command never references its item parameter"
+                ));
+            }
+        }
+    }
     for (verb, list) in [("needs", &step.needs), ("comes after", &step.after)] {
         for dep in list {
             if let Some(group) = dep.strip_prefix('@') {
@@ -1858,8 +2133,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Defaults, Description, FinallyOn, FinallyStep, Guard, KEPT, Matrix, MatrixAxis, Need, Step,
-        Steps, WHOLE, parse_duration,
+        Defaults, Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard, KEPT,
+        Matrix, MatrixAxis, Need, Step, Steps, WHOLE, parse_duration,
     };
 
     fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
@@ -2866,5 +3141,149 @@ mod tests {
             .expect("planned");
         assert!(!plan.steps["vision"].guarded);
         assert!(plan.steps["gpu"].guarded);
+    }
+
+    #[test]
+    fn each_validates_format_fields_placeholders_and_matrix_combination() {
+        // Invalid `each` definitions are all collected cleanly.
+        let mut no_cmd = step(&["echo '{{item}}'"], &["**"], &[], &[]);
+        no_cmd.each = Some(Each {
+            run: Vec::new(),
+            exec: Vec::new(),
+            format: EachFormat::JsonList,
+            item: Some("BadName".to_owned()),
+            fields: BTreeMap::from([("x".to_owned(), FieldType::Text)]),
+            timeout: Some("0s".to_owned()),
+        });
+        let mut bad_records = step(&["echo '{{nope}}'"], &["**"], &[], &[]);
+        bad_records.each = Some(Each {
+            run: vec!["echo '[]'".to_owned()],
+            exec: vec!["true".to_owned()],
+            format: EachFormat::JsonRecords,
+            item: Some("x".to_owned()),
+            fields: BTreeMap::new(),
+            timeout: None,
+        });
+        let mut bad_field = step(&["echo hi"], &["**"], &[], &[]);
+        bad_field.each = Some(Each {
+            run: vec!["echo '[]'".to_owned()],
+            exec: Vec::new(),
+            format: EachFormat::JsonRecords,
+            item: None,
+            fields: BTreeMap::from([
+                ("bad-hyphen".to_owned(), FieldType::Text),
+                ("type".to_owned(), FieldType::Number),
+            ]),
+            timeout: None,
+        });
+        let mut unused_item = step(&["echo plain"], &["**"], &[], &[]);
+        unused_item.each = Some(Each {
+            run: vec!["echo '[]'".to_owned()],
+            exec: Vec::new(),
+            format: EachFormat::JsonList,
+            item: None,
+            fields: BTreeMap::new(),
+            timeout: None,
+        });
+        let mut unknown_param = step(&["echo '{{item}}' '{{ghost}}'"], &["**"], &[], &[]);
+        unknown_param.each = Some(Each {
+            run: vec!["echo '[]'".to_owned()],
+            exec: Vec::new(),
+            format: EachFormat::JsonList,
+            item: None,
+            fields: BTreeMap::new(),
+            timeout: None,
+        });
+        let mut mat_collide = step(&["echo '{{pkg}}'"], &["**"], &[], &[]);
+        mat_collide.matrix.axes =
+            BTreeMap::from([("pkg".to_owned(), MatrixAxis::Values(vec!["a".to_owned()]))]);
+        mat_collide.each = Some(Each {
+            run: vec!["echo '[]'".to_owned()],
+            exec: Vec::new(),
+            format: EachFormat::JsonList,
+            item: Some("pkg".to_owned()),
+            fields: BTreeMap::new(),
+            timeout: None,
+        });
+
+        let err = Steps::new(BTreeMap::from([
+            ("no-cmd".to_owned(), no_cmd),
+            ("bad-rec".to_owned(), bad_records),
+            ("bad-field".to_owned(), bad_field),
+            ("unused".to_owned(), unused_item),
+            ("unknown".to_owned(), unknown_param),
+            ("collide".to_owned(), mat_collide),
+        ]))
+        .expect_err("must refuse invalid each definitions");
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`no-cmd` `each` has no command"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`no-cmd` `each` has `timeout"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("cannot also declare `fields`"))
+        );
+        assert!(err.iter().any(|m| m.contains("item name `BadName`")));
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`bad-rec` `each` gives both"))
+        );
+        assert!(err.iter().any(|m| m.contains("cannot also set `item`")));
+        assert!(
+            err.iter()
+                .any(|m| m.contains("must declare at least one field"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("field `bad-hyphen` is invalid"))
+        );
+        assert!(err.iter().any(|m| m.contains("field `type` is invalid")));
+        assert!(
+            err.iter()
+                .any(|m| m.contains("never references its item parameter"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`{{ghost}}`, which is not declared in `each`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("uses `pkg` in both `matrix` and `each`"))
+        );
+
+        // Valid static matrix + dynamic `each` preserves `{{shard}}` while substituting `{{os}}`.
+        let mut combined = step(&["echo '{{os}}:{{shard}}'"], &["**"], &[], &[]);
+        combined.matrix.axes = BTreeMap::from([(
+            "os".to_owned(),
+            MatrixAxis::Values(vec!["linux".to_owned(), "mac".to_owned()]),
+        )]);
+        combined.each = Some(Each {
+            run: vec!["echo '[\"{{os}}-1\"]'".to_owned()],
+            exec: Vec::new(),
+            format: EachFormat::JsonList,
+            item: Some("shard".to_owned()),
+            fields: BTreeMap::new(),
+            timeout: Some("10s".to_owned()),
+        });
+        let ok = Steps::new(BTreeMap::from([("run".to_owned(), combined)])).expect("sound");
+        assert_eq!(ok.all()["run-linux"].run, ["echo 'linux:{{shard}}'"]);
+        assert_eq!(
+            ok.all()["run-linux"].each.as_ref().unwrap().run,
+            ["echo '[\"linux-1\"]'"]
+        );
+        let plan = ok
+            .plan(
+                crate::Selection::Everything {
+                    reason: "`everything` is set".to_owned(),
+                },
+                std::iter::empty(),
+            )
+            .expect("planned");
+        assert!(plan.steps["run-linux"].dynamic);
+        assert!(plan.steps["run-mac"].dynamic);
     }
 }

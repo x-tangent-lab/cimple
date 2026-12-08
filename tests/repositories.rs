@@ -1778,6 +1778,111 @@ fn cli_supports_runtime_guards() {
     assert!(out.contains("built-mod"), "{out}");
 }
 
+/// CLI end-to-end test for `[step.<name>.each]` with both `format = "json-list"`
+/// and `format = "json-records"` (including typed fields), `plan` (`dynamic: true`),
+/// `machine` (`for E in ITEMS`), `run --results`, and format-mismatch error output.
+#[test]
+fn cli_supports_dynamic_each() {
+    let folder = repository("dynamic-each");
+    write(
+        &folder,
+        &[
+            (
+                "cimple.toml",
+                "[step.shards]\n\
+                 run = \"echo shard={{path}}:n={{workers}}\"\n\
+                 files = [\"src/**\"]\n\
+                 [step.shards.each]\n\
+                 run = \"cat shards.json\"\n\
+                 format = \"json-records\"\n\
+                 [step.shards.each.fields]\n\
+                 path = \"text\"\n\
+                 workers = \"number\"\n\
+                 \n\
+                 [step.pkgs]\n\
+                 run = \"echo pkg={{pkg}}\"\n\
+                 files = [\"src/**\"]\n\
+                 [step.pkgs.each]\n\
+                 run = \"printf '[\\\"one\\\",\\\"two\\\"]'\"\n\
+                 format = \"json-list\"\n\
+                 item = \"pkg\"\n",
+            ),
+            ("src/a.txt", "v1\n"),
+            (
+                "shards.json",
+                "[{\"path\":\"tests/a\",\"workers\":4},{\"path\":\"tests/b\",\"workers\":2}]\n",
+            ),
+        ],
+    );
+    commit(&folder);
+
+    // `cimple plan` marks dynamic steps with `dynamic: true`.
+    let planned = cimple(&folder, &["plan", "-c", "cimple.toml", "--everything"]);
+    assert_eq!(planned.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&planned.stdout).expect("valid plan JSON");
+    assert!(plan.steps["shards"].dynamic);
+    assert!(plan.steps["pkgs"].dynamic);
+
+    // `cimple machine` emits nominal `type ShardsItem` and `for E in ITEMS`.
+    let printed = cimple(&folder, &["machine", "-c", "cimple.toml", "--everything"]);
+    assert_eq!(printed.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&printed.stdout);
+    assert!(text.contains("type ShardsItem ="), "{text}");
+    assert!(text.contains("for E in ITEMS"), "{text}");
+
+    // `cimple run --results` executes every discovered item and passes.
+    let results_path = folder.join("report.json");
+    let ran = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--results",
+            results_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(out.contains("shard=tests/a:n=4"), "{out}");
+    assert!(out.contains("shard=tests/b:n=2"), "{out}");
+    assert!(out.contains("pkg=one"), "{out}");
+    assert!(out.contains("pkg=two"), "{out}");
+    let report: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(&results_path).expect("report"))
+            .expect("valid report JSON");
+    assert!(report.passed);
+    assert_eq!(report.steps["shards"].status, cimple::StepStatus::Passed);
+    assert_eq!(report.steps["pkgs"].status, cimple::StepStatus::Passed);
+
+    // Bad JSON type produces a clear format error and non-zero exit status.
+    write(
+        &folder,
+        &[(
+            "shards.json",
+            "[{\"path\":\"tests/a\",\"workers\":\"bad\"}]\n",
+        )],
+    );
+    let failed = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "shards",
+        ],
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&failed.stdout);
+    assert!(
+        out.contains("field `workers` expected integer, got string"),
+        "{out}"
+    );
+}
+
 /// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the
 /// child process tree of running steps without leaving orphans.
 #[cfg(unix)]

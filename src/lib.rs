@@ -12,9 +12,10 @@
 //! 2. **Describe and validate steps**:
 //!    Build [`Step`] definitions (with shell `run` or no-shell `exec`, ordered
 //!    `files` patterns, hard `needs`, soft `after`, `dir`, `env`, `timeout`,
-//!    `retries`, `allow_failure`, `meta`, optional runtime [`Guard`], and
-//!    optional [`Matrix`] / [`MatrixAxis`] parameter matrices), optional
-//!    end-of-run [`FinallyStep`] steps
+//!    `retries`, `allow_failure`, `meta`, optional runtime [`Guard`], optional
+//!    dynamic [`Each`] fan-out ([`EachFormat`], [`FieldType`]), and optional
+//!    [`Matrix`] / [`MatrixAxis`] parameter matrices), optional end-of-run
+//!    [`FinallyStep`] steps
 //!    ([`FinallyOn`]), shared [`Defaults`], named file sets (`[files]`), and
 //!    named step groups (`[groups]`), and validate them all at once with
 //!    [`Steps::from_description`] (or the shorthands [`Steps::new`] and
@@ -59,5 +60,6 @@ pub use crate::made::Made;
 pub use crate::plan::{Plan, Selection, StepPlan};
 pub use crate::run::{Cancel, End, Report, RunOptions, StepResult, StepStatus, Stream, Told};
 pub use crate::steps::{
-    Defaults, Description, FinallyOn, FinallyStep, Guard, Matrix, MatrixAxis, Need, Step, Steps,
+    Defaults, Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard, Matrix,
+    MatrixAxis, Need, Step, Steps,
 };
