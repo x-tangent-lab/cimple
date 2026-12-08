@@ -27,7 +27,7 @@ struct Cli {
     /// Named reusable step groups, referenced as `@name` in `needs`, `after`, and `--only`.
     #[clic(default)]
     groups: BTreeMap<String, Vec<String>>,
-    /// Shared default settings (`dir`, `env`, `timeout`, `retries`) inherited by steps.
+    /// Shared default settings (`dir`, `env`, `timeout`, `retries`, `meta`) inherited by steps.
     #[clic(default)]
     defaults: Serde<Defaults>,
     /// The steps, by name.

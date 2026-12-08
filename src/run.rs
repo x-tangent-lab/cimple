@@ -107,8 +107,8 @@ pub enum StepStatus {
 
 /// Structured outcome of one step in a [`Report`].
 ///
-/// `timed_out` (when `false`) and `exit_status` (when `None`) are omitted
-/// from JSON output.
+/// `timed_out` (when `false`), `exit_status` (when `None`), and empty `meta`
+/// are omitted from JSON output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepResult {
     /// Final outcome of the step.
@@ -123,6 +123,10 @@ pub struct StepResult {
     pub attempts: u32,
     /// Cumulative elapsed duration across completed attempts, in milliseconds.
     pub duration_ms: u64,
+    /// Opaque user-defined metadata attached to this step (resolved from
+    /// `[defaults.meta]` and `[step.<name>.meta]`, with matrix parameters substituted).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
 }
 
 /// Structured summary of a completed run, serializable as JSON.
@@ -162,8 +166,8 @@ impl Report {
     pub fn not_needed(steps: &Steps, duration: Duration) -> Report {
         let steps = steps
             .all()
-            .keys()
-            .map(|name| {
+            .iter()
+            .map(|(name, step)| {
                 (
                     name.clone(),
                     StepResult {
@@ -172,6 +176,7 @@ impl Report {
                         exit_status: None,
                         attempts: 0,
                         duration_ms: 0,
+                        meta: step.meta.clone(),
                     },
                 )
             })
@@ -466,7 +471,7 @@ impl Made {
         let duration = started_at.elapsed();
 
         let mut steps = BTreeMap::new();
-        for name in all_steps.all().keys() {
+        for (name, step) in all_steps.all() {
             let rec = recorded.remove(name).unwrap_or_default();
             let status = match ends.get(name) {
                 Some(End::Passed) => StepStatus::Passed,
@@ -483,6 +488,7 @@ impl Made {
                     exit_status: rec.exit_status,
                     attempts: rec.attempts,
                     duration_ms: millis(rec.duration),
+                    meta: step.meta.clone(),
                 },
             );
         }
@@ -501,6 +507,7 @@ impl Made {
                     exit_status: rec.exit_status,
                     attempts: rec.attempts,
                     duration_ms: millis(rec.duration),
+                    meta: BTreeMap::new(),
                 }
             });
         }
@@ -903,6 +910,57 @@ mod tests {
                 .steps
                 .values()
                 .all(|s| s.status == StepStatus::NotNeeded && s.attempts == 0)
+        );
+        assert!(!json.contains("\"meta\""));
+
+        // Metadata propagates into both `run_report` and `Report::not_needed`.
+        let tagged = Steps::new(BTreeMap::from([
+            (
+                "run-me".to_owned(),
+                Step {
+                    run: vec!["true".to_owned()],
+                    meta: BTreeMap::from([("pool".to_owned(), "primary".to_owned())]),
+                    ..Step::default()
+                },
+            ),
+            (
+                "skip-me".to_owned(),
+                Step {
+                    run: vec!["true".to_owned()],
+                    meta: BTreeMap::from([("pool".to_owned(), "secondary".to_owned())]),
+                    ..Step::default()
+                },
+            ),
+        ]))
+        .expect("sound");
+        let tagged_made = tagged
+            .machine(["run-me"])
+            .expect("written")
+            .expect("non-empty");
+        let tagged_report = tagged_made
+            .run_report(&tagged, &RunOptions::default(), |_| ())
+            .expect("runs");
+        assert_eq!(
+            tagged_report.steps["run-me"]
+                .meta
+                .get("pool")
+                .map(String::as_str),
+            Some("primary")
+        );
+        assert_eq!(
+            tagged_report.steps["skip-me"]
+                .meta
+                .get("pool")
+                .map(String::as_str),
+            Some("secondary")
+        );
+        let tagged_empty = Report::not_needed(&tagged, std::time::Duration::from_millis(1));
+        assert_eq!(
+            tagged_empty.steps["run-me"]
+                .meta
+                .get("pool")
+                .map(String::as_str),
+            Some("primary")
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -203,8 +203,8 @@ impl<'de> Deserialize<'de> for Matrix {
 /// expanded across the Cartesian product of its axes (ordered alphabetically
 /// by parameter name). Each instance is named `<step>-<label1>-<label2>...`,
 /// and `{{param}}` placeholders in `run`, `exec`, `files`, `needs`, `after`,
-/// `dir`, and `env` values are substituted with that instance's values. Use
-/// `{{{{` to write a literal `{{` inside a matrix template.
+/// `dir`, `env`, and `meta` values are substituted with that instance's values.
+/// Use `{{{{` to write a literal `{{` inside a matrix template.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -252,6 +252,11 @@ pub struct Step {
     /// block downstream dependents.
     #[serde(default)]
     pub allow_failure: bool,
+    /// Optional opaque string metadata attached to this step, merged over
+    /// [`Defaults::meta`] and forwarded verbatim to [`Plan`](crate::Plan) and
+    /// [`Report`](crate::Report) JSON.
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
 }
 
 /// Shared default settings inherited by every [`Step`] that leaves the
@@ -272,6 +277,10 @@ pub struct Defaults {
     /// Default number of retries after an initial failure or timeout.
     #[serde(default)]
     pub retries: Option<u32>,
+    /// Default opaque string metadata merged under each step's own `meta`
+    /// (step keys win on conflict).
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
 }
 
 /// When an end-of-run `[finally.<name>]` step runs after the main phase.
@@ -330,6 +339,11 @@ pub struct FinallyStep {
     /// block downstream `finally` dependents.
     #[serde(default)]
     pub allow_failure: bool,
+    /// Optional opaque string metadata attached to this step, merged over
+    /// [`Defaults::meta`] and forwarded verbatim to [`Plan`](crate::Plan) and
+    /// [`Report`](crate::Report) JSON.
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
 }
 
 impl FinallyStep {
@@ -349,6 +363,7 @@ impl FinallyStep {
                 retries: self.retries,
                 matrix: self.matrix,
                 allow_failure: self.allow_failure,
+                meta: self.meta,
             },
         )
     }
@@ -619,6 +634,7 @@ impl Steps {
             &defaults.env,
             defaults.timeout.as_deref(),
             defaults.retries,
+            &defaults.meta,
             &mut wrong,
         );
         if raw_steps.is_empty() && raw_finally.is_empty() {
@@ -936,6 +952,11 @@ impl Steps {
                 merged.extend(std::mem::take(&mut step.env));
                 step.env = merged;
             }
+            if !defaults.meta.is_empty() {
+                let mut merged = defaults.meta.clone();
+                merged.extend(std::mem::take(&mut step.meta));
+                step.meta = merged;
+            }
             if step.timeout.is_none() {
                 step.timeout = defaults.timeout.clone();
             }
@@ -1218,6 +1239,7 @@ fn check_matrix(
         .chain(&step.after)
         .chain(step.dir.iter())
         .chain(step.env.values())
+        .chain(step.meta.values())
     {
         for seg in parse_template(text) {
             if let Segment::Param(p) = seg
@@ -1278,6 +1300,11 @@ fn instantiate_step(template: &Step, args: &BTreeMap<String, String>) -> Step {
         retries: template.retries,
         matrix: Matrix::default(),
         allow_failure: template.allow_failure,
+        meta: template
+            .meta
+            .iter()
+            .map(|(k, v)| (k.clone(), sub(v)))
+            .collect(),
     }
 }
 
@@ -1370,14 +1397,15 @@ fn compile_entries(entries: &[String], groups: &BTreeMap<String, Vec<Rule>>) -> 
         .collect()
 }
 
-/// Validates shared execution controls (`dir`, `env`, `timeout`, `retries`)
-/// on either `defaults` or a named step.
+/// Validates shared execution controls (`dir`, `env`, `timeout`, `retries`,
+/// `meta`) on either `defaults` or a named step.
 fn check_controls(
     owner: &str,
     dir: Option<&str>,
     env: &BTreeMap<String, String>,
     timeout: Option<&str>,
     retries: Option<u32>,
+    meta: &BTreeMap<String, String>,
     wrong: &mut Vec<String>,
 ) {
     if let Some(dir) = dir
@@ -1394,6 +1422,9 @@ fn check_controls(
                 "`{owner}` has an invalid environment variable name `{key}`"
             ));
         }
+    }
+    if meta.contains_key("") {
+        wrong.push(format!("`{owner}` has an empty metadata key in `meta`"));
     }
     if let Some(raw) = timeout
         && parse_duration(raw).is_none()
@@ -1450,6 +1481,7 @@ fn refused_concrete(
         &step.env,
         step.timeout.as_deref(),
         step.retries,
+        &step.meta,
         &mut wrong,
     );
     for pattern in &step.files {
@@ -1705,6 +1737,7 @@ mod tests {
                 env: BTreeMap::from([("NO=EQ".to_owned(), "1".to_owned())]),
                 timeout: Some("0s".to_owned()),
                 retries: Some(u32::MAX),
+                ..Defaults::default()
             },
             steps: BTreeMap::from([("ok".to_owned(), step(&["true"], &["**"], &[], &[]))]),
             ..Description::default()
@@ -1726,6 +1759,7 @@ mod tests {
             ]),
             timeout: Some("5m".to_owned()),
             retries: Some(2),
+            ..Defaults::default()
         };
         let mut custom = step(&["true"], &["**"], &[], &[]);
         custom.dir = Some(".".to_owned());
@@ -2141,5 +2175,114 @@ mod tests {
         assert!(steps.groups()["empty"].is_empty());
         assert_eq!(steps.all()["pack"].needs, ["fmt", "lint", "mat-a", "mat-b"]);
         assert_eq!(steps.all()["pack"].after, ["fmt", "lint"]);
+    }
+
+    #[test]
+    fn meta_validates_inherits_overrides_and_substitutes_matrix_params() {
+        // Empty metadata key is refused in both defaults and steps.
+        let mut bad_step = step(&["true"], &["**"], &[], &[]);
+        bad_step.meta.insert(String::new(), "x".to_owned());
+        let bad = Steps::from_description(Description {
+            defaults: Defaults {
+                meta: BTreeMap::from([(String::new(), "d".to_owned())]),
+                ..Defaults::default()
+            },
+            steps: BTreeMap::from([("a".to_owned(), bad_step)]),
+            ..Description::default()
+        })
+        .expect_err("must refuse empty meta keys");
+        assert!(
+            bad.iter()
+                .any(|m| m.contains("`defaults` has an empty metadata key"))
+        );
+        assert!(
+            bad.iter()
+                .any(|m| m.contains("`a` has an empty metadata key"))
+        );
+
+        // Unknown matrix placeholder inside `meta` is refused.
+        let mut bad_mat = step(&["echo {{x}}"], &["**"], &[], &[]);
+        bad_mat.matrix.axes =
+            BTreeMap::from([("x".to_owned(), MatrixAxis::Values(vec!["a".to_owned()]))]);
+        bad_mat
+            .meta
+            .insert("pool".to_owned(), "{{nope}}".to_owned());
+        let bad = Steps::new(BTreeMap::from([("m".to_owned(), bad_mat)]))
+            .expect_err("must refuse unknown placeholder in meta");
+        assert!(bad.iter().any(|m| m.contains("`{{nope}}`")));
+
+        // Valid defaults merge, per-step override, matrix substitution, and finally meta.
+        let mut override_step = step(&["true"], &["**"], &[], &[]);
+        override_step
+            .meta
+            .insert("pool".to_owned(), "fast".to_owned());
+        let mut mat = step(&["echo {{os}}"], &["**"], &[], &[]);
+        mat.matrix.axes = BTreeMap::from([(
+            "os".to_owned(),
+            MatrixAxis::Values(vec!["linux".to_owned(), "mac".to_owned()]),
+        )]);
+        mat.meta.insert("pool".to_owned(), "{{os}}-pool".to_owned());
+        let steps = Steps::from_description(Description {
+            defaults: Defaults {
+                meta: BTreeMap::from([
+                    ("pool".to_owned(), "default".to_owned()),
+                    ("tier".to_owned(), "ci".to_owned()),
+                ]),
+                ..Defaults::default()
+            },
+            steps: BTreeMap::from([
+                ("plain".to_owned(), step(&["true"], &["**"], &[], &[])),
+                ("over".to_owned(), override_step),
+                ("mat".to_owned(), mat),
+            ]),
+            finally: BTreeMap::from([(
+                "clean".to_owned(),
+                FinallyStep {
+                    run: vec!["true".to_owned()],
+                    files: vec!["**".to_owned()],
+                    meta: BTreeMap::from([("role".to_owned(), "teardown".to_owned())]),
+                    ..FinallyStep::default()
+                },
+            )]),
+            ..Description::default()
+        })
+        .expect("sound");
+
+        assert_eq!(
+            steps.all()["plain"].meta,
+            BTreeMap::from([
+                ("pool".to_owned(), "default".to_owned()),
+                ("tier".to_owned(), "ci".to_owned()),
+            ])
+        );
+        assert_eq!(
+            steps.all()["over"].meta,
+            BTreeMap::from([
+                ("pool".to_owned(), "fast".to_owned()),
+                ("tier".to_owned(), "ci".to_owned()),
+            ])
+        );
+        assert_eq!(
+            steps.all()["mat-linux"].meta,
+            BTreeMap::from([
+                ("pool".to_owned(), "linux-pool".to_owned()),
+                ("tier".to_owned(), "ci".to_owned()),
+            ])
+        );
+        assert_eq!(
+            steps.all()["mat-mac"].meta,
+            BTreeMap::from([
+                ("pool".to_owned(), "mac-pool".to_owned()),
+                ("tier".to_owned(), "ci".to_owned()),
+            ])
+        );
+        assert_eq!(
+            steps.all()["clean"].meta,
+            BTreeMap::from([
+                ("pool".to_owned(), "default".to_owned()),
+                ("role".to_owned(), "teardown".to_owned()),
+                ("tier".to_owned(), "ci".to_owned()),
+            ])
+        );
     }
 }

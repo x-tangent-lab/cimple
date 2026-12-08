@@ -12,7 +12,7 @@
 //! 2. **Describe and validate steps**:
 //!    Build [`Step`] definitions (with shell `run` or no-shell `exec`, ordered
 //!    `files` patterns, hard `needs`, soft `after`, `dir`, `env`, `timeout`,
-//!    `retries`, `allow_failure`, and optional [`Matrix`] / [`MatrixAxis`]
+//!    `retries`, `allow_failure`, `meta`, and optional [`Matrix`] / [`MatrixAxis`]
 //!    parameter matrices), optional end-of-run [`FinallyStep`] steps
 //!    ([`FinallyOn`]), shared [`Defaults`], named file sets (`[files]`), and
 //!    named step groups (`[groups]`), and validate them all at once with
