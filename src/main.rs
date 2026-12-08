@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cimple::{Cancel, End, Report, RunOptions, Selection, Step, StepStatus, Steps, Told};
+use cimple::{
+    Cancel, Defaults, Description, End, Report, RunOptions, Selection, Step, StepStatus, Steps,
+    Told,
+};
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
 /// Run the steps that a change needs.
@@ -21,6 +24,9 @@ struct Cli {
     /// Named reusable file pattern sets, referenced as `@name` in step `files`.
     #[clic(default)]
     files: BTreeMap<String, Vec<String>>,
+    /// Shared default settings (`dir`, `env`, `timeout`, `retries`) inherited by steps.
+    #[clic(default)]
+    defaults: Serde<Defaults>,
     /// The steps, by name.
     #[clic(default)]
     step: BTreeMap<String, Serde<Step>>,
@@ -86,11 +92,15 @@ fn main() -> ExitCode {
         }
         Ok(Outcome::Run(parsed)) => {
             let cli = parsed.value;
-            let steps = cli
-                .step
-                .into_iter()
-                .map(|(name, step)| (name, step.into_inner()))
-                .collect();
+            let description = Description {
+                files: cli.files,
+                defaults: cli.defaults.into_inner(),
+                steps: cli
+                    .step
+                    .into_iter()
+                    .map(|(name, step)| (name, step.into_inner()))
+                    .collect(),
+            };
             let controls = Controls {
                 only: cli.only,
                 jobs: cli.jobs,
@@ -101,8 +111,7 @@ fn main() -> ExitCode {
             };
             let status = act(
                 cli.command,
-                steps,
-                cli.files,
+                description,
                 cli.base,
                 cli.everything,
                 &controls,
@@ -129,15 +138,14 @@ fn main() -> ExitCode {
 /// 0 when no step failed, 1 when one did, or 128 + signal when stopped.
 fn act(
     command: Command,
-    steps: BTreeMap<String, Step>,
-    file_sets: BTreeMap<String, Vec<String>>,
+    description: Description,
     base: Option<String>,
     everything: bool,
     controls: &Controls,
     config_files: &[PathBuf],
 ) -> Result<u8, Vec<String>> {
     let one = |wrong: String| vec![wrong];
-    let steps = Steps::with_files(steps, file_sets)?;
+    let steps = Steps::from_description(description)?;
     let (work_dir, selection) = if everything {
         let dir = cimple::root(Path::new(".")).unwrap_or_else(|_| PathBuf::from("."));
         (
