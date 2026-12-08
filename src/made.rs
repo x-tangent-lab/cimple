@@ -15,7 +15,8 @@ use machine::{Diagnostic, Does, Flat, Program};
 use crate::order::{self, Scheduled};
 use crate::plan::Plan;
 use crate::steps::{
-    FinallyOn, Guard, Segment, SkipOn, Step, Steps, TemplateSpec, WHOLE, parse_template,
+    Each, EachFormat, FieldType, FinallyOn, Guard, Segment, SkipOn, Step, Steps, TemplateSpec,
+    WHOLE, parse_template,
 };
 
 /// Role of a `Does::Work` state inside a compiled [`Made`] flat machine.
@@ -25,6 +26,10 @@ pub(crate) enum WorkRole {
     Step,
     /// The step's runtime guard (`guard.run` or `guard.exec`).
     Guard,
+    /// The discovery command of a dynamic `each` step (`each.run` or `each.exec`).
+    Discover,
+    /// One parallel item invocation inside a dynamic `each` fan-out.
+    EachItem,
 }
 
 /// Ownership and role of one `Does::Work` state in `Made::flat`.
@@ -42,6 +47,7 @@ pub(crate) struct StepMeta {
     pub(crate) retries: u32,
     pub(crate) allow_failure: bool,
     pub(crate) guard_skip: Option<SkipOn>,
+    pub(crate) each: Option<Each>,
 }
 
 /// A compiled `machine` representing the needed steps and their DAG order.
@@ -57,6 +63,7 @@ pub struct Made {
     pub steps: Vec<String>,
     pub(crate) flat: Flat,
     pub(crate) state_work: BTreeMap<String, StateWork>,
+    pub(crate) foreach_prefixes: Vec<(String, String)>,
     pub(crate) step_meta: BTreeMap<String, StepMeta>,
     pub(crate) main_steps: BTreeSet<String>,
     pub(crate) failure_only: BTreeSet<String>,
@@ -195,9 +202,13 @@ impl Steps {
                     allow_failure: step.allow_failure,
                     guard_skip: guard_active
                         .then(|| self.guard_skip(name).expect("validated").clone()),
+                    each: step.each.clone(),
                 },
             );
-            if !guard_active && let Some(binding) = self.binding(name) {
+            if !guard_active
+                && step.each.is_none()
+                && let Some(binding) = self.binding(name)
+            {
                 by_template
                     .entry(binding.template.as_str())
                     .or_default()
@@ -208,7 +219,7 @@ impl Steps {
         // Decide which matrix templates compile to one shared parameterized
         // machine definition (`template(PARAM, ...) = ...` or nominal record
         // `template(ROW: TemplateRow) = ...`) vs concrete per-instance
-        // definitions (for guarded instances or multi-command `run` with quotes).
+        // definitions (for guarded/dynamic instances or multi-command `run` with quotes).
         let mut shared_templates: BTreeMap<&str, SharedTemplate> = BTreeMap::new();
         let mut used_types: BTreeSet<String> = BTreeSet::new();
         for (&tmpl_name, instances) in &by_template {
@@ -222,10 +233,17 @@ impl Steps {
             }
         }
 
+        let mut reserved_names: BTreeSet<String> = needed.iter().map(|&k| k.to_owned()).collect();
+        reserved_names.extend(shared_templates.keys().map(|&k| k.to_owned()));
+        reserved_names.insert(WHOLE.to_owned());
+
+        let mut need_all = false;
+        let mut need_fail_fast = false;
+
         // Emit record type definitions first, then machine definitions in
         // sorted name order (templates and plain/concrete steps).
         let mut type_defs: Vec<Definition> = Vec::new();
-        let mut def_map: BTreeMap<&str, MachineDefinition> = BTreeMap::new();
+        let mut def_map: BTreeMap<String, MachineDefinition> = BTreeMap::new();
         for (&tmpl_name, shared) in &shared_templates {
             let spec = self.template_spec(tmpl_name).expect("validated template");
             if let Some(record) = &shared.row_record {
@@ -244,33 +262,65 @@ impl Steps {
                     place: Place::default(),
                 }));
             }
-            def_map.insert(tmpl_name, template_machine(tmpl_name, spec, shared));
+            def_map.insert(
+                tmpl_name.to_owned(),
+                template_machine(tmpl_name, spec, shared),
+            );
         }
         for &name in &needed {
-            let guard_active = active_guards.contains(name) && self.all()[name].guard.is_some();
+            let step = &self.all()[name];
+            let guard_active = active_guards.contains(name) && step.guard.is_some();
             if !guard_active
+                && step.each.is_none()
                 && let Some(binding) = self.binding(name)
                 && shared_templates.contains_key(binding.template.as_str())
             {
                 continue;
             }
-            let step = &self.all()[name];
             let timeout = self.timeout(name);
             let guard_spec = guard_active.then(|| GuardSpec {
                 step: guard_work(step.guard.as_ref().expect("guard present")),
                 timeout: self.guard_timeout(name),
                 skip: self.guard_skip(name).expect("validated skip_on"),
             });
-            def_map.insert(name, step_machine(name, step, timeout, guard_spec));
+            if let Some(each) = &step.each {
+                let use_ff = fail_fast && self.finally_on(name).is_none();
+                if use_ff {
+                    need_fail_fast = true;
+                } else {
+                    need_all = true;
+                }
+                let built = build_each_step_machine(
+                    name,
+                    step,
+                    each,
+                    timeout,
+                    self.each_timeout(name),
+                    guard_spec,
+                    use_ff,
+                    &mut used_types,
+                    &mut reserved_names,
+                );
+                if let Some(ty_def) = built.item_type {
+                    type_defs.push(Definition::Type(ty_def));
+                }
+                def_map.insert(built.worker.name.clone(), built.worker);
+                def_map.insert(name.to_owned(), built.outer);
+            } else {
+                def_map.insert(
+                    name.to_owned(),
+                    step_machine(name, step, timeout, guard_spec),
+                );
+            }
         }
-        let mut reserved_names: BTreeSet<String> = def_map.keys().map(|&k| k.to_owned()).collect();
-        reserved_names.insert(WHOLE.to_owned());
         let mut definitions: Vec<Definition> = type_defs;
         definitions.extend(def_map.into_values().map(Definition::Machine));
 
         let step_call = |name: &str, labeled: bool| -> Term {
-            let guard_active = active_guards.contains(name) && self.all()[name].guard.is_some();
+            let step = &self.all()[name];
+            let guard_active = active_guards.contains(name) && step.guard.is_some();
             if !guard_active
+                && step.each.is_none()
                 && let Some(binding) = self.binding(name)
                 && let Some(shared) = shared_templates.get(binding.template.as_str())
             {
@@ -317,8 +367,6 @@ impl Steps {
             }
         };
 
-        let mut need_all = false;
-        let mut need_fail_fast = false;
         let mut helper_defs: Vec<MachineDefinition> = Vec::new();
         let mut run_all_name: Option<String> = None;
         let mut run_ff_name: Option<String> = None;
@@ -627,23 +675,46 @@ impl Steps {
             .copied()
             .filter(|name| active_guards.contains(name) && self.all()[*name].guard.is_some())
             .collect();
+        let dynamic_set: BTreeSet<&str> = needed
+            .iter()
+            .copied()
+            .filter(|name| self.all()[*name].each.is_some())
+            .collect();
         let mut state_work = BTreeMap::new();
+        let mut foreach_prefixes = Vec::new();
         if !two_phase {
             let ordered = if !main_ordered.is_empty() {
                 &main_ordered
             } else {
                 &always_ordered
             };
-            index_work_states(&flat, ordered, &guarded_set, &mut state_work);
+            index_work_states(
+                &flat,
+                ordered,
+                &guarded_set,
+                &dynamic_set,
+                &mut state_work,
+                &mut foreach_prefixes,
+            );
         } else {
-            index_phase_states(&flat, "main", &main_ordered, &guarded_set, &mut state_work);
+            index_phase_states(
+                &flat,
+                "main",
+                &main_ordered,
+                &guarded_set,
+                &dynamic_set,
+                &mut state_work,
+                &mut foreach_prefixes,
+            );
             if !always_ordered.is_empty() {
                 index_phase_states(
                     &flat,
                     "finally-pass",
                     &always_ordered,
                     &guarded_set,
+                    &dynamic_set,
                     &mut state_work,
+                    &mut foreach_prefixes,
                 );
             }
             if main_can_fail {
@@ -652,7 +723,9 @@ impl Steps {
                     "finally-fail",
                     &fail_cleanup_ordered,
                     &guarded_set,
+                    &dynamic_set,
                     &mut state_work,
+                    &mut foreach_prefixes,
                 );
             }
         }
@@ -695,6 +768,7 @@ impl Steps {
             steps,
             flat,
             state_work,
+            foreach_prefixes,
             step_meta,
             main_steps,
             failure_only,
@@ -848,13 +922,6 @@ fn build_step_machine(
         head: Head::Named("skipped".to_owned()),
         fields: None,
     };
-    let skipped_end = || Target::End {
-        levels: 1,
-        ending: Some(Ending::Outcome {
-            head: Head::Named("skipped".to_owned()),
-            values: Vec::new(),
-        }),
-    };
     let retry_target = || Target::State {
         name: "run".to_owned(),
         arguments: Vec::new(),
@@ -980,130 +1047,11 @@ fn build_step_machine(
     let mut guard_emits_fail_triple = false;
     let has_guard = guard.is_some();
     if let Some(g) = guard {
-        let mut guard_arms = Vec::new();
-        if g.timeout.is_some() {
-            let target = if allow_failure {
-                allowed_end()
-            } else {
-                guard_emits_timed_out = true;
-                timed_out_end()
-            };
-            guard_arms.push(Arm {
-                early: false,
-                patterns: vec![Pattern::Outcome {
-                    head: Head::Timeout,
-                    fields: None,
-                    bind: None,
-                }],
-                target,
-                place: Place::default(),
-            });
-        }
-        if !g.skip.outputs.is_empty() {
-            let patterns = g
-                .skip
-                .outputs
-                .iter()
-                .map(|text| Pattern::Outcome {
-                    head: Head::Ok,
-                    fields: Some(vec![
-                        PatternField::Literal(Literal::Text(text.clone())),
-                        PatternField::Any,
-                    ]),
-                    bind: None,
-                })
-                .collect();
-            guard_arms.push(Arm {
-                early: false,
-                patterns,
-                target: skipped_end(),
-                place: Place::default(),
-            });
-        }
-        guard_arms.push(Arm {
-            early: false,
-            patterns: vec![Pattern::Outcome {
-                head: Head::Ok,
-                fields: None,
-                bind: None,
-            }],
-            target: Target::State {
-                name: "run".to_owned(),
-                arguments: Vec::new(),
-            },
-            place: Place::default(),
-        });
-        if g.skip.exit_any_nonzero {
-            guard_arms.push(Arm {
-                early: false,
-                patterns: vec![Pattern::Outcome {
-                    head: Head::Fail,
-                    fields: None,
-                    bind: None,
-                }],
-                target: skipped_end(),
-                place: Place::default(),
-            });
-        } else {
-            if !g.skip.exit_codes.is_empty() {
-                let patterns = g
-                    .skip
-                    .exit_codes
-                    .iter()
-                    .map(|&code| Pattern::Outcome {
-                        head: Head::Fail,
-                        fields: Some(vec![
-                            PatternField::Literal(Literal::Number(code)),
-                            PatternField::Any,
-                            PatternField::Any,
-                        ]),
-                        bind: None,
-                    })
-                    .collect();
-                guard_arms.push(Arm {
-                    early: false,
-                    patterns,
-                    target: skipped_end(),
-                    place: Place::default(),
-                });
-            }
-            if allow_failure {
-                guard_arms.push(Arm {
-                    early: false,
-                    patterns: vec![Pattern::Outcome {
-                        head: Head::Fail,
-                        fields: None,
-                        bind: None,
-                    }],
-                    target: allowed_end(),
-                    place: Place::default(),
-                });
-            } else {
-                guard_emits_fail_triple = true;
-                guard_arms.push(Arm {
-                    early: false,
-                    patterns: vec![Pattern::Outcome {
-                        head: Head::Fail,
-                        fields: None,
-                        bind: Some("F".to_owned()),
-                    }],
-                    target: Target::End {
-                        levels: 1,
-                        ending: Some(Ending::Value("F".to_owned())),
-                    },
-                    place: Place::default(),
-                });
-            }
-        }
-        states.push(StateDefinition {
-            name: "guard".to_owned(),
-            parameters: Vec::new(),
-            cap: None,
-            limit: g.timeout.map(Limit::Duration),
-            step: g.step,
-            arms: guard_arms,
-            place: Place::default(),
-        });
+        let (guard_state, timed_out_flag, fail_triple_flag) =
+            build_guard_state(g, allow_failure, "run");
+        guard_emits_timed_out = timed_out_flag;
+        guard_emits_fail_triple = fail_triple_flag;
+        states.push(guard_state);
     }
 
     states.push(StateDefinition {
@@ -1146,6 +1094,526 @@ fn build_step_machine(
             inner: Vec::new(),
         }),
         place: Place::default(),
+    }
+}
+
+/// Builds the `guard` state shared by plain guarded steps (jumping to `"run"`)
+/// and guarded dynamic `each` steps (jumping to `"discover"`).
+///
+/// Returns `(state, emits_timed_out, emits_fail_triple)`.
+fn build_guard_state(
+    g: GuardSpec<'_>,
+    allow_failure: bool,
+    on_ok_state: &str,
+) -> (StateDefinition, bool, bool) {
+    let allowed_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Ok,
+            values: vec![call("allowed-failure")],
+        }),
+    };
+    let timed_out_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Fail,
+            values: vec![call("timed-out")],
+        }),
+    };
+    let skipped_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Named("skipped".to_owned()),
+            values: Vec::new(),
+        }),
+    };
+    let mut emits_timed_out = false;
+    let mut emits_fail_triple = false;
+    let mut guard_arms = Vec::new();
+    if g.timeout.is_some() {
+        let target = if allow_failure {
+            allowed_end()
+        } else {
+            emits_timed_out = true;
+            timed_out_end()
+        };
+        guard_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Timeout,
+                fields: None,
+                bind: None,
+            }],
+            target,
+            place: Place::default(),
+        });
+    }
+    if !g.skip.outputs.is_empty() {
+        let patterns = g
+            .skip
+            .outputs
+            .iter()
+            .map(|text| Pattern::Outcome {
+                head: Head::Ok,
+                fields: Some(vec![
+                    PatternField::Literal(Literal::Text(text.clone())),
+                    PatternField::Any,
+                ]),
+                bind: None,
+            })
+            .collect();
+        guard_arms.push(Arm {
+            early: false,
+            patterns,
+            target: skipped_end(),
+            place: Place::default(),
+        });
+    }
+    guard_arms.push(Arm {
+        early: false,
+        patterns: vec![Pattern::Outcome {
+            head: Head::Ok,
+            fields: None,
+            bind: None,
+        }],
+        target: Target::State {
+            name: on_ok_state.to_owned(),
+            arguments: Vec::new(),
+        },
+        place: Place::default(),
+    });
+    if g.skip.exit_any_nonzero {
+        guard_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Fail,
+                fields: None,
+                bind: None,
+            }],
+            target: skipped_end(),
+            place: Place::default(),
+        });
+    } else {
+        if !g.skip.exit_codes.is_empty() {
+            let patterns = g
+                .skip
+                .exit_codes
+                .iter()
+                .map(|&code| Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: Some(vec![
+                        PatternField::Literal(Literal::Number(code)),
+                        PatternField::Any,
+                        PatternField::Any,
+                    ]),
+                    bind: None,
+                })
+                .collect();
+            guard_arms.push(Arm {
+                early: false,
+                patterns,
+                target: skipped_end(),
+                place: Place::default(),
+            });
+        }
+        if allow_failure {
+            guard_arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: None,
+                    bind: None,
+                }],
+                target: allowed_end(),
+                place: Place::default(),
+            });
+        } else {
+            emits_fail_triple = true;
+            guard_arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: None,
+                    bind: Some("F".to_owned()),
+                }],
+                target: Target::End {
+                    levels: 1,
+                    ending: Some(Ending::Value("F".to_owned())),
+                },
+                place: Place::default(),
+            });
+        }
+    }
+    (
+        StateDefinition {
+            name: "guard".to_owned(),
+            parameters: Vec::new(),
+            cap: None,
+            limit: g.timeout.map(Limit::Duration),
+            step: g.step,
+            arms: guard_arms,
+            place: Place::default(),
+        },
+        emits_timed_out,
+        emits_fail_triple,
+    )
+}
+
+/// Generated `machine` definitions for one dynamic `each` step.
+struct BuiltEach {
+    item_type: Option<TypeDefinition>,
+    worker: MachineDefinition,
+    outer: MachineDefinition,
+}
+
+/// Picks an uppercase parameter name for a dynamic `each` item that avoids
+/// colliding with shell variables referenced in `run`.
+fn unique_each_item_param(run: &[String]) -> String {
+    let conflicts = |candidate: &str| run.iter().any(|cmd| cmd.contains(candidate));
+    if !conflicts("ITEM") {
+        return "ITEM".to_owned();
+    }
+    if !conflicts("EACH_ITEM") {
+        return "EACH_ITEM".to_owned();
+    }
+    for n in 2usize.. {
+        let candidate = format!("EACH_ITEM_{n}");
+        if !conflicts(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Compiles a dynamic `each` step into an optional nominal record `type`, a
+/// per-item worker machine carrying `timeout`/`retries`/`allow_failure`, and
+/// an outer `[guard ->] discover -> fan(ITEMS)` machine using `for E in ITEMS`.
+#[allow(clippy::too_many_arguments)]
+fn build_each_step_machine(
+    name: &str,
+    step: &Step,
+    each: &Each,
+    timeout: Option<Duration>,
+    each_timeout: Option<Duration>,
+    guard: Option<GuardSpec<'_>>,
+    fail_fast: bool,
+    used_types: &mut BTreeSet<String>,
+    reserved_names: &mut BTreeSet<String>,
+) -> BuiltEach {
+    let worker_name = unique_machine_name(&format!("{name}-item"), reserved_names);
+    let item_param = unique_each_item_param(&step.run);
+    let mut targets = BTreeMap::new();
+    let (item_type, elem_type, worker_param) = match each.format {
+        EachFormat::JsonList => {
+            targets.insert(each.item_name().to_owned(), item_param.clone());
+            (
+                None,
+                TypeExpression::Text,
+                Parameter::Value {
+                    name: item_param,
+                    ty: None,
+                    default: None,
+                    place: Place::default(),
+                },
+            )
+        }
+        EachFormat::JsonRecords => {
+            let type_name = unique_pascal_type_name(name, "Item", used_types);
+            let fields = each
+                .fields
+                .iter()
+                .map(|(field, &ty)| {
+                    targets.insert(field.clone(), format!("{item_param}.{field}"));
+                    Field {
+                        name: field.clone(),
+                        ty: match ty {
+                            FieldType::Text => TypeExpression::Text,
+                            FieldType::Number => TypeExpression::Number,
+                        },
+                    }
+                })
+                .collect();
+            let ty_def = TypeDefinition {
+                name: type_name.clone(),
+                body: TypeBody::Record(fields),
+                place: Place::default(),
+            };
+            (
+                Some(ty_def),
+                TypeExpression::Named(type_name.clone()),
+                Parameter::Value {
+                    name: item_param,
+                    ty: Some(TypeExpression::Named(type_name)),
+                    default: None,
+                    place: Place::default(),
+                },
+            )
+        }
+    };
+
+    let worker_step = work_template_commands(&step.run, &step.exec, &targets);
+    let worker = build_step_machine(
+        &worker_name,
+        vec![worker_param],
+        worker_step,
+        timeout,
+        step.retries.unwrap_or(0),
+        step.allow_failure,
+        None,
+    );
+
+    let list_type = TypeExpression::List(vec![elem_type]);
+    let allowed_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Ok,
+            values: vec![call("allowed-failure")],
+        }),
+    };
+    let timed_out_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Fail,
+            values: vec![call("timed-out")],
+        }),
+    };
+
+    let mut states = Vec::new();
+    let has_guard = guard.is_some();
+    if let Some(g) = guard {
+        let (guard_state, _, _) = build_guard_state(g, step.allow_failure, "discover");
+        states.push(guard_state);
+    }
+
+    // `discover` state: runs discovery command, parses JSON into `[ElemType]`,
+    // or ends cleanly with `bad-each-format` / failure.
+    let mut discover_arms = Vec::new();
+    if each_timeout.is_some() {
+        discover_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Timeout,
+                fields: None,
+                bind: None,
+            }],
+            target: if step.allow_failure {
+                allowed_end()
+            } else {
+                timed_out_end()
+            },
+            place: Place::default(),
+        });
+    }
+    discover_arms.push(Arm {
+        early: false,
+        patterns: vec![Pattern::Outcome {
+            head: Head::Ok,
+            fields: Some(vec![
+                PatternField::Bind {
+                    name: "ITEMS".to_owned(),
+                    ty: Some(list_type.clone()),
+                },
+                PatternField::Any,
+            ]),
+            bind: None,
+        }],
+        target: Target::State {
+            name: "fan".to_owned(),
+            arguments: vec![Argument::Given(Term::Value {
+                name: "ITEMS".to_owned(),
+                field: None,
+                place: Place::default(),
+            })],
+        },
+        place: Place::default(),
+    });
+    if step.allow_failure {
+        discover_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Ok,
+                fields: None,
+                bind: None,
+            }],
+            target: allowed_end(),
+            place: Place::default(),
+        });
+        discover_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Fail,
+                fields: None,
+                bind: None,
+            }],
+            target: allowed_end(),
+            place: Place::default(),
+        });
+    } else {
+        discover_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Ok,
+                fields: Some(vec![
+                    PatternField::Bind {
+                        name: "OUT".to_owned(),
+                        ty: None,
+                    },
+                    PatternField::Any,
+                ]),
+                bind: None,
+            }],
+            target: Target::End {
+                levels: 1,
+                ending: Some(Ending::Outcome {
+                    head: Head::Fail,
+                    values: vec![
+                        call("bad-each-format"),
+                        Term::Value {
+                            name: "OUT".to_owned(),
+                            field: None,
+                            place: Place::default(),
+                        },
+                    ],
+                }),
+            },
+            place: Place::default(),
+        });
+        discover_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Fail,
+                fields: None,
+                bind: Some("F".to_owned()),
+            }],
+            target: Target::End {
+                levels: 1,
+                ending: Some(Ending::Value("F".to_owned())),
+            },
+            place: Place::default(),
+        });
+    }
+    states.push(StateDefinition {
+        name: "discover".to_owned(),
+        parameters: Vec::new(),
+        cap: None,
+        limit: each_timeout.map(Limit::Duration),
+        step: work_commands(&each.run, &each.exec),
+        arms: discover_arms,
+        place: Place::default(),
+    });
+
+    // `fan(ITEMS: [ElemType])` state: dynamic parallel fan-out via `for E in ITEMS`.
+    let combinator = if fail_fast { "fail-fast" } else { "all" };
+    let fan_term = Term::Name {
+        module: None,
+        name: combinator.to_owned(),
+        arguments: Some(vec![Argument::Given(Term::ForEach {
+            body: Box::new(Term::Name {
+                module: None,
+                name: worker_name,
+                arguments: Some(vec![Argument::Given(Term::Value {
+                    name: "E".to_owned(),
+                    field: None,
+                    place: Place::default(),
+                })]),
+                place: Place::default(),
+            }),
+            item: "E".to_owned(),
+            list: Box::new(Term::Value {
+                name: "ITEMS".to_owned(),
+                field: None,
+                place: Place::default(),
+            }),
+            place: Place::default(),
+        })]),
+        place: Place::default(),
+    };
+    let mut fan_arms = vec![Arm {
+        early: false,
+        patterns: vec![Pattern::Outcome {
+            head: Head::Ok,
+            fields: None,
+            bind: None,
+        }],
+        target: Target::End {
+            levels: 1,
+            ending: Some(Ending::Outcome {
+                head: Head::Ok,
+                values: Vec::new(),
+            }),
+        },
+        place: Place::default(),
+    }];
+    if !step.allow_failure {
+        fan_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Fail,
+                fields: None,
+                bind: Some("F".to_owned()),
+            }],
+            target: Target::End {
+                levels: 1,
+                ending: Some(Ending::Value("F".to_owned())),
+            },
+            place: Place::default(),
+        });
+    }
+    states.push(StateDefinition {
+        name: "fan".to_owned(),
+        parameters: vec![Parameter::Value {
+            name: "ITEMS".to_owned(),
+            ty: Some(list_type),
+            default: None,
+            place: Place::default(),
+        }],
+        cap: None,
+        limit: None,
+        step: MachineStep::Run(fan_term),
+        arms: fan_arms,
+        place: Place::default(),
+    });
+
+    let mut end_types = vec![TypeExpression::Outcome {
+        head: Head::Ok,
+        fields: None,
+    }];
+    if has_guard {
+        end_types.push(TypeExpression::Outcome {
+            head: Head::Named("skipped".to_owned()),
+            fields: None,
+        });
+    }
+    if step.allow_failure {
+        end_types.push(TypeExpression::Outcome {
+            head: Head::Ok,
+            fields: Some(vec![TypeField::Literal(Literal::Word(
+                "allowed-failure".to_owned(),
+            ))]),
+        });
+    } else {
+        end_types.push(TypeExpression::Outcome {
+            head: Head::Fail,
+            fields: Some(vec![TypeField::Rest]),
+        });
+    }
+    let outer = MachineDefinition {
+        name: name.to_owned(),
+        type_parameters: Vec::new(),
+        parameters: Vec::new(),
+        ends: Some(TypeExpression::Union(end_types)),
+        body: Body::States(States {
+            shared: Vec::new(),
+            states,
+            inner: Vec::new(),
+        }),
+        place: Place::default(),
+    };
+
+    BuiltEach {
+        item_type,
+        worker,
+        outer,
     }
 }
 
@@ -1255,41 +1723,55 @@ fn guarded_combinator(name: &str, fail_fast: bool, can_fail: bool) -> MachineDef
     }
 }
 
-/// Maps every `Does::Work` state path in `flat` to its owning step name and
-/// role (`Step` or `Guard`), matching branches in `Does::Parallel` positionally
-/// against `ordered`.
+/// Maps every `Does::Work` state path and `Does::ForEach` prefix in `flat` to
+/// its owning step name and role, matching branches in `Does::Parallel`
+/// positionally against `ordered`.
 fn index_work_states(
     flat: &Flat,
     ordered: &[Scheduled<'_>],
     guarded: &BTreeSet<&str>,
+    dynamic: &BTreeSet<&str>,
     out: &mut BTreeMap<String, StateWork>,
+    foreach: &mut Vec<(String, String)>,
 ) {
     if ordered.len() == 1 {
+        let step = ordered[0].step;
         mark_work_states(
             flat,
-            ordered[0].step,
-            guarded.contains(ordered[0].step),
+            step,
+            guarded.contains(step),
+            dynamic.contains(step),
             out,
+            foreach,
         );
         return;
     }
     for step in flat.states().values() {
         if let Does::Parallel(branches) = &step.does {
             for (branch, item) in branches.iter().zip(ordered) {
-                mark_work_states(&branch.flat, item.step, guarded.contains(item.step), out);
+                mark_work_states(
+                    &branch.flat,
+                    item.step,
+                    guarded.contains(item.step),
+                    dynamic.contains(item.step),
+                    out,
+                    foreach,
+                );
             }
         }
     }
 }
 
-/// Maps work states belonging to one phase state (`prefix` or `prefix/...`)
-/// in a two-phase `check` machine against `ordered`.
+/// Maps work states and `Does::ForEach` prefixes belonging to one phase state
+/// (`prefix` or `prefix/...`) in a two-phase `check` machine against `ordered`.
 fn index_phase_states(
     flat: &Flat,
     prefix: &str,
     ordered: &[Scheduled<'_>],
     guarded: &BTreeSet<&str>,
+    dynamic: &BTreeSet<&str>,
     out: &mut BTreeMap<String, StateWork>,
+    foreach: &mut Vec<(String, String)>,
 ) {
     let slash_prefix = format!("{prefix}/");
     for (state, step) in flat.states() {
@@ -1299,7 +1781,7 @@ fn index_phase_states(
         match &step.does {
             Does::Work(_) if ordered.len() == 1 => {
                 let owner = ordered[0].step;
-                let role = work_role(state, guarded.contains(owner));
+                let role = work_role(state, guarded.contains(owner), dynamic.contains(owner));
                 out.insert(
                     state.clone(),
                     StateWork {
@@ -1308,9 +1790,19 @@ fn index_phase_states(
                     },
                 );
             }
+            Does::ForEach(_) if ordered.len() == 1 => {
+                foreach.push((format!("{state}/"), ordered[0].step.to_owned()));
+            }
             Does::Parallel(branches) => {
                 for (branch, item) in branches.iter().zip(ordered) {
-                    mark_work_states(&branch.flat, item.step, guarded.contains(item.step), out);
+                    mark_work_states(
+                        &branch.flat,
+                        item.step,
+                        guarded.contains(item.step),
+                        dynamic.contains(item.step),
+                        out,
+                        foreach,
+                    );
                 }
             }
             _ => {}
@@ -1318,12 +1810,15 @@ fn index_phase_states(
     }
 }
 
-/// Assigns every `Does::Work` state in `flat` (recursively) to `owner`.
+/// Assigns every `Does::Work` state and `Does::ForEach` prefix in `flat`
+/// (recursively) to `owner`.
 fn mark_work_states(
     flat: &Flat,
     owner: &str,
     is_guarded: bool,
+    is_dynamic: bool,
     out: &mut BTreeMap<String, StateWork>,
+    foreach: &mut Vec<(String, String)>,
 ) {
     for (state, step) in flat.states() {
         match &step.does {
@@ -1332,13 +1827,16 @@ fn mark_work_states(
                     state.clone(),
                     StateWork {
                         step: owner.to_owned(),
-                        role: work_role(state, is_guarded),
+                        role: work_role(state, is_guarded, is_dynamic),
                     },
                 );
             }
+            Does::ForEach(_) => {
+                foreach.push((format!("{state}/"), owner.to_owned()));
+            }
             Does::Parallel(branches) => {
                 for branch in branches {
-                    mark_work_states(&branch.flat, owner, is_guarded, out);
+                    mark_work_states(&branch.flat, owner, is_guarded, is_dynamic, out, foreach);
                 }
             }
             _ => {}
@@ -1346,11 +1844,12 @@ fn mark_work_states(
     }
 }
 
-/// Classifies a flattened `Does::Work` state as [`WorkRole::Guard`] when its
-/// owning step has an active guard and the state path ends in `guard`.
-fn work_role(state: &str, is_guarded: bool) -> WorkRole {
+/// Classifies a flattened `Does::Work` state as `Guard`, `Discover`, or `Step`.
+fn work_role(state: &str, is_guarded: bool, is_dynamic: bool) -> WorkRole {
     if is_guarded && (state == "guard" || state.ends_with("/guard")) {
         WorkRole::Guard
+    } else if is_dynamic && (state == "discover" || state.ends_with("/discover")) {
+        WorkRole::Discover
     } else {
         WorkRole::Step
     }
@@ -1431,17 +1930,17 @@ struct RowRecord {
     fields: Vec<(String, String)>,
 }
 
-/// Builds a unique PascalCase `machine` record type name (`<Template>Row`).
-fn unique_record_type_name(template: &str, used: &mut BTreeSet<String>) -> String {
+/// Builds a unique PascalCase `machine` record type name (`<Name><Suffix>`).
+fn unique_pascal_type_name(name: &str, suffix: &str, used: &mut BTreeSet<String>) -> String {
     let mut base = String::new();
-    for part in template.split('-') {
+    for part in name.split('-') {
         let mut chars = part.chars();
         if let Some(first) = chars.next() {
             base.push(first.to_ascii_uppercase());
             base.extend(chars);
         }
     }
-    base.push_str("Row");
+    base.push_str(suffix);
     if used.insert(base.clone()) {
         return base;
     }
@@ -1452,6 +1951,11 @@ fn unique_record_type_name(template: &str, used: &mut BTreeSet<String>) -> Strin
         }
     }
     unreachable!()
+}
+
+/// Builds a unique PascalCase `machine` record type name (`<Template>Row`).
+fn unique_record_type_name(template: &str, used: &mut BTreeSet<String>) -> String {
+    unique_pascal_type_name(template, "Row", used)
 }
 
 /// Builds a valid, unique `machine` record field name (lowercase alphanumeric,
@@ -1563,22 +2067,31 @@ fn render_for_machine(text: &str, targets: &BTreeMap<String, String>, is_command
 /// Compiles a matrix template's `run` or `exec` into a parameterized
 /// `machine` step.
 fn work_template(spec: &TemplateSpec, targets: &BTreeMap<String, String>) -> MachineStep {
-    if !spec.exec.is_empty() {
+    work_template_commands(&spec.run, &spec.exec, targets)
+}
+
+/// Compiles parameterized `run` or `exec` commands into a `machine` step using
+/// `targets` (`cimple` placeholder -> `machine` parameter/field expression).
+fn work_template_commands(
+    run: &[String],
+    exec: &[String],
+    targets: &BTreeMap<String, String>,
+) -> MachineStep {
+    if !exec.is_empty() {
         return MachineStep::Arguments(
-            spec.exec
-                .iter()
+            exec.iter()
                 .map(|arg| render_for_machine(arg, targets, false))
                 .collect(),
         );
     }
-    let needs_args = match spec.run.as_slice() {
+    let needs_args = match run {
         [one] => one.contains('\n') || one.trim() != one || one.ends_with('\\'),
         several => several
             .iter()
             .any(|cmd| cmd.contains('\n') || cmd.ends_with('\\')),
     };
     let is_command = !needs_args;
-    let line = match spec.run.as_slice() {
+    let line = match run {
         [one] => render_for_machine(one, targets, is_command),
         several => {
             let whole = |command: &String| {
@@ -2338,5 +2851,344 @@ mod tests {
         let ff_ends = ff_made.run(|_| ()).expect("runs");
         assert_eq!(ff_ends["skip-fast"], End::Skipped);
         assert_eq!(ff_ends["slow-ok"], End::Passed);
+    }
+
+    #[test]
+    fn dynamic_each_fans_out_validates_format_retries_cancels_and_guards() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        use crate::steps::{
+            Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard,
+        };
+        use crate::{End, RunOptions, StepStatus, Told};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp = std::env::temp_dir().join(format!(
+            "cimple-each-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&temp).expect("temp dir");
+
+        // 1. `json-list` + `json-records` (with `Number` field and `$ITEM` collision
+        //    avoidance) + empty list `[]` + combined `guard` + `each` skip +
+        //    per-item retries + `finally` phase.
+        let retry_flag = temp.join("retry-once.flag");
+        let list_step = Step {
+            run: vec!["printf 'pkg:%s' '{{pkg}}'".to_owned()],
+            files: vec!["**".to_owned()],
+            each: Some(Each {
+                run: vec!["printf '[\"alpha\",\"beta\",\"gamma\"]'".to_owned()],
+                exec: Vec::new(),
+                format: EachFormat::JsonList,
+                item: Some("pkg".to_owned()),
+                fields: BTreeMap::new(),
+                timeout: None,
+            }),
+            ..Step::default()
+        };
+        let records_step = Step {
+            run: vec!["ITEM=keep; printf '%s|%s|%s' \"$ITEM\" '{{path}}' '{{workers}}'".to_owned()],
+            files: vec!["**".to_owned()],
+            each: Some(Each {
+                run: vec![
+                    "printf '[{\"path\":\"a\",\"workers\":4},{\"path\":\"b\",\"workers\":2}]'"
+                        .to_owned(),
+                ],
+                exec: Vec::new(),
+                format: EachFormat::JsonRecords,
+                item: None,
+                fields: BTreeMap::from([
+                    ("path".to_owned(), FieldType::Text),
+                    ("workers".to_owned(), FieldType::Number),
+                ]),
+                timeout: None,
+            }),
+            ..Step::default()
+        };
+        let empty_step = Step {
+            exec: vec!["printf".to_owned(), "%s".to_owned(), "{{item}}".to_owned()],
+            files: vec!["**".to_owned()],
+            each: Some(Each {
+                run: vec!["printf '[]'".to_owned()],
+                exec: Vec::new(),
+                format: EachFormat::JsonList,
+                item: None,
+                fields: BTreeMap::new(),
+                timeout: None,
+            }),
+            ..Step::default()
+        };
+        let guarded_each = Step {
+            run: vec!["echo '{{item}}'".to_owned()],
+            files: vec!["**".to_owned()],
+            guard: Some(Guard {
+                run: vec!["exit 1".to_owned()],
+                ..Guard::default()
+            }),
+            each: Some(Each {
+                run: vec!["echo 'should-not-discover'; exit 9".to_owned()],
+                exec: Vec::new(),
+                format: EachFormat::JsonList,
+                item: None,
+                fields: BTreeMap::new(),
+                timeout: None,
+            }),
+            ..Step::default()
+        };
+        let retried_each = Step {
+            run: vec![format!(
+                "if [ '{{{{item}}}}' = 'flaky' ] && [ ! -f '{}' ]; then touch '{}'; exit 1; fi; echo 'ok:{{{{item}}}}'",
+                retry_flag.display(),
+                retry_flag.display(),
+            )],
+            files: vec!["**".to_owned()],
+            retries: Some(1),
+            each: Some(Each {
+                run: vec!["printf '[\"solid\",\"flaky\"]'".to_owned()],
+                exec: Vec::new(),
+                format: EachFormat::JsonList,
+                item: None,
+                fields: BTreeMap::new(),
+                timeout: None,
+            }),
+            ..Step::default()
+        };
+
+        let steps = Steps::from_description(Description {
+            steps: BTreeMap::from([
+                ("list".to_owned(), list_step),
+                ("records".to_owned(), records_step),
+                ("empty".to_owned(), empty_step),
+                ("guarded".to_owned(), guarded_each),
+                ("retried".to_owned(), retried_each),
+            ]),
+            finally: BTreeMap::from([(
+                "clean".to_owned(),
+                FinallyStep {
+                    on: FinallyOn::Always,
+                    run: vec!["echo clean:{{item}}".to_owned()],
+                    files: vec!["**".to_owned()],
+                    each: Some(Each {
+                        run: vec!["printf '[\"one\"]'".to_owned()],
+                        exec: Vec::new(),
+                        format: EachFormat::JsonList,
+                        item: None,
+                        fields: BTreeMap::new(),
+                        timeout: None,
+                    }),
+                    ..FinallyStep::default()
+                },
+            )]),
+            ..Description::default()
+        })
+        .expect("sound");
+
+        let all_names: Vec<&str> = steps.all().keys().map(String::as_str).collect();
+        let made = steps
+            .machine(all_names)
+            .expect("written")
+            .expect("non-empty");
+        assert!(
+            made.text
+                .contains("type RecordsItem = (path: Text, workers: Number)"),
+            "{}",
+            made.text
+        );
+        assert!(made.text.contains("for E in ITEMS"), "{}", made.text);
+        assert!(
+            made.text.contains("EACH_ITEM: RecordsItem"),
+            "{}",
+            made.text
+        );
+
+        let mut outputs: BTreeMap<String, String> = BTreeMap::new();
+        let report = made
+            .run_report(&steps, &RunOptions::default(), |told| {
+                if let Told::Ended { step, output, .. } = told {
+                    outputs.insert(step.to_owned(), output.to_owned());
+                }
+            })
+            .expect("runs");
+        assert!(report.passed, "{report:?}");
+        assert_eq!(report.steps["list"].status, StepStatus::Passed);
+        for pkg in ["pkg:alpha", "pkg:beta", "pkg:gamma"] {
+            assert!(outputs["list"].contains(pkg), "{}", outputs["list"]);
+        }
+        assert_eq!(report.steps["records"].status, StepStatus::Passed);
+        assert!(
+            outputs["records"].contains("keep|a|4"),
+            "{}",
+            outputs["records"]
+        );
+        assert!(
+            outputs["records"].contains("keep|b|2"),
+            "{}",
+            outputs["records"]
+        );
+        assert_eq!(report.steps["empty"].status, StepStatus::Passed);
+        assert_eq!(report.steps["guarded"].status, StepStatus::Skipped);
+        assert_eq!(report.steps["retried"].status, StepStatus::Passed);
+        assert_eq!(report.steps["retried"].attempts, 2);
+        assert_eq!(report.steps["clean"].status, StepStatus::Passed);
+        assert_eq!(outputs["clean"], "clean:one");
+
+        // 2. Format mismatch diagnostics: bad JSON, wrong type, missing field,
+        //    wrong field type, plus `allow_failure` on bad format and downstream blocking.
+        let bad_cases = Steps::new(BTreeMap::from([
+            (
+                "bad-json".to_owned(),
+                Step {
+                    run: vec!["echo '{{item}}'".to_owned()],
+                    files: vec!["**".to_owned()],
+                    each: Some(Each {
+                        run: vec!["printf 'not json'".to_owned()],
+                        exec: Vec::new(),
+                        format: EachFormat::JsonList,
+                        item: None,
+                        fields: BTreeMap::new(),
+                        timeout: None,
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "after-bad".to_owned(),
+                Step {
+                    run: vec!["echo nope".to_owned()],
+                    files: vec!["**".to_owned()],
+                    needs: vec!["bad-json".to_owned()],
+                    ..Step::default()
+                },
+            ),
+            (
+                "bad-field".to_owned(),
+                Step {
+                    run: vec!["echo '{{path}}:{{workers}}'".to_owned()],
+                    files: vec!["**".to_owned()],
+                    each: Some(Each {
+                        run: vec!["printf '[{\"path\":\"a\",\"workers\":\"four\"}]'".to_owned()],
+                        exec: Vec::new(),
+                        format: EachFormat::JsonRecords,
+                        item: None,
+                        fields: BTreeMap::from([
+                            ("path".to_owned(), FieldType::Text),
+                            ("workers".to_owned(), FieldType::Number),
+                        ]),
+                        timeout: None,
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "missing-field".to_owned(),
+                Step {
+                    run: vec!["echo '{{path}}'".to_owned()],
+                    files: vec!["**".to_owned()],
+                    each: Some(Each {
+                        run: vec!["printf '[{\"path\":\"a\"}]'".to_owned()],
+                        exec: Vec::new(),
+                        format: EachFormat::JsonRecords,
+                        item: None,
+                        fields: BTreeMap::from([
+                            ("path".to_owned(), FieldType::Text),
+                            ("workers".to_owned(), FieldType::Number),
+                        ]),
+                        timeout: None,
+                    }),
+                    ..Step::default()
+                },
+            ),
+            (
+                "allowed-bad".to_owned(),
+                Step {
+                    run: vec!["echo '{{item}}'".to_owned()],
+                    files: vec!["**".to_owned()],
+                    allow_failure: true,
+                    each: Some(Each {
+                        run: vec!["printf '[1, 2]'".to_owned()],
+                        exec: Vec::new(),
+                        format: EachFormat::JsonList,
+                        item: None,
+                        fields: BTreeMap::new(),
+                        timeout: None,
+                    }),
+                    ..Step::default()
+                },
+            ),
+        ]))
+        .expect("sound");
+        let bad_names: Vec<&str> = bad_cases.all().keys().map(String::as_str).collect();
+        let bad_made = bad_cases
+            .machine(bad_names)
+            .expect("written")
+            .expect("non-empty");
+        let mut errs: BTreeMap<String, String> = BTreeMap::new();
+        let bad_ends = bad_made
+            .run(|told| {
+                if let Told::Ended { step, errors, .. } = told {
+                    errs.insert(step.to_owned(), errors.to_owned());
+                }
+            })
+            .expect("runs");
+        assert_eq!(bad_ends["bad-json"], End::Failed);
+        assert!(
+            errs["bad-json"].contains("invalid JSON"),
+            "{}",
+            errs["bad-json"]
+        );
+        assert_eq!(bad_ends["after-bad"], End::Blocked);
+        assert_eq!(bad_ends["bad-field"], End::Failed);
+        assert!(
+            errs["bad-field"].contains("field `workers` expected integer, got string"),
+            "{}",
+            errs["bad-field"]
+        );
+        assert_eq!(bad_ends["missing-field"], End::Failed);
+        assert!(
+            errs["missing-field"].contains("missing required field `workers`"),
+            "{}",
+            errs["missing-field"]
+        );
+        assert_eq!(bad_ends["allowed-bad"], End::AllowedFailure);
+        assert!(
+            errs["allowed-bad"].contains("expected a JSON array of strings"),
+            "{}",
+            errs["allowed-bad"]
+        );
+
+        // 3. `--fail-fast` cancels slow sibling items inside a single `each` step.
+        let ff_each = Steps::new(BTreeMap::from([(
+            "shards".to_owned(),
+            Step {
+                run: vec!["if [ '{{item}}' = 'fail' ]; then exit 3; else sleep 5; fi".to_owned()],
+                files: vec!["**".to_owned()],
+                each: Some(Each {
+                    run: vec!["printf '[\"fail\",\"slow\"]'".to_owned()],
+                    exec: Vec::new(),
+                    format: EachFormat::JsonList,
+                    item: None,
+                    fields: BTreeMap::new(),
+                    timeout: None,
+                }),
+                ..Step::default()
+            },
+        )]))
+        .expect("sound");
+        let ff_made = ff_each
+            .machine_with(["shards"], true)
+            .expect("written")
+            .expect("non-empty");
+        let started = Instant::now();
+        let ff_ends = ff_made.run(|_| ()).expect("runs");
+        assert_eq!(ff_ends["shards"], End::Failed);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "fail-fast should cancel slow sibling item promptly"
+        );
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }

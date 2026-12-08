@@ -34,7 +34,8 @@ pub enum Selection {
 /// Planned status, selection reasons, and minimal wait edges for one step in a [`Plan`].
 ///
 /// Empty lists (`files`, `guard_files`, `pulled_by`, `waits_for`), empty `meta`,
-/// `guarded: false`, and `wave: None` are omitted when serialized to JSON.
+/// `guarded: false`, `dynamic: false`, and `wave: None` are omitted when
+/// serialized to JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepPlan {
     /// Whether this step is scheduled to run.
@@ -48,6 +49,9 @@ pub struct StepPlan {
     /// Whether this step's runtime `guard` will execute before its command.
     #[serde(default, skip_serializing_if = "is_false")]
     pub guarded: bool,
+    /// Whether this step fans out dynamically at runtime via `each`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dynamic: bool,
     /// Needed steps that directly pulled this step in via hard `needs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulled_by: Vec<String>,
@@ -254,7 +258,9 @@ impl Steps {
             .map(|name| {
                 let key = name.as_str();
                 let finally_on = self.finally_on(key);
-                let meta = self.all()[key].meta.clone();
+                let step = &self.all()[key];
+                let meta = step.meta.clone();
+                let dynamic = step.each.is_some();
                 let plan = if let Some((wave, waits_for)) = by_step.remove(key) {
                     let (files, guard_files, pulled_by, guarded) = match matched.get(key) {
                         Some(need) => (
@@ -275,6 +281,7 @@ impl Steps {
                         files,
                         guard_files,
                         guarded,
+                        dynamic,
                         pulled_by,
                         waits_for,
                         wave: Some(wave),
@@ -287,6 +294,7 @@ impl Steps {
                         files: Vec::new(),
                         guard_files: Vec::new(),
                         guarded: false,
+                        dynamic,
                         pulled_by: Vec::new(),
                         waits_for: Vec::new(),
                         wave: None,

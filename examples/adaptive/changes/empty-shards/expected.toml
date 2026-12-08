@@ -1,0 +1,9 @@
+about = "`shards.json` is now empty. `shards` pulls in `build` and succeeds with zero items fanned out."
+status = 0
+
+[ends]
+build = "passed"
+package = "not needed"
+shards = "passed"
+suite-fast = "not needed"
+suite-heavy = "not needed"

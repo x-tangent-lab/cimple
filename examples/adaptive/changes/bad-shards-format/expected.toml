@@ -1,0 +1,9 @@
+about = "`shards.json` violates its declared `json-records` schema (`workers` is text instead of an integer). `shards` fails with a format diagnostic while `build` still passes."
+status = 1
+
+[ends]
+build = "passed"
+package = "not needed"
+shards = "failed"
+suite-fast = "not needed"
+suite-heavy = "not needed"

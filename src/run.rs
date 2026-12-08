@@ -11,7 +11,7 @@ use machine::{RunOptions as MachineRunOptions, Running, ShellOptions, Val};
 use serde::{Deserialize, Serialize};
 
 use crate::made::{Made, WorkRole};
-use crate::steps::Steps;
+use crate::steps::{Each, EachFormat, FieldType, Steps};
 
 /// A cloneable, thread-safe handle that cancels a run and terminates any
 /// active child process groups.
@@ -212,6 +212,119 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Extracts `(ok, timed_out, exit_status, stdout, stderr)` from a command outcome.
+fn unpack_outcome(outcome: &Val) -> (bool, bool, Option<i64>, &str, &str) {
+    let (ok, timed_out, values) = match outcome {
+        Val::Outcome { head, values } => (*head == Head::Ok, *head == Head::Timeout, &values[..]),
+        _ => (false, false, &[][..]),
+    };
+    let status = values.iter().find_map(|value| match value {
+        Val::Number(status) => Some(*status),
+        _ => None,
+    });
+    let mut texts = values.iter().filter_map(|value| match value {
+        Val::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    let output = texts.next().unwrap_or_default();
+    let errors = texts.next().unwrap_or_default();
+    (ok, timed_out, status, output, errors)
+}
+
+/// Validates a dynamic `each` discovery command's stdout against its declared
+/// [`EachFormat`] and [`Each::fields`], returning the item count on success or
+/// a clear format-mismatch diagnostic on failure.
+fn validate_each_output(each: &Each, stdout: &str) -> Result<usize, String> {
+    let expected = describe_each_format(each);
+    let value: serde_json::Value = serde_json::from_str(stdout).map_err(|err| {
+        format!("invalid JSON from `each` discovery command ({err}); expected {expected}")
+    })?;
+    let Some(items) = value.as_array() else {
+        return Err(format!(
+            "unexpected JSON from `each` discovery command: expected {expected}, got {}",
+            json_kind(&value)
+        ));
+    };
+    match each.format {
+        EachFormat::JsonList => {
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_string() {
+                    return Err(format!(
+                        "invalid `each` item at index {idx}: expected {expected}, got {}",
+                        json_kind(item)
+                    ));
+                }
+            }
+        }
+        EachFormat::JsonRecords => {
+            for (idx, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return Err(format!(
+                        "invalid `each` item at index {idx}: expected {expected}, got {}",
+                        json_kind(item)
+                    ));
+                };
+                for (field, &ty) in &each.fields {
+                    let Some(val) = obj.get(field) else {
+                        return Err(format!(
+                            "invalid `each` item at index {idx}: missing required field \
+                             `{field}` ({})",
+                            field_type_label(ty)
+                        ));
+                    };
+                    let ok = match ty {
+                        FieldType::Text => val.is_string(),
+                        FieldType::Number => val.as_i64().is_some(),
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "invalid `each` item at index {idx}: field `{field}` expected {}, \
+                             got {}",
+                            field_type_label(ty),
+                            json_kind(val)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(items.len())
+}
+
+fn describe_each_format(each: &Each) -> String {
+    match each.format {
+        EachFormat::JsonList => "a JSON array of strings (format = \"json-list\")".to_owned(),
+        EachFormat::JsonRecords => {
+            let schema = each
+                .fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", field_type_label(*v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("a JSON array of objects (format = \"json-records\", fields: {schema})")
+        }
+    }
+}
+
+fn field_type_label(ty: FieldType) -> &'static str {
+    match ty {
+        FieldType::Text => "text",
+        FieldType::Number => "integer",
+    }
+}
+
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(n) if n.is_i64() => "integer",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 /// Progress event delivered to the callback of [`Made::run`],
 /// [`Made::run_with`], and [`Made::run_report`].
 ///
@@ -309,20 +422,44 @@ impl Made {
         if let Some(cancel) = options.cancel {
             machine_options = machine_options.cancel(cancel.0.clone());
         }
+        #[derive(Debug)]
+        struct EachTracker {
+            expected: usize,
+            completed: usize,
+            started_at: Instant,
+            any_failed: bool,
+            any_allowed_failure: bool,
+            any_timed_out: bool,
+            last_exit_status: Option<i64>,
+            outputs: Vec<String>,
+            errors: Vec<String>,
+        }
+
         // Held while one thing is told, so that two steps never tell at once.
-        let state = Mutex::new((BTreeMap::new(), tell));
+        let state = Mutex::new((
+            BTreeMap::<String, End>::new(),
+            BTreeMap::<String, EachTracker>::new(),
+            tell,
+        ));
         let held = || state.lock().unwrap_or_else(PoisonError::into_inner);
         let start = self.flat.start().map_err(|refused| refused.to_string())?;
         let ran = self.flat.run_with(
             start,
             &machine_options,
             |task, ctx| {
-                let (step, role) = match self.state_work.get(&task.state) {
-                    Some(work) => (work.step.as_str(), work.role),
-                    None => (
+                let (step, role) = if let Some(work) = self.state_work.get(&task.state) {
+                    (work.step.as_str(), work.role)
+                } else if let Some((_, owner)) = self
+                    .foreach_prefixes
+                    .iter()
+                    .find(|(prefix, _)| task.state.starts_with(prefix))
+                {
+                    (owner.as_str(), WorkRole::EachItem)
+                } else {
+                    (
                         task.state.rsplit('/').next().unwrap_or_default(),
                         WorkRole::Step,
-                    ),
+                    )
                 };
                 let meta = &self.step_meta[step];
                 let step_dir = match (options.dir, &meta.dir) {
@@ -344,7 +481,7 @@ impl Made {
                         machine::Stream::Stderr | _ => Stream::Stderr,
                     };
                     let mut locked = held();
-                    (locked.1)(Told::Line { step, stream, line });
+                    (locked.2)(Told::Line { step, stream, line });
                 };
                 let mut shell = ShellOptions::new().cancel(&ctx.cancel).tag(false);
                 if options.stream {
@@ -358,22 +495,7 @@ impl Made {
                     if ctx.cancel.is_cancelled() {
                         return outcome;
                     }
-                    let (ok, timed_out, values) = match &outcome {
-                        Val::Outcome { head, values } => {
-                            (*head == Head::Ok, *head == Head::Timeout, &values[..])
-                        }
-                        _ => (false, false, &[][..]),
-                    };
-                    let status = values.iter().find_map(|value| match value {
-                        Val::Number(status) => Some(*status),
-                        _ => None,
-                    });
-                    let mut texts = values.iter().filter_map(|value| match value {
-                        Val::Text(text) => Some(text.as_str()),
-                        _ => None,
-                    });
-                    let output = texts.next().unwrap_or_default();
-                    let errors = texts.next().unwrap_or_default();
+                    let (ok, timed_out, status, output, errors) = unpack_outcome(&outcome);
                     let skip = meta.guard_skip.as_ref().expect("guard skip_on");
                     let should_skip = if timed_out {
                         false
@@ -385,7 +507,7 @@ impl Made {
                     };
                     if should_skip {
                         let mut locked = held();
-                        (locked.1)(Told::Ended {
+                        (locked.2)(Told::Ended {
                             step,
                             end: End::Skipped,
                             timed_out: false,
@@ -403,7 +525,7 @@ impl Made {
                             End::Failed
                         };
                         let mut locked = held();
-                        (locked.1)(Told::Ended {
+                        (locked.2)(Told::Ended {
                             step,
                             end,
                             timed_out,
@@ -418,11 +540,169 @@ impl Made {
                     return outcome;
                 }
 
+                if role == WorkRole::Discover {
+                    let started_at = Instant::now();
+                    let outcome = running.shell_with(task, &shell);
+                    let duration = started_at.elapsed();
+                    if ctx.cancel.is_cancelled() {
+                        return outcome;
+                    }
+                    let (ok, timed_out, status, output, errors) = unpack_outcome(&outcome);
+                    if !ok {
+                        let end = if meta.allow_failure {
+                            End::AllowedFailure
+                        } else {
+                            End::Failed
+                        };
+                        let mut locked = held();
+                        (locked.2)(Told::Ended {
+                            step,
+                            end,
+                            timed_out,
+                            status,
+                            output,
+                            errors,
+                            duration,
+                        });
+                        locked.0.insert(step.to_owned(), end);
+                        drop(locked);
+                        return outcome;
+                    }
+                    let each = meta.each.as_ref().expect("dynamic each spec");
+                    match validate_each_output(each, output) {
+                        Ok(0) => {
+                            let mut locked = held();
+                            (locked.2)(Told::Ended {
+                                step,
+                                end: End::Passed,
+                                timed_out: false,
+                                status: None,
+                                output: "",
+                                errors: "",
+                                duration,
+                            });
+                            locked.0.insert(step.to_owned(), End::Passed);
+                            drop(locked);
+                        }
+                        Ok(count) => {
+                            let mut locked = held();
+                            (locked.2)(Told::Started { step, attempt: 1 });
+                            locked.1.insert(
+                                step.to_owned(),
+                                EachTracker {
+                                    expected: count,
+                                    completed: 0,
+                                    started_at,
+                                    any_failed: false,
+                                    any_allowed_failure: false,
+                                    any_timed_out: false,
+                                    last_exit_status: None,
+                                    outputs: Vec::new(),
+                                    errors: Vec::new(),
+                                },
+                            );
+                            drop(locked);
+                        }
+                        Err(why) => {
+                            let end = if meta.allow_failure {
+                                End::AllowedFailure
+                            } else {
+                                End::Failed
+                            };
+                            let mut locked = held();
+                            (locked.2)(Told::Ended {
+                                step,
+                                end,
+                                timed_out: false,
+                                status: None,
+                                output,
+                                errors: &why,
+                                duration,
+                            });
+                            locked.0.insert(step.to_owned(), end);
+                            drop(locked);
+                        }
+                    }
+                    return outcome;
+                }
+
                 let max_attempts = meta.retries.saturating_add(1);
                 let attempt = task.entry;
+                if role == WorkRole::EachItem {
+                    if attempt > 1 {
+                        let mut locked = held();
+                        (locked.2)(Told::Started { step, attempt });
+                    }
+                    let started_at = Instant::now();
+                    let outcome = running.shell_with(task, &shell);
+                    let duration = started_at.elapsed();
+                    if ctx.cancel.is_cancelled() {
+                        return outcome;
+                    }
+                    let (passed, timed_out, status, output, errors) = unpack_outcome(&outcome);
+                    if !passed && attempt < max_attempts {
+                        let mut locked = held();
+                        (locked.2)(Told::Retrying {
+                            step,
+                            attempt,
+                            max_attempts,
+                            timed_out,
+                            status,
+                            duration,
+                        });
+                        return outcome;
+                    }
+                    let mut locked = held();
+                    if let Some(tracker) = locked.1.get_mut(step) {
+                        tracker.completed += 1;
+                        if !passed {
+                            if meta.allow_failure {
+                                tracker.any_allowed_failure = true;
+                            } else {
+                                tracker.any_failed = true;
+                            }
+                            tracker.any_timed_out |= timed_out;
+                            if status.is_some() {
+                                tracker.last_exit_status = status;
+                            }
+                        }
+                        if !output.is_empty() {
+                            tracker.outputs.push(output.to_owned());
+                        }
+                        if !errors.is_empty() {
+                            tracker.errors.push(errors.to_owned());
+                        }
+                        if tracker.completed == tracker.expected
+                            && let Some(done) = locked.1.remove(step)
+                        {
+                            let end = if done.any_failed {
+                                End::Failed
+                            } else if done.any_allowed_failure {
+                                End::AllowedFailure
+                            } else {
+                                End::Passed
+                            };
+                            let joined_out = done.outputs.join("\n");
+                            let joined_err = done.errors.join("\n");
+                            (locked.2)(Told::Ended {
+                                step,
+                                end,
+                                timed_out: done.any_timed_out,
+                                status: done.last_exit_status,
+                                output: &joined_out,
+                                errors: &joined_err,
+                                duration: done.started_at.elapsed(),
+                            });
+                            locked.0.insert(step.to_owned(), end);
+                        }
+                    }
+                    drop(locked);
+                    return outcome;
+                }
+
                 {
                     let mut locked = held();
-                    (locked.1)(Told::Started { step, attempt });
+                    (locked.2)(Told::Started { step, attempt });
                 }
                 let started_at = Instant::now();
                 let outcome = running.shell_with(task, &shell);
@@ -430,19 +710,10 @@ impl Made {
                 if ctx.cancel.is_cancelled() {
                     return outcome;
                 }
-                let (passed, timed_out, values) = match &outcome {
-                    Val::Outcome { head, values } => {
-                        (*head == Head::Ok, *head == Head::Timeout, &values[..])
-                    }
-                    _ => (false, false, &[][..]),
-                };
-                let status = values.iter().find_map(|value| match value {
-                    Val::Number(status) => Some(*status),
-                    _ => None,
-                });
+                let (passed, timed_out, status, output, errors) = unpack_outcome(&outcome);
                 if !passed && attempt < max_attempts {
                     let mut locked = held();
-                    (locked.1)(Told::Retrying {
+                    (locked.2)(Told::Retrying {
                         step,
                         attempt,
                         max_attempts,
@@ -452,10 +723,6 @@ impl Made {
                     });
                     return outcome;
                 }
-                let mut texts = values.iter().filter_map(|value| match value {
-                    Val::Text(text) => Some(text.as_str()),
-                    _ => None,
-                });
                 let end = if passed {
                     End::Passed
                 } else if meta.allow_failure {
@@ -464,13 +731,13 @@ impl Made {
                     End::Failed
                 };
                 let mut locked = held();
-                (locked.1)(Told::Ended {
+                (locked.2)(Told::Ended {
                     step,
                     end,
                     timed_out,
                     status,
-                    output: texts.next().unwrap_or_default(),
-                    errors: texts.next().unwrap_or_default(),
+                    output,
+                    errors,
                     duration,
                 });
                 locked.0.insert(step.to_owned(), end);
@@ -480,7 +747,34 @@ impl Made {
             |_, _| None,
         );
         ran.map_err(|stopped| stopped.to_string())?;
-        let (mut ends, _) = state.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let (mut ends, each_trackers, mut tell) =
+            state.into_inner().unwrap_or_else(PoisonError::into_inner);
+        // Finalize any dynamic `each` step cut short by `--fail-fast` inside
+        // its own fan-out once at least one item failed.
+        for (step, tracker) in each_trackers {
+            if ends.contains_key(&step) {
+                continue;
+            }
+            if tracker.any_failed || tracker.any_allowed_failure {
+                let end = if tracker.any_failed {
+                    End::Failed
+                } else {
+                    End::AllowedFailure
+                };
+                let joined_out = tracker.outputs.join("\n");
+                let joined_err = tracker.errors.join("\n");
+                tell(Told::Ended {
+                    step: &step,
+                    end,
+                    timed_out: tracker.any_timed_out,
+                    status: tracker.last_exit_status,
+                    output: &joined_out,
+                    errors: &joined_err,
+                    duration: tracker.started_at.elapsed(),
+                });
+                ends.insert(step, end);
+            }
+        }
         let main_failed = self
             .main_steps
             .iter()
