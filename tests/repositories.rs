@@ -1025,6 +1025,149 @@ fn cli_supports_finally_steps() {
     assert!(!plan.steps["collect-logs"].needed);
 }
 
+/// CLI end-to-end check for `allow_failure = true`:
+/// - failing and timed-out advisory steps still retry, print `[allowed]`, and
+///   report `allowed-failure` in `--results` without failing the run;
+/// - they do not trigger `--fail-fast`, do not block downstream `needs`, and
+///   do not trigger `[finally.*]` `on = "failure"` steps;
+/// - works on both `[step.*]` and `[finally.*]`, including when every main step
+///   sets `allow_failure = true`.
+#[test]
+fn cli_supports_allow_failure() {
+    let folder = repository("cli-allow-failure");
+    write(
+        &folder,
+        &[(
+            "cimple.toml",
+            "[step.advisory]\n\
+             run = \"echo advisory-err && exit 5\"\n\
+             retries = 1\n\
+             allow_failure = true\n\
+             files = [\"**\"]\n\
+             \n\
+             [step.slow-advisory]\n\
+             run = \"sleep 5\"\n\
+             timeout = \"100ms\"\n\
+             allow_failure = true\n\
+             files = [\"**\"]\n\
+             \n\
+             [step.downstream]\n\
+             run = \"echo downstream-ran\"\n\
+             needs = \"advisory\"\n\
+             files = [\"**\"]\n\
+             \n\
+             [finally.metrics]\n\
+             run = \"exit 3\"\n\
+             allow_failure = true\n\
+             files = [\"**\"]\n\
+             \n\
+             [finally.on-fail]\n\
+             on = \"failure\"\n\
+             run = \"echo should-not-run\"\n\
+             files = [\"**\"]\n",
+        )],
+    );
+    commit(&folder);
+
+    let run = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--fail-fast",
+            "--results",
+            "out/allow.json",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        out.contains("failed with status 5") && out.contains("[allowed]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("timed out") && out.contains("[allowed]"),
+        "{out}"
+    );
+    assert!(out.contains("downstream-ran"), "{out}");
+    assert!(out.contains("failed (allowed)"), "{out}");
+    assert!(!out.contains("should-not-run"), "{out}");
+
+    let report: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(folder.join("out/allow.json")).expect("results"))
+            .expect("valid report");
+    assert!(report.passed);
+    assert_eq!(
+        report.steps["advisory"].status,
+        cimple::StepStatus::AllowedFailure
+    );
+    assert_eq!(report.steps["advisory"].attempts, 2);
+    assert_eq!(report.steps["advisory"].exit_status, Some(5));
+    assert_eq!(
+        report.steps["slow-advisory"].status,
+        cimple::StepStatus::AllowedFailure
+    );
+    assert!(report.steps["slow-advisory"].timed_out);
+    assert_eq!(
+        report.steps["downstream"].status,
+        cimple::StepStatus::Passed
+    );
+    assert_eq!(
+        report.steps["metrics"].status,
+        cimple::StepStatus::AllowedFailure
+    );
+    assert_eq!(
+        report.steps["on-fail"].status,
+        cimple::StepStatus::NotNeeded
+    );
+
+    // When every scheduled main step has `allow_failure = true`, two-phase `check`
+    // omits the unreachable `finally-fail` state and still runs `metrics` cleanly.
+    let all_allowed = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "advisory",
+            "--only",
+            "metrics",
+            "--only",
+            "on-fail",
+            "--results",
+            "out/all-allowed.json",
+        ],
+    );
+    assert_eq!(all_allowed.status.code(), Some(0));
+    let report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("out/all-allowed.json")).expect("results"),
+    )
+    .expect("valid report");
+    assert!(report.passed);
+    assert_eq!(
+        report.steps["advisory"].status,
+        cimple::StepStatus::AllowedFailure
+    );
+    assert_eq!(
+        report.steps["metrics"].status,
+        cimple::StepStatus::AllowedFailure
+    );
+    assert_eq!(
+        report.steps["on-fail"].status,
+        cimple::StepStatus::NotNeeded
+    );
+}
+
 /// CLI edge cases: missing `base`, git-free `--everything`, running from a
 /// subdirectory, multi-file TOML/JSON chains with `--unset` and overrides,
 /// symlinked description files, `cimple machine` with nothing needed, and
