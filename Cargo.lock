@@ -14,8 +14,8 @@ dependencies = [
 
 [[package]]
 name = "clic"
-version = "1.0.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.0.0#74bdc767c79935ab2416d467678e48f9c6a8a485"
+version = "2.0.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
 dependencies = [
  "clic-derive",
  "serde",
@@ -24,8 +24,8 @@ dependencies = [
 
 [[package]]
 name = "clic-derive"
-version = "1.0.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.0.0#74bdc767c79935ab2416d467678e48f9c6a8a485"
+version = "2.0.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
 
 [[package]]
 name = "equivalent"
@@ -73,8 +73,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "machine"
-version = "0.2.0"
-source = "git+ssh://git@github.com/x-tangent-lab/machine.git?tag=v0.2.0#88800579727af74de02466a14be5d9cde73567d0"
+version = "1.0.0"
+source = "git+ssh://git@github.com/x-tangent-lab/machine.git?tag=v1.0.0#3ce743c32ab747bd3f52234c9d66370b5ea53b6a"
 dependencies = [
  "humantime-serde",
  "serde",
