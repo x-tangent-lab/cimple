@@ -800,6 +800,62 @@ fn cli_supports_matrix_steps() {
     assert_eq!(only_one.status.code(), Some(0));
     let plan: cimple::Plan = serde_json::from_slice(&only_one.stdout).expect("valid plan");
     assert_eq!(plan.order, ["test-full-auth"]);
+
+    // `matrix.exclude` supports both comma-separated `axis=label` strings and named tables in TOML.
+    write(
+        &folder,
+        &[
+            (
+                "exclude-list.toml",
+                "[step.combo]\n\
+                 run = \"echo {{os}}:{{arch}}:{{flags}}\"\n\
+                 files = [\"**\"]\n\
+                 [step.combo.matrix]\n\
+                 os = [\"linux\", \"win\"]\n\
+                 arch = [\"x64\", \"arm64\"]\n\
+                 exclude = [\n\
+                     \"os=win, arch=arm64\",\n\
+                     \"os=linux, arch=x64, flags=strict\",\n\
+                 ]\n\
+                 [step.combo.matrix.flags]\n\
+                 fast = \"--quick\"\n\
+                 strict = \"--strict\"\n",
+            ),
+            (
+                "exclude-named.toml",
+                "[step.combo]\n\
+                 run = \"echo {{os}}:{{arch}}:{{flags}}\"\n\
+                 files = [\"**\"]\n\
+                 [step.combo.matrix]\n\
+                 os = [\"linux\", \"win\"]\n\
+                 arch = [\"x64\", \"arm64\"]\n\
+                 [step.combo.matrix.flags]\n\
+                 fast = \"--quick\"\n\
+                 strict = \"--strict\"\n\
+                 [step.combo.matrix.exclude]\n\
+                 no-win-arm = { os = \"win\", arch = \"arm64\" }\n\
+                 no-linux-strict = { os = \"linux\", arch = \"x64\", flags = \"strict\" }\n",
+            ),
+        ],
+    );
+    let expected = [
+        "combo-arm64-fast-linux",
+        "combo-arm64-strict-linux",
+        "combo-x64-fast-linux",
+        "combo-x64-fast-win",
+        "combo-x64-strict-win",
+    ];
+    for file in ["exclude-list.toml", "exclude-named.toml"] {
+        let excl_plan = cimple(&folder, &["plan", "-c", file, "--everything"]);
+        assert_eq!(
+            excl_plan.status.code(),
+            Some(0),
+            "{file}: {}",
+            String::from_utf8_lossy(&excl_plan.stderr)
+        );
+        let plan: cimple::Plan = serde_json::from_slice(&excl_plan.stdout).expect("valid plan");
+        assert_eq!(plan.order, expected, "{file}");
+    }
 }
 
 /// CLI end-to-end check for `[finally.<name>]` end-of-run steps:
