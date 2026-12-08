@@ -35,31 +35,38 @@ pub enum MatrixAxis {
     Labeled(BTreeMap<String, String>),
 }
 
-/// Parameter matrix on a [`Step`] or [`FinallyStep`]: named axes plus optional
-/// `exclude` combinations dropped from the Cartesian product.
+/// Parameter matrix on a [`Step`] or [`FinallyStep`]: independent Cartesian
+/// axes, named coupled [`rows`](Self::rows), and optional [`exclude`](Self::exclude)
+/// combinations dropped from the expanded product.
 ///
-/// In TOML/JSON, `exclude` is a reserved keyword inside `[step.<name>.matrix]`
-/// accepting either:
-/// - a list of comma-separated `axis=label` strings (for example
-///   `exclude = ["os=win, arch=arm64"]`),
-/// - a named table of `axis = "label"` tables (for example
-///   `[step.test.matrix.exclude]` with `no-win-arm = { os = "win", arch = "arm64" }`),
-/// - or (in JSON) a list of `axis -> label` objects.
+/// In TOML/JSON, `rows` and `exclude` are reserved keywords inside
+/// `[step.<name>.matrix]`:
+/// - `rows` maps each lowercase step-name suffix to a coupled table of
+///   `param = "value"` bindings (every row must declare the same parameter
+///   names, disjoint from any axis names).
+/// - `exclude` accepts either a list of comma-separated `axis=label` strings
+///   (for example `exclude = ["os=win, arch=arm64"]`, using `rows=<label>` to
+///   match a coupled row), a named table of `axis = "label"` tables, or (in
+///   JSON) a list of `axis -> label` objects.
 ///
-/// Every other key in `[step.<name>.matrix]` is a parameter axis ([`MatrixAxis`]).
+/// Every other key in `[step.<name>.matrix]` is an independent parameter axis
+/// ([`MatrixAxis`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Matrix {
-    /// Parameter axes, keyed by lowercase parameter name.
+    /// Independent Cartesian parameter axes, keyed by lowercase parameter name.
     pub axes: BTreeMap<String, MatrixAxis>,
-    /// Combinations (partial or exact `param -> label` maps) excluded from
-    /// the expanded Cartesian product.
+    /// Named coupled parameter rows, mapping each lowercase step-name suffix
+    /// to its parameter bindings (`param -> value`).
+    pub rows: BTreeMap<String, BTreeMap<String, String>>,
+    /// Combinations (partial or exact `param -> label` or `rows -> label` maps)
+    /// excluded from the expanded product.
     pub exclude: Vec<BTreeMap<String, String>>,
 }
 
 impl Matrix {
-    /// Returns `true` when this matrix defines no axes and no exclusions.
+    /// Returns `true` when this matrix defines no axes, no rows, and no exclusions.
     pub fn is_empty(&self) -> bool {
-        self.axes.is_empty() && self.exclude.is_empty()
+        self.axes.is_empty() && self.rows.is_empty() && self.exclude.is_empty()
     }
 }
 
@@ -116,11 +123,13 @@ impl<'de> Deserialize<'de> for Matrix {
             type Value = Matrix;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a matrix table of parameter axes and optional `exclude`")
+                formatter
+                    .write_str("a matrix table of parameter axes and optional `rows` / `exclude`")
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Matrix, A::Error> {
                 let mut axes = BTreeMap::new();
+                let mut rows: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
                 let mut exclude: Option<Vec<BTreeMap<String, String>>> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "exclude" {
@@ -146,6 +155,11 @@ impl<'de> Deserialize<'de> for Matrix {
                             ExcludeSpec::Named(named) => named.into_values().collect(),
                         };
                         exclude = Some(parsed);
+                    } else if key == "rows" {
+                        if rows.is_some() {
+                            return Err(de::Error::duplicate_field("rows"));
+                        }
+                        rows = Some(map.next_value()?);
                     } else {
                         if axes.contains_key(&key) {
                             return Err(de::Error::custom(format!(
@@ -157,6 +171,7 @@ impl<'de> Deserialize<'de> for Matrix {
                 }
                 Ok(Matrix {
                     axes,
+                    rows: rows.unwrap_or_default(),
                     exclude: exclude.unwrap_or_default(),
                 })
             }
@@ -515,6 +530,9 @@ pub(crate) struct TemplateSpec {
     pub(crate) run: Vec<String>,
     /// Original `exec` arguments (still containing `{{param}}` placeholders).
     pub(crate) exec: Vec<String>,
+    /// Sorted parameter names supplied by `matrix.rows` (empty when the matrix
+    /// uses only independent axes).
+    pub(crate) row_params: Vec<String>,
     /// Resolved timeout duration (including `[defaults]`).
     pub(crate) timeout: Option<Duration>,
     /// Resolved retry count (including `[defaults]`).
@@ -704,13 +722,12 @@ impl Steps {
                 ));
                 skip_cmd_check.insert(name.clone());
             }
-            let axes = check_matrix(name, step, &mut wrong);
-            if axes.is_empty() {
+            let Some(checked) = check_matrix(name, step, &mut wrong) else {
                 continue;
-            }
-            let combos: Vec<_> = cartesian(&axes)
+            };
+            let combos: Vec<_> = expand_matrix(&checked)
                 .into_iter()
-                .filter(|combo| !is_excluded(combo, &step.matrix.exclude))
+                .filter(|combo| !is_excluded(&combo.labels, &step.matrix.exclude))
                 .collect();
             if combos.is_empty() {
                 wrong.push(format!(
@@ -721,8 +738,9 @@ impl Steps {
             let mut instances = Vec::with_capacity(combos.len());
             for combo in combos {
                 let suffix = combo
+                    .labels
                     .iter()
-                    .map(|(_, label, _)| label.as_str())
+                    .map(|(_, label)| label.as_str())
                     .collect::<Vec<_>>()
                     .join("-");
                 let concrete_name = format!("{name}-{suffix}");
@@ -746,10 +764,7 @@ impl Steps {
                     ));
                     continue;
                 }
-                let args: BTreeMap<String, String> = combo
-                    .into_iter()
-                    .map(|(param, _, value)| (param, value))
-                    .collect();
+                let args = combo.args;
                 let concrete = instantiate_step(step, &args);
                 owners.insert(concrete_name.clone(), name.clone());
                 instances.push(concrete_name.clone());
@@ -777,6 +792,7 @@ impl Steps {
                 TemplateSpec {
                     run: step.run.clone(),
                     exec: step.exec.clone(),
+                    row_params: checked.row_params,
                     timeout: resolved_timeout,
                     retries: resolved_retries,
                     allow_failure: step.allow_failure,
@@ -1118,27 +1134,40 @@ fn valid_suffix(suffix: &str) -> bool {
             .all(|one| one.is_ascii_lowercase() || one.is_ascii_digit() || one == '-')
 }
 
-/// Validates a step's `matrix` axes, `exclude` entries, and placeholder
-/// references, returning validated `(param, Vec<(label, value)>)` axes when sound.
-fn check_matrix(
-    name: &str,
-    step: &Step,
-    wrong: &mut Vec<String>,
-) -> Vec<(String, Vec<(String, String)>)> {
+/// Validated matrix axes and coupled rows ready for expansion.
+struct CheckedMatrix {
+    axes: Vec<(String, Vec<(String, String)>)>,
+    rows: Vec<(String, BTreeMap<String, String>)>,
+    row_params: Vec<String>,
+}
+
+/// One expanded combination from a step's matrix: ordered `(dimension, label)`
+/// pairs (forming the step suffix and checked by `exclude`) plus the resolved
+/// `param -> value` substitution map.
+struct MatrixCombo {
+    labels: Vec<(String, String)>,
+    args: BTreeMap<String, String>,
+}
+
+/// Validates a step's `matrix` axes, coupled `rows`, `exclude` entries, and
+/// placeholder references, returning validated expansion data when sound.
+fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<CheckedMatrix> {
     let mut ok = true;
-    if step.matrix.axes.is_empty() && !step.matrix.exclude.is_empty() {
+    if step.matrix.axes.is_empty() && step.matrix.rows.is_empty() && !step.matrix.exclude.is_empty()
+    {
         wrong.push(format!(
-            "`{name}` gives `matrix.exclude` with no matrix axes"
+            "`{name}` gives `matrix.exclude` with no matrix axes or rows"
         ));
-        return Vec::new();
+        return None;
     }
     let mut axes = Vec::with_capacity(step.matrix.axes.len());
-    let mut labels_by_axis: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut labels_by_dim: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut known_params: BTreeSet<&str> = BTreeSet::new();
     for (param, axis) in &step.matrix.axes {
-        if param == "exclude" {
+        if param == "exclude" || param == "rows" {
             wrong.push(format!(
-                "`{name}` uses `exclude` as a matrix parameter name, which is reserved for \
-                 `matrix.exclude`"
+                "`{name}` uses `{param}` as a matrix parameter name, which is reserved for \
+                 `matrix.{param}`"
             ));
             ok = false;
         } else if !valid_name(param) {
@@ -1147,6 +1176,8 @@ fn check_matrix(
                  letter, then lowercase letters, digits and `-`"
             ));
             ok = false;
+        } else {
+            known_params.insert(param.as_str());
         }
         let mut valid_labels = BTreeSet::new();
         let pairs: Vec<(String, String)> = match axis {
@@ -1198,8 +1229,76 @@ fn check_matrix(
                 out
             }
         };
-        labels_by_axis.insert(param.as_str(), valid_labels);
+        labels_by_dim.insert(param.as_str(), valid_labels);
         axes.push((param.clone(), pairs));
+    }
+
+    let mut rows = Vec::with_capacity(step.matrix.rows.len());
+    let mut row_param_set: BTreeSet<&str> = BTreeSet::new();
+    if !step.matrix.rows.is_empty() {
+        let mut valid_row_labels = BTreeSet::new();
+        let mut bad_row_params = BTreeSet::new();
+        let mut colliding_params = BTreeSet::new();
+        for (label, fields) in &step.matrix.rows {
+            if !valid_suffix(label) {
+                wrong.push(format!(
+                    "`{name}` has matrix row `{label}`, which is not a valid step suffix \
+                     (lowercase letters, digits and `-`)"
+                ));
+                ok = false;
+            } else {
+                valid_row_labels.insert(label.as_str());
+            }
+            if fields.is_empty() {
+                wrong.push(format!("`{name}` has an empty matrix row `{label}`"));
+                ok = false;
+            }
+            for param in fields.keys() {
+                if param == "exclude" || param == "rows" {
+                    if bad_row_params.insert(param.as_str()) {
+                        wrong.push(format!(
+                            "`{name}` uses `{param}` as a matrix parameter name, which is \
+                             reserved for `matrix.{param}`"
+                        ));
+                    }
+                    ok = false;
+                } else if !valid_name(param) {
+                    if bad_row_params.insert(param.as_str()) {
+                        wrong.push(format!(
+                            "`{name}` has matrix parameter `{param}`, which is not a valid name: \
+                             a lowercase letter, then lowercase letters, digits and `-`"
+                        ));
+                    }
+                    ok = false;
+                } else if step.matrix.axes.contains_key(param) {
+                    if colliding_params.insert(param.as_str()) {
+                        wrong.push(format!(
+                            "`{name}` uses `{param}` in both `matrix` axes and `matrix.rows`"
+                        ));
+                    }
+                    ok = false;
+                } else {
+                    row_param_set.insert(param.as_str());
+                    known_params.insert(param.as_str());
+                }
+            }
+            rows.push((label.clone(), fields.clone()));
+        }
+        // Every row must declare the exact same set of parameter keys.
+        for (label, fields) in &step.matrix.rows {
+            if fields.is_empty() {
+                continue;
+            }
+            for &param in &row_param_set {
+                if !fields.contains_key(param) {
+                    wrong.push(format!(
+                        "`{name}` matrix row `{label}` is missing parameter `{param}`"
+                    ));
+                    ok = false;
+                }
+            }
+        }
+        labels_by_dim.insert("rows", valid_row_labels);
     }
 
     for entry in &step.matrix.exclude {
@@ -1208,18 +1307,18 @@ fn check_matrix(
             ok = false;
             continue;
         }
-        for (axis_name, label) in entry {
-            match labels_by_axis.get(axis_name.as_str()) {
+        for (dim_name, label) in entry {
+            match labels_by_dim.get(dim_name.as_str()) {
                 None => {
                     wrong.push(format!(
-                        "`{name}` excludes `{axis_name}`, which is not a parameter in its `matrix`"
+                        "`{name}` excludes `{dim_name}`, which is not a parameter in its `matrix`"
                     ));
                     ok = false;
                 }
                 Some(labels) if !labels.contains(label.as_str()) => {
                     wrong.push(format!(
-                        "`{name}` excludes `{axis_name} = \"{label}\"`, which is not a label of \
-                         `{axis_name}`"
+                        "`{name}` excludes `{dim_name} = \"{label}\"`, which is not a label of \
+                         `{dim_name}`"
                     ));
                     ok = false;
                 }
@@ -1228,7 +1327,7 @@ fn check_matrix(
         }
     }
 
-    // Check every `{{param}}` placeholder used in template fields against `step.matrix.axes`.
+    // Check every `{{param}}` placeholder used in template fields against known parameters.
     let mut bad_params: BTreeSet<&str> = BTreeSet::new();
     for text in step
         .run
@@ -1243,7 +1342,7 @@ fn check_matrix(
     {
         for seg in parse_template(text) {
             if let Segment::Param(p) = seg
-                && !step.matrix.axes.contains_key(p)
+                && !known_params.contains(p)
                 && bad_params.insert(p)
             {
                 wrong.push(format!(
@@ -1253,27 +1352,49 @@ fn check_matrix(
             }
         }
     }
-    if ok { axes } else { Vec::new() }
-}
-
-/// Whether `combo` matches any `exclude` entry (partial or exact `param -> label`).
-fn is_excluded(combo: &[(String, String, String)], exclude: &[BTreeMap<String, String>]) -> bool {
-    exclude.iter().any(|rule| {
-        rule.iter()
-            .all(|(param, label)| combo.iter().any(|(p, l, _)| p == param && l == label))
+    ok.then(|| CheckedMatrix {
+        axes,
+        rows,
+        row_params: row_param_set.into_iter().map(str::to_owned).collect(),
     })
 }
 
-/// Computes the Cartesian product of matrix axes.
-fn cartesian(axes: &[(String, Vec<(String, String)>)]) -> Vec<Vec<(String, String, String)>> {
-    let mut acc: Vec<Vec<(String, String, String)>> = vec![Vec::new()];
-    for (param, pairs) in axes {
+/// Whether `labels` matches any `exclude` entry (partial or exact `dim -> label`).
+fn is_excluded(labels: &[(String, String)], exclude: &[BTreeMap<String, String>]) -> bool {
+    exclude.iter().any(|rule| {
+        rule.iter()
+            .all(|(dim, label)| labels.iter().any(|(d, l)| d == dim && l == label))
+    })
+}
+
+/// Expands validated matrix axes and/or coupled rows into ordered combinations.
+fn expand_matrix(checked: &CheckedMatrix) -> Vec<MatrixCombo> {
+    let mut acc: Vec<MatrixCombo> = vec![MatrixCombo {
+        labels: Vec::new(),
+        args: BTreeMap::new(),
+    }];
+    for (param, pairs) in &checked.axes {
         let mut next = Vec::with_capacity(acc.len() * pairs.len());
         for prefix in &acc {
             for (label, value) in pairs {
-                let mut row = prefix.clone();
-                row.push((param.clone(), label.clone(), value.clone()));
-                next.push(row);
+                let mut labels = prefix.labels.clone();
+                labels.push((param.clone(), label.clone()));
+                let mut args = prefix.args.clone();
+                args.insert(param.clone(), value.clone());
+                next.push(MatrixCombo { labels, args });
+            }
+        }
+        acc = next;
+    }
+    if !checked.rows.is_empty() {
+        let mut next = Vec::with_capacity(acc.len() * checked.rows.len());
+        for prefix in &acc {
+            for (row_label, row_fields) in &checked.rows {
+                let mut labels = prefix.labels.clone();
+                labels.push(("rows".to_owned(), row_label.clone()));
+                let mut args = prefix.args.clone();
+                args.extend(row_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+                next.push(MatrixCombo { labels, args });
             }
         }
         acc = next;
@@ -2007,6 +2128,7 @@ mod tests {
                 BTreeMap::from([("ghost".to_owned(), "linux".to_owned())]),
                 BTreeMap::from([("os".to_owned(), "bsd".to_owned())]),
             ],
+            ..Matrix::default()
         };
         let mut excl_all = step(&["echo {{os}}"], &["**"], &[], &[]);
         excl_all.matrix = Matrix {
@@ -2015,6 +2137,7 @@ mod tests {
                 MatrixAxis::Values(vec!["linux".to_owned()]),
             )]),
             exclude: vec![BTreeMap::from([("os".to_owned(), "linux".to_owned())])],
+            ..Matrix::default()
         };
         let mut no_axes = step(&["true"], &["**"], &[], &[]);
         no_axes.matrix.exclude = vec![BTreeMap::from([("os".to_owned(), "linux".to_owned())])];
@@ -2068,6 +2191,7 @@ mod tests {
                     ("mode".to_owned(), "full".to_owned()),
                 ]),
             ],
+            ..Matrix::default()
         };
         let steps = Steps::new(BTreeMap::from([("test".to_owned(), mat)])).expect("sound");
         assert_eq!(steps.templates()["test"].len(), 3 * 2 * 2 - 3);
@@ -2283,6 +2407,124 @@ mod tests {
                 ("role".to_owned(), "teardown".to_owned()),
                 ("tier".to_owned(), "ci".to_owned()),
             ])
+        );
+    }
+
+    #[test]
+    fn matrix_rows_validate_expand_combine_with_axes_and_exclude() {
+        // Validation errors: bad row label, empty row, mismatched keys, axis/row
+        // parameter collision, reserved parameter name, unknown placeholder.
+        let mut bad_rows = step(&["echo {{a}} {{missing}}"], &["**"], &[], &[]);
+        bad_rows.matrix = Matrix {
+            axes: BTreeMap::from([("a".to_owned(), MatrixAxis::Values(vec!["x".to_owned()]))]),
+            rows: BTreeMap::from([
+                ("Bad_Label".to_owned(), BTreeMap::new()),
+                (
+                    "first".to_owned(),
+                    BTreeMap::from([
+                        ("a".to_owned(), "dup".to_owned()),
+                        ("rows".to_owned(), "reserved".to_owned()),
+                        ("k".to_owned(), "1".to_owned()),
+                        ("extra".to_owned(), "2".to_owned()),
+                    ]),
+                ),
+                (
+                    "second".to_owned(),
+                    BTreeMap::from([("k".to_owned(), "3".to_owned())]),
+                ),
+            ]),
+            exclude: Vec::new(),
+        };
+        let err = Steps::new(BTreeMap::from([("bad".to_owned(), bad_rows)]))
+            .expect_err("must refuse bad matrix.rows");
+        assert!(err.iter().any(|m| m.contains("matrix row `Bad_Label`")));
+        assert!(
+            err.iter()
+                .any(|m| m.contains("empty matrix row `Bad_Label`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("uses `a` in both `matrix` axes and `matrix.rows`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("uses `rows` as a matrix parameter name"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("row `second` is missing parameter `extra`"))
+        );
+        assert!(err.iter().any(|m| m.contains("`{{missing}}`")));
+
+        // Standalone coupled rows expand to `<step>-<row>` and substitute everywhere.
+        let mut rows_only = step(&["run {{suite}} {{workers}}"], &["{{dir}}/**"], &[], &[]);
+        rows_only
+            .meta
+            .insert("pool".to_owned(), "{{pool}}".to_owned());
+        rows_only.matrix.rows = BTreeMap::from([
+            (
+                "unit".to_owned(),
+                BTreeMap::from([
+                    ("suite".to_owned(), "not slow".to_owned()),
+                    ("workers".to_owned(), "4".to_owned()),
+                    ("dir".to_owned(), "core".to_owned()),
+                    ("pool".to_owned(), "cpu".to_owned()),
+                ]),
+            ),
+            (
+                "heavy".to_owned(),
+                BTreeMap::from([
+                    ("suite".to_owned(), "heavy".to_owned()),
+                    ("workers".to_owned(), "1".to_owned()),
+                    ("dir".to_owned(), "accel".to_owned()),
+                    ("pool".to_owned(), "gpu".to_owned()),
+                ]),
+            ),
+        ]);
+
+        // Combined axis + rows + `exclude` referencing `rows=<label>`.
+        let mut combined = step(&["echo {{os}} {{flag}} {{workers}}"], &["**"], &[], &[]);
+        combined.matrix = Matrix {
+            axes: BTreeMap::from([(
+                "os".to_owned(),
+                MatrixAxis::Values(vec!["linux".to_owned(), "mac".to_owned()]),
+            )]),
+            rows: BTreeMap::from([
+                (
+                    "fast".to_owned(),
+                    BTreeMap::from([
+                        ("flag".to_owned(), "-q".to_owned()),
+                        ("workers".to_owned(), "4".to_owned()),
+                    ]),
+                ),
+                (
+                    "gpu".to_owned(),
+                    BTreeMap::from([
+                        ("flag".to_owned(), "--gpu".to_owned()),
+                        ("workers".to_owned(), "1".to_owned()),
+                    ]),
+                ),
+            ]),
+            exclude: vec![BTreeMap::from([
+                ("os".to_owned(), "mac".to_owned()),
+                ("rows".to_owned(), "gpu".to_owned()),
+            ])],
+        };
+
+        let steps = Steps::new(BTreeMap::from([
+            ("test".to_owned(), rows_only),
+            ("run-os".to_owned(), combined),
+        ]))
+        .expect("sound");
+
+        assert_eq!(steps.templates()["test"], ["test-heavy", "test-unit"]);
+        assert_eq!(steps.all()["test-unit"].run, ["run not slow 4"]);
+        assert_eq!(steps.all()["test-unit"].files, ["core/**"]);
+        assert_eq!(steps.all()["test-unit"].meta["pool"], "cpu");
+        assert_eq!(steps.all()["test-heavy"].meta["pool"], "gpu");
+        assert_eq!(
+            steps.templates()["run-os"],
+            ["run-os-linux-fast", "run-os-linux-gpu", "run-os-mac-fast"]
         );
     }
 }

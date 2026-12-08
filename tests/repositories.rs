@@ -1593,6 +1593,84 @@ fn cli_supports_step_meta() {
     assert_eq!(report.steps["test-heavy"].meta["pool"], "pool-heavy");
 }
 
+/// CLI end-to-end test for `[step.<name>.matrix.rows.<label>]`, combining rows
+/// with axes and `exclude`, CLI overrides of a row field, and nominal record
+/// generation in `cimple machine`.
+#[test]
+fn cli_supports_coupled_matrix_rows() {
+    let folder = repository("matrix-rows");
+    write(
+        &folder,
+        &[
+            (
+                "cimple.toml",
+                "[step.suite]\n\
+                 run = \"echo {{os}}:{{markers}}:{{workers}}\"\n\
+                 files = [\"src/**\"]\n\
+                 [step.suite.meta]\n\
+                 pool = \"{{pool}}\"\n\
+                 [step.suite.matrix]\n\
+                 os = [\"linux\", \"mac\"]\n\
+                 exclude = [\"os=mac, rows=gpu\"]\n\
+                 [step.suite.matrix.rows.unit]\n\
+                 markers = \"not slow\"\n\
+                 workers = \"4\"\n\
+                 pool = \"cpu\"\n\
+                 [step.suite.matrix.rows.gpu]\n\
+                 markers = \"gpu\"\n\
+                 workers = \"1\"\n\
+                 pool = \"accel\"\n",
+            ),
+            ("src/a.txt", "v1\n"),
+        ],
+    );
+    commit(&folder);
+
+    // `cimple machine` emits a nominal `type SuiteRow` record.
+    let printed = cimple(&folder, &["machine", "-c", "cimple.toml", "--everything"]);
+    assert_eq!(printed.status.code(), Some(0));
+    let machine_text = String::from_utf8_lossy(&printed.stdout);
+    assert!(machine_text.contains("type SuiteRow ="), "{machine_text}");
+
+    // `cimple plan` resolves rows + meta and honours CLI field overrides.
+    let planned = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--step.suite.matrix.rows.gpu.workers=2",
+        ],
+    );
+    assert_eq!(planned.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&planned.stdout).expect("valid plan JSON");
+    assert_eq!(
+        plan.order,
+        ["suite-linux-gpu", "suite-linux-unit", "suite-mac-unit"]
+    );
+    assert_eq!(plan.steps["suite-linux-gpu"].meta["pool"], "accel");
+    assert_eq!(plan.steps["suite-linux-unit"].meta["pool"], "cpu");
+
+    // `cimple run` executes with the overridden row field.
+    let ran = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--step.suite.matrix.rows.gpu.workers=2",
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(out.contains("linux:gpu:2"), "{out}");
+    assert!(out.contains("linux:not slow:4"), "{out}");
+    assert!(out.contains("mac:not slow:4"), "{out}");
+    assert!(!out.contains("suite-mac-gpu"), "{out}");
+}
+
 /// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the
 /// child process tree of running steps without leaving orphans.
 #[cfg(unix)]

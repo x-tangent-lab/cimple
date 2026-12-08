@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use machine::syntax::{
-    Argument, Arm, Body, Cap, Definition, Ending, Head, Imported, Limit, Literal,
+    Argument, Arm, Body, Cap, Definition, Ending, Field, Head, Imported, Limit, Literal,
     MachineDefinition, Module, ModulePath, Parameter, Pattern, Place, StateDefinition, States,
-    Step as MachineStep, Target, Term, TypeExpression, TypeField, Use,
+    Step as MachineStep, Target, Term, TypeBody, TypeDefinition, TypeExpression, TypeField, Use,
 };
 use machine::{Diagnostic, Does, Flat, Program};
 
@@ -136,23 +136,46 @@ impl Steps {
         }
 
         // Decide which matrix templates compile to one shared parameterized
-        // machine definition (`template(PARAM, ...) = ...`) vs concrete
-        // per-instance definitions (only when multi-command `run` receives a
-        // value with `'` or leading `-` at a command start).
-        let mut shared_templates: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        // machine definition (`template(PARAM, ...) = ...` or nominal record
+        // `template(ROW: TemplateRow) = ...`) vs concrete per-instance
+        // definitions (only when multi-command `run` receives a value with `'`
+        // or leading `-` at a command start).
+        let mut shared_templates: BTreeMap<&str, SharedTemplate> = BTreeMap::new();
+        let mut used_types: BTreeSet<String> = BTreeSet::new();
         for (&tmpl_name, instances) in &by_template {
             let spec = self.template_spec(tmpl_name).expect("validated template");
             let used = used_command_params(spec);
             if can_parameterize(self, spec, instances, &used) {
-                shared_templates.insert(tmpl_name, used);
+                shared_templates.insert(
+                    tmpl_name,
+                    build_shared_template(tmpl_name, spec, &used, &mut used_types),
+                );
             }
         }
 
-        // Emit definitions in sorted name order (templates and plain/concrete steps).
+        // Emit record type definitions first, then machine definitions in
+        // sorted name order (templates and plain/concrete steps).
+        let mut type_defs: Vec<Definition> = Vec::new();
         let mut def_map: BTreeMap<&str, MachineDefinition> = BTreeMap::new();
-        for (&tmpl_name, used_params) in &shared_templates {
+        for (&tmpl_name, shared) in &shared_templates {
             let spec = self.template_spec(tmpl_name).expect("validated template");
-            def_map.insert(tmpl_name, template_machine(tmpl_name, spec, used_params));
+            if let Some(record) = &shared.row_record {
+                type_defs.push(Definition::Type(TypeDefinition {
+                    name: record.type_name.clone(),
+                    body: TypeBody::Record(
+                        record
+                            .fields
+                            .iter()
+                            .map(|(_, field)| Field {
+                                name: field.clone(),
+                                ty: TypeExpression::Text,
+                            })
+                            .collect(),
+                    ),
+                    place: Place::default(),
+                }));
+            }
+            def_map.insert(tmpl_name, template_machine(tmpl_name, spec, shared));
         }
         for &name in &needed {
             if let Some(binding) = self.binding(name)
@@ -164,22 +187,36 @@ impl Steps {
             let timeout = self.timeout(name);
             def_map.insert(name, step_machine(name, step, timeout));
         }
-        let mut definitions: Vec<Definition> =
-            def_map.into_values().map(Definition::Machine).collect();
+        let mut definitions: Vec<Definition> = type_defs;
+        definitions.extend(def_map.into_values().map(Definition::Machine));
 
         let step_call = |name: &str, labeled: bool| -> Term {
             if let Some(binding) = self.binding(name)
-                && let Some(used_params) = shared_templates.get(binding.template.as_str())
+                && let Some(shared) = shared_templates.get(binding.template.as_str())
             {
-                let arguments = (!used_params.is_empty()).then(|| {
-                    used_params
+                let mut args_vec = Vec::with_capacity(
+                    shared.axis_params.len() + usize::from(shared.row_record.is_some()),
+                );
+                for param in &shared.axis_params {
+                    let val = binding.args[param].replace("{{", "{{{{");
+                    args_vec.push(Argument::Given(Term::Text(val)));
+                }
+                if let Some(record) = &shared.row_record {
+                    let fields = record
+                        .fields
                         .iter()
-                        .map(|param| {
+                        .map(|(param, _)| {
                             let val = binding.args[param].replace("{{", "{{{{");
                             Argument::Given(Term::Text(val))
                         })
-                        .collect()
-                });
+                        .collect();
+                    args_vec.push(Argument::Given(Term::Record {
+                        ty: record.type_name.clone(),
+                        arguments: fields,
+                        place: Place::default(),
+                    }));
+                }
+                let arguments = (!args_vec.is_empty()).then_some(args_vec);
                 let invoke = Term::Name {
                     module: None,
                     name: binding.template.clone(),
@@ -482,8 +519,9 @@ fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDe
 }
 
 /// Builds a shared parameterized machine definition for a matrix template.
-fn template_machine(name: &str, spec: &TemplateSpec, used_params: &[String]) -> MachineDefinition {
-    let parameters = used_params
+fn template_machine(name: &str, spec: &TemplateSpec, shared: &SharedTemplate) -> MachineDefinition {
+    let mut parameters: Vec<Parameter> = shared
+        .axis_params
         .iter()
         .map(|param| Parameter::Value {
             name: machine_param_name(param),
@@ -492,10 +530,18 @@ fn template_machine(name: &str, spec: &TemplateSpec, used_params: &[String]) -> 
             place: Place::default(),
         })
         .collect();
+    if let Some(record) = &shared.row_record {
+        parameters.push(Parameter::Value {
+            name: record.param_name.clone(),
+            ty: Some(TypeExpression::Named(record.type_name.clone())),
+            default: None,
+            place: Place::default(),
+        });
+    }
     build_step_machine(
         name,
         parameters,
-        work_template(spec),
+        work_template(spec, &shared.targets),
         spec.timeout,
         spec.retries,
         spec.allow_failure,
@@ -850,20 +896,143 @@ fn can_parameterize(
     true
 }
 
+/// Parameterization plan for a shared matrix template machine.
+struct SharedTemplate {
+    axis_params: Vec<String>,
+    row_record: Option<RowRecord>,
+    targets: BTreeMap<String, String>,
+}
+
+/// Nominal `machine` record definition synthesized for coupled `matrix.rows`
+/// parameters used in a template's command.
+struct RowRecord {
+    type_name: String,
+    param_name: String,
+    fields: Vec<(String, String)>,
+}
+
+/// Builds a unique PascalCase `machine` record type name (`<Template>Row`).
+fn unique_record_type_name(template: &str, used: &mut BTreeSet<String>) -> String {
+    let mut base = String::new();
+    for part in template.split('-') {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            base.push(first.to_ascii_uppercase());
+            base.extend(chars);
+        }
+    }
+    base.push_str("Row");
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for n in 2usize.. {
+        let candidate = format!("{base}{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Builds a valid, unique `machine` record field name (lowercase alphanumeric,
+/// avoiding machine keywords `use`, `as`, `type` and sibling collisions).
+fn unique_record_field(param: &str, used: &mut BTreeSet<String>) -> String {
+    let stripped: String = param.chars().filter(|&c| c != '-').collect();
+    let needs_suffix = matches!(stripped.as_str(), "use" | "as" | "type");
+    if !needs_suffix && used.insert(stripped.clone()) {
+        return stripped;
+    }
+    let start = if needs_suffix { 1usize } else { 2usize };
+    for n in start.. {
+        let candidate = format!("{stripped}{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Picks an uppercase parameter name for the coupled row record that avoids
+/// colliding with any axis parameter or shell variable read in `spec.run`.
+fn unique_row_param_name(axis_params: &[String], spec: &TemplateSpec) -> String {
+    let taken: BTreeSet<String> = axis_params.iter().map(|p| machine_param_name(p)).collect();
+    let conflicts = |candidate: &str| {
+        taken.contains(candidate) || spec.run.iter().any(|cmd| cmd.contains(candidate))
+    };
+    if !conflicts("ROW") {
+        return "ROW".to_owned();
+    }
+    if !conflicts("MATRIX_ROW") {
+        return "MATRIX_ROW".to_owned();
+    }
+    for n in 2usize.. {
+        let candidate = format!("MATRIX_ROW_{n}");
+        if !conflicts(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Computes the `machine` parameter layout (individual axis parameters and
+/// optional coupled row record) for one shared matrix template.
+fn build_shared_template(
+    template: &str,
+    spec: &TemplateSpec,
+    used_params: &[String],
+    used_types: &mut BTreeSet<String>,
+) -> SharedTemplate {
+    let row_set: BTreeSet<&str> = spec.row_params.iter().map(String::as_str).collect();
+    let mut axis_params = Vec::new();
+    let mut used_row_params = Vec::new();
+    for param in used_params {
+        if row_set.contains(param.as_str()) {
+            used_row_params.push(param.clone());
+        } else {
+            axis_params.push(param.clone());
+        }
+    }
+    let mut targets = BTreeMap::new();
+    for param in &axis_params {
+        targets.insert(param.clone(), machine_param_name(param));
+    }
+    let row_record = (!used_row_params.is_empty()).then(|| {
+        let type_name = unique_record_type_name(template, used_types);
+        let param_name = unique_row_param_name(&axis_params, spec);
+        let mut used_fields = BTreeSet::new();
+        let mut fields = Vec::with_capacity(used_row_params.len());
+        for param in used_row_params {
+            let field = unique_record_field(&param, &mut used_fields);
+            targets.insert(param.clone(), format!("{param_name}.{field}"));
+            fields.push((param, field));
+        }
+        RowRecord {
+            type_name,
+            param_name,
+            fields,
+        }
+    });
+    SharedTemplate {
+        axis_params,
+        row_record,
+        targets,
+    }
+}
+
 /// Renders a template string for `machine`, escaping literal `{{` while
-/// translating `cimple`'s `{{param}}` into `{{!PARAM}}` (for `$` commands)
-/// or `{{PARAM}}` (for `[...]` argument lists).
-fn render_for_machine(text: &str, is_command: bool) -> String {
+/// translating `cimple`'s `{{param}}` into `{{!TARGET}}` (for `$` commands)
+/// or `{{TARGET}}` (for `[...]` argument lists).
+fn render_for_machine(text: &str, targets: &BTreeMap<String, String>, is_command: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for seg in parse_template(text) {
         match seg {
             Segment::Literal(lit) => out.push_str(&lit.replace("{{", "{{{{")),
             Segment::Param(name) => {
-                let upper = machine_param_name(name);
+                let target = &targets[name];
                 if is_command {
-                    out.push_str(&format!("{{{{!{upper}}}}}"));
+                    out.push_str(&format!("{{{{!{target}}}}}"));
                 } else {
-                    out.push_str(&format!("{{{{{upper}}}}}"));
+                    out.push_str(&format!("{{{{{target}}}}}"));
                 }
             }
         }
@@ -873,12 +1042,12 @@ fn render_for_machine(text: &str, is_command: bool) -> String {
 
 /// Compiles a matrix template's `run` or `exec` into a parameterized
 /// `machine` step.
-fn work_template(spec: &TemplateSpec) -> MachineStep {
+fn work_template(spec: &TemplateSpec, targets: &BTreeMap<String, String>) -> MachineStep {
     if !spec.exec.is_empty() {
         return MachineStep::Arguments(
             spec.exec
                 .iter()
-                .map(|arg| render_for_machine(arg, false))
+                .map(|arg| render_for_machine(arg, targets, false))
                 .collect(),
         );
     }
@@ -890,7 +1059,7 @@ fn work_template(spec: &TemplateSpec) -> MachineStep {
     };
     let is_command = !needs_args;
     let line = match spec.run.as_slice() {
-        [one] => render_for_machine(one, is_command),
+        [one] => render_for_machine(one, targets, is_command),
         several => {
             let whole = |command: &String| {
                 let prefix = if command.starts_with('-') { " " } else { "" };
@@ -902,11 +1071,11 @@ fn work_template(spec: &TemplateSpec) -> MachineStep {
                             rendered.push_str(&quoted.replace("{{", "{{{{"));
                         }
                         Segment::Param(name) => {
-                            let upper = machine_param_name(name);
+                            let target = &targets[name];
                             if is_command {
-                                rendered.push_str(&format!("{{{{!{upper}}}}}"));
+                                rendered.push_str(&format!("{{{{!{target}}}}}"));
                             } else {
-                                rendered.push_str(&format!("{{{{{upper}}}}}"));
+                                rendered.push_str(&format!("{{{{{target}}}}}"));
                             }
                         }
                     }
@@ -1264,5 +1433,114 @@ mod tests {
             .expect("runs");
         assert_eq!(ends["exec-m-a"], crate::End::Passed);
         assert_eq!(lone_out, "hello world");
+    }
+
+    #[test]
+    fn coupled_matrix_rows_compile_to_nominal_records_and_run() {
+        // Coupled rows covering:
+        // - shell command with hyphenated and keyword (`type`) parameter names
+        // - `$ROW` literal shell variable in the command (verifies ROW collision avoidance)
+        // - combined Cartesian axis + coupled rows
+        // - `exec` (no-shell) using record field interpolation
+        let shell_rows = Step {
+            run: vec![
+                "ROW=keep; printf '%s|%s|%s' \"$ROW\" '{{build-type}}' '{{type}}'".to_owned(),
+            ],
+            files: vec!["**".to_owned()],
+            matrix: Matrix {
+                rows: BTreeMap::from([
+                    (
+                        "debug".to_owned(),
+                        BTreeMap::from([
+                            ("build-type".to_owned(), "dbg".to_owned()),
+                            ("type".to_owned(), "fast".to_owned()),
+                        ]),
+                    ),
+                    (
+                        "release".to_owned(),
+                        BTreeMap::from([
+                            ("build-type".to_owned(), "rel".to_owned()),
+                            ("type".to_owned(), "opt".to_owned()),
+                        ]),
+                    ),
+                ]),
+                ..Matrix::default()
+            },
+            ..Step::default()
+        };
+
+        let combo_exec = Step {
+            exec: vec![
+                "printf".to_owned(),
+                "%s:%s:%s".to_owned(),
+                "{{os}}".to_owned(),
+                "{{markers}}".to_owned(),
+                "{{workers}}".to_owned(),
+            ],
+            files: vec!["**".to_owned()],
+            matrix: Matrix {
+                axes: BTreeMap::from([(
+                    "os".to_owned(),
+                    MatrixAxis::Values(vec!["linux".to_owned(), "mac".to_owned()]),
+                )]),
+                rows: BTreeMap::from([
+                    (
+                        "unit".to_owned(),
+                        BTreeMap::from([
+                            ("markers".to_owned(), "not slow".to_owned()),
+                            ("workers".to_owned(), "4".to_owned()),
+                        ]),
+                    ),
+                    (
+                        "gpu".to_owned(),
+                        BTreeMap::from([
+                            ("markers".to_owned(), "gpu".to_owned()),
+                            ("workers".to_owned(), "1".to_owned()),
+                        ]),
+                    ),
+                ]),
+                exclude: vec![BTreeMap::from([
+                    ("os".to_owned(), "mac".to_owned()),
+                    ("rows".to_owned(), "gpu".to_owned()),
+                ])],
+            },
+            ..Step::default()
+        };
+
+        let steps = Steps::new(BTreeMap::from([
+            ("build".to_owned(), shell_rows),
+            ("suite".to_owned(), combo_exec),
+        ]))
+        .expect("sound");
+        let all_names: Vec<&str> = steps.all().keys().map(String::as_str).collect();
+        let made = steps
+            .machine(all_names)
+            .expect("written")
+            .expect("non-empty");
+
+        // Nominal record types are emitted and passed to shared template machines.
+        assert!(made.text.contains("type BuildRow ="), "{}", made.text);
+        assert!(made.text.contains("type SuiteRow ="), "{}", made.text);
+        assert!(made.text.contains("MATRIX_ROW: BuildRow"), "{}", made.text);
+        assert!(
+            made.text.contains("suite(OS, ROW: SuiteRow)"),
+            "{}",
+            made.text
+        );
+
+        let mut outputs = BTreeMap::new();
+        let ends = made
+            .run(|told| {
+                if let crate::Told::Ended { step, output, .. } = told {
+                    outputs.insert(step.to_owned(), output.to_owned());
+                }
+            })
+            .expect("runs");
+        assert!(ends.values().all(|e| *e == crate::End::Passed), "{ends:?}");
+        assert_eq!(outputs["build-debug"], "keep|dbg|fast");
+        assert_eq!(outputs["build-release"], "keep|rel|opt");
+        assert_eq!(outputs["suite-linux-unit"], "linux:not slow:4");
+        assert_eq!(outputs["suite-linux-gpu"], "linux:gpu:1");
+        assert_eq!(outputs["suite-mac-unit"], "mac:not slow:4");
     }
 }
