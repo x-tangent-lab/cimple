@@ -2,7 +2,7 @@
 
 Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs.
 
-This describes cimple as it is on `main` on 6 December 2026. It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
+This describes cimple as it is on `main` on 7 December 2026 (`v0.1.0`). It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
 
 ## Scope
 
@@ -245,7 +245,7 @@ cimple knows no host. What a repository would write in the host's own file, for 
 
 - Start for every change. The host's own filter on paths is not used: cimple decides what is needed, and a run that the host skipped would report nothing.
 - Fetch the repository with its history, which the comparison needs.
-- Get the command. There is no version of it to fetch, so this is not settled.
+- Get the command from a pinned release tag (e.g. `v0.1.0`).
 - Give the commit that the change is based on, as `base`.
 - Run `cimple run`. Its exit status is the check, under one name that never changes.
 
@@ -294,7 +294,7 @@ It ends with one of four classes of codes:
 - `machine` is fetched from `x-tangent-lab/machine.git` at tag `v0.2.0` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v1.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
 - CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
-- cimple has no version. Nothing else uses it.
+- Released as `v0.1.0` (git tag `v0.1.0`).
 
 Relevant `machine v0.2.0` contracts that `cimple` relies on:
 
@@ -371,6 +371,7 @@ The owner's, of 5 December 2026 unless a date is given:
 - **The spec is this file.** "write the spec to markdown file for cimple like you did before, I'll continue this project with another agent". Before that it was a page outside the repository, which is no longer kept.
 - **One runner for every repository.** On 6 December 2026: "we want only one runner on this machines (called adeptus-mechanicus on github) with many slots so all our repos can use it without being blocked." Until then the repository had a runner of its own, since its build fetches private repositories.
 - **Upgrade to `machine v0.2.0` and `clic v1.0.0`, and approve the phased roadmap.** On 6 December 2026: upgrade to `machine v0.2.0` (in its own repository, with static DAGs, `format_module`, `Running.dir`, `Cancel`/process-group cleanup) and `clic v1.0.0`, and approved separating hard prerequisites (`needs`) from soft fail-fast gates (`after`) in a later milestone.
+- **Release `v0.1.0`.** On 7 December 2026: "let's make this one v0.1.0".
 
 Not confirmed by the owner. Each is settled from how the common tools work, and says what it follows. Where one goes apart from GitHub Actions, it says so, and why:
 
@@ -397,14 +398,13 @@ The investigation that led here compares about fifty tools, with its sources. It
 
 ## Not built
 
-- cimple as the check of a repository on a host, with what a pull request and a push give, and a way for that repository to get the command.
+- cimple as the check of a repository on a host, with what a pull request and a push give.
 - More examples. Two exist.
 
 Left for later, each with why it waits:
 
 | What | Why it waits |
 | --- | --- |
-| A version of cimple that another repository fetches | The owner: "don't worry about managing the version of the tool for now, since nothing else uses it." |
 | One step for several versions or platforms | `machine` does it with values given to a step. How a description says it is not thought through. |
 | A step that is a machine of the repository | For what a command line cannot say: wait for a person, custom loops. |
 | Folding the log and a summary, for a host | cimple prints no mark of a host. The text would have to come from the repository (which can read `--results`). |
