@@ -17,8 +17,23 @@ pub(crate) const WHOLE: &str = "check";
 /// `cimple` imports, and the words of the language.
 const KEPT: [&str; 5] = ["all", "fail-fast", "use", "as", "type"];
 
-/// One step of a description, before validation by [`Steps::new`] or
-/// [`Steps::with_files`].
+/// One axis of a step's `matrix`: either a plain list of values (where each
+/// value is also its lowercase step-name suffix) or a map of explicit
+/// `label -> value` entries (allowing arbitrary strings such as flags, spaces,
+/// or paths).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum MatrixAxis {
+    /// Plain list of values; each value is both the step-name suffix and the
+    /// substituted value (for example `["linux", "mac"]`).
+    Values(Vec<String>),
+    /// Labeled values mapping each lowercase step-name suffix to an arbitrary
+    /// string (for example `{ default = "--level=1", strict = "--level=3" }`).
+    Labeled(BTreeMap<String, String>),
+}
+
+/// One step of a description, before validation by [`Steps::from_description`],
+/// [`Steps::new`], or [`Steps::with_files`].
 ///
 /// # Execution mode
 ///
@@ -47,6 +62,15 @@ const KEPT: [&str; 5] = ["all", "fail-fast", "use", "as", "type"];
 ///   needed, it must pass before this step starts; if it is not needed, it is
 ///   skipped without blocking anything, while preserving transitive order
 ///   through it.
+///
+/// # Matrix expansion
+///
+/// When [`matrix`](Self::matrix) is non-empty, the step acts as a template
+/// expanded across the Cartesian product of its axes (ordered alphabetically
+/// by parameter name). Each instance is named `<step>-<label1>-<label2>...`,
+/// and `{{param}}` placeholders in `run`, `exec`, `files`, `needs`, `after`,
+/// `dir`, and `env` values are substituted with that instance's values. Use
+/// `{{{{` to write a literal `{{` inside a matrix template.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -85,6 +109,10 @@ pub struct Step {
     /// or `0`).
     #[serde(default)]
     pub retries: Option<u32>,
+    /// Optional parameter axes expanding this step into `<step>-<label>...`
+    /// instances with `{{param}}` substitution.
+    #[serde(default)]
+    pub matrix: BTreeMap<String, MatrixAxis>,
 }
 
 /// Shared default settings inherited by every [`Step`] that leaves the
@@ -183,12 +211,95 @@ pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
     (!total.is_zero()).then_some(total)
 }
 
-/// A validated collection of [`Step`] definitions and optional named file sets.
+/// One piece of a matrix template string scanned for `cimple`'s `{{param}}`
+/// placeholders (`{{{{` unescapes to literal `{{`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Segment<'a> {
+    Literal(&'a str),
+    Param(&'a str),
+}
+
+/// Scans `text` for `cimple`'s `{{param}}` placeholders where `param` matches
+/// `valid_name`. `{{{{` unescapes to literal `{{`; any other `{{...` (such as
+/// `{{.Field}}` or `{{UPPER}}`) stays literal.
+pub(crate) fn parse_template(text: &str) -> Vec<Segment<'_>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("{{") {
+        if at > 0 {
+            out.push(Segment::Literal(&rest[..at]));
+        }
+        let after = &rest[at + 2..];
+        if let Some(more) = after.strip_prefix("{{") {
+            out.push(Segment::Literal("{{"));
+            rest = more;
+            continue;
+        }
+        if let Some(close) = after.find("}}") {
+            let candidate = &after[..close];
+            if valid_name(candidate) {
+                out.push(Segment::Param(candidate));
+                rest = &after[close + 2..];
+                continue;
+            }
+        }
+        out.push(Segment::Literal("{{"));
+        rest = after;
+    }
+    if !rest.is_empty() {
+        out.push(Segment::Literal(rest));
+    }
+    out
+}
+
+/// Substitutes `{{param}}` placeholders in `text` using `values`.
+fn substitute_template(text: &str, values: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    for seg in parse_template(text) {
+        match seg {
+            Segment::Literal(lit) => out.push_str(lit),
+            Segment::Param(name) => {
+                if let Some(val) = values.get(name) {
+                    out.push_str(val);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Template metadata retained for compiling matrix steps into parameterized
+/// `machine` definitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TemplateSpec {
+    /// Original `run` commands (still containing `{{param}}` placeholders).
+    pub(crate) run: Vec<String>,
+    /// Original `exec` arguments (still containing `{{param}}` placeholders).
+    pub(crate) exec: Vec<String>,
+    /// Resolved timeout duration (including `[defaults]`).
+    pub(crate) timeout: Option<Duration>,
+    /// Resolved retry count (including `[defaults]`).
+    pub(crate) retries: u32,
+}
+
+/// Binding from one expanded concrete step back to its matrix template and
+/// concrete parameter values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstanceBinding {
+    pub(crate) template: String,
+    pub(crate) args: BTreeMap<String, String>,
+}
+
+/// A validated collection of [`Step`] definitions, optional named file sets,
+/// shared [`Defaults`], and expanded matrix templates.
 ///
 /// Constructing a `Steps` value guarantees:
 /// - At least one step is present.
-/// - Every step and file-set name matches `[a-z][a-z0-9-]*`, and no step uses
-///   a reserved machine name (`check`, `all`, `fail-fast`, `use`, `as`, `type`).
+/// - Every step, matrix template, matrix parameter, and file-set name matches
+///   `[a-z][a-z0-9-]*`, and no step uses a reserved machine name (`check`,
+///   `all`, `fail-fast`, `use`, `as`, `type`).
+/// - Every matrix axis is non-empty with valid, non-colliding expanded step
+///   names and no unknown `{{param}}` placeholders.
 /// - Every step specifies exactly one of `run` or `exec`, with valid `dir`,
 ///   `env`, `timeout`, and `files` entries.
 /// - Both `[files]` group references and the combined `needs` + `after` graph
@@ -199,6 +310,9 @@ pub struct Steps {
     steps: BTreeMap<String, Step>,
     files: BTreeMap<String, Vec<String>>,
     defaults: Defaults,
+    templates: BTreeMap<String, Vec<String>>,
+    template_specs: BTreeMap<String, TemplateSpec>,
+    bindings: BTreeMap<String, InstanceBinding>,
     rules: BTreeMap<String, Vec<Rule>>,
     timeouts: BTreeMap<String, Duration>,
     waits: Waits,
@@ -239,9 +353,10 @@ impl Steps {
     }
 
     /// Validates a full [`Description`] (named `[files]`, shared `[defaults]`,
-    /// and `[step.<name>]` definitions), resolving defaults onto every step.
+    /// and `[step.<name>]` definitions including any `matrix` expansions),
+    /// resolving defaults and matrix templates onto concrete steps.
     ///
-    /// Individual default, step, and file-set errors are collected and
+    /// Individual default, step, matrix, and file-set errors are collected and
     /// reported all at once. Once all entries are valid on their own, cycles
     /// in `[files]` references and in the combined `needs` + `after` graph are
     /// checked.
@@ -253,7 +368,7 @@ impl Steps {
         let Description {
             files,
             defaults,
-            mut steps,
+            steps: raw_steps,
         } = description;
         let mut wrong = Vec::new();
         for (name, entries) in &files {
@@ -275,14 +390,136 @@ impl Steps {
             defaults.retries,
             &mut wrong,
         );
-        if steps.is_empty() {
+        if raw_steps.is_empty() {
             wrong.push("no step is described".to_owned());
         }
-        for (name, step) in &steps {
-            wrong.extend(refused(name, step, &steps, &files));
+
+        // Phase 1: validate raw step names and matrix definitions, and expand
+        // matrix templates into concrete steps.
+        let mut expanded: BTreeMap<String, Step> = BTreeMap::new();
+        let mut templates: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut template_specs: BTreeMap<String, TemplateSpec> = BTreeMap::new();
+        let mut bindings: BTreeMap<String, InstanceBinding> = BTreeMap::new();
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        // Track raw steps whose command presence (`run` vs `exec`) was already
+        // refused on the template so we do not repeat the same error per instance.
+        let mut skip_cmd_check: BTreeSet<String> = BTreeSet::new();
+
+        for (name, step) in &raw_steps {
+            if !valid_name(name) {
+                wrong.push(format!(
+                    "`{name}` is not a name for a step: a lowercase letter, then lowercase \
+                     letters, digits and `-`"
+                ));
+            }
+            if name == WHOLE || KEPT.contains(&name.as_str()) {
+                wrong.push(format!(
+                    "`{name}` is not a name for a step: the machine of the steps keeps it"
+                ));
+            }
+            if step.matrix.is_empty() {
+                owners.insert(name.clone(), name.clone());
+                expanded.insert(name.clone(), step.clone());
+                continue;
+            }
+
+            // Matrix template: validate command presence once, validate axes
+            // and placeholders, then expand Cartesian product.
+            if step.run.is_empty() && step.exec.is_empty() {
+                wrong.push(format!("`{name}` has no command: give `run` or `exec`"));
+                skip_cmd_check.insert(name.clone());
+            } else if !step.run.is_empty() && !step.exec.is_empty() {
+                wrong.push(format!(
+                    "`{name}` gives both `run` and `exec`: give one only"
+                ));
+                skip_cmd_check.insert(name.clone());
+            }
+            let axes = check_matrix(name, step, &mut wrong);
+            if axes.is_empty() {
+                continue;
+            }
+            let combos = cartesian(&axes);
+            let mut instances = Vec::with_capacity(combos.len());
+            for combo in combos {
+                let suffix = combo
+                    .iter()
+                    .map(|(_, label, _)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let concrete_name = format!("{name}-{suffix}");
+                if concrete_name == WHOLE || KEPT.contains(&concrete_name.as_str()) {
+                    wrong.push(format!(
+                        "`{name}` expands to `{concrete_name}`, which the machine of the steps \
+                         keeps"
+                    ));
+                    continue;
+                }
+                if raw_steps.contains_key(&concrete_name) {
+                    wrong.push(format!(
+                        "`{name}` expands to `{concrete_name}`, which collides with another step \
+                         of that name"
+                    ));
+                    continue;
+                }
+                if let Some(other) = owners.get(&concrete_name) {
+                    wrong.push(format!(
+                        "`{name}` expands to `{concrete_name}`, which collides with `{other}`"
+                    ));
+                    continue;
+                }
+                let args: BTreeMap<String, String> = combo
+                    .into_iter()
+                    .map(|(param, _, value)| (param, value))
+                    .collect();
+                let concrete = instantiate_step(step, &args);
+                owners.insert(concrete_name.clone(), name.clone());
+                instances.push(concrete_name.clone());
+                bindings.insert(
+                    concrete_name.clone(),
+                    InstanceBinding {
+                        template: name.clone(),
+                        args,
+                    },
+                );
+                expanded.insert(concrete_name, concrete);
+            }
+            instances.sort();
+            let resolved_timeout = step
+                .timeout
+                .as_deref()
+                .or(defaults.timeout.as_deref())
+                .and_then(parse_duration);
+            let resolved_retries = step.retries.or(defaults.retries).unwrap_or(0);
+            template_specs.insert(
+                name.clone(),
+                TemplateSpec {
+                    run: step.run.clone(),
+                    exec: step.exec.clone(),
+                    timeout: resolved_timeout,
+                    retries: resolved_retries,
+                },
+            );
+            templates.insert(name.clone(), instances);
+        }
+
+        // Phase 2: validate concrete steps (including matrix instances'
+        // substituted fields and template references in `needs`/`after`).
+        for (name, step) in &expanded {
+            let skip_cmd = bindings
+                .get(name)
+                .is_some_and(|b| skip_cmd_check.contains(&b.template));
+            wrong.extend(refused_concrete(
+                name, step, &expanded, &templates, &files, skip_cmd,
+            ));
         }
         if !wrong.is_empty() {
             return Err(wrong);
+        }
+
+        // Expand template names inside `needs` and `after` to concrete step names.
+        for step in expanded.values_mut() {
+            step.needs = expand_refs(&step.needs, &templates);
+            step.after = expand_refs(&step.after, &templates);
         }
 
         let group_refs: BTreeMap<String, Vec<String>> = files
@@ -308,7 +545,7 @@ impl Steps {
             compiled_groups.insert(name.clone(), compiled);
         }
 
-        let combined: BTreeMap<String, Vec<String>> = steps
+        let combined: BTreeMap<String, Vec<String>> = expanded
             .iter()
             .map(|(name, step)| {
                 let mut edges = step.needs.clone();
@@ -319,7 +556,7 @@ impl Steps {
         let waits = order::waits(&combined).map_err(|loops| vec![loops])?;
 
         let mut timeouts = BTreeMap::new();
-        for (name, step) in &mut steps {
+        for (name, step) in &mut expanded {
             if step.dir.is_none() {
                 step.dir = defaults.dir.clone();
             }
@@ -341,21 +578,25 @@ impl Steps {
             }
         }
 
-        let rules = steps
+        let rules = expanded
             .iter()
             .map(|(name, step)| (name.clone(), compile_entries(&step.files, &compiled_groups)))
             .collect();
         Ok(Steps {
-            steps,
+            steps: expanded,
             files,
             defaults,
+            templates,
+            template_specs,
+            bindings,
             rules,
             timeouts,
             waits,
         })
     }
 
-    /// Returns the validated steps (with [`Defaults`] resolved), keyed by name.
+    /// Returns the validated concrete steps (with [`Defaults`] and `matrix`
+    /// templates resolved), keyed by step name.
     pub fn all(&self) -> &BTreeMap<String, Step> {
         &self.steps
     }
@@ -368,6 +609,21 @@ impl Steps {
     /// Returns the validated shared step defaults (`[defaults]`).
     pub fn defaults(&self) -> &Defaults {
         &self.defaults
+    }
+
+    /// Returns each matrix template name mapped to its sorted concrete step names.
+    pub fn templates(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.templates
+    }
+
+    /// Returns the matrix instance binding for `step`, if it came from a template.
+    pub(crate) fn binding(&self, step: &str) -> Option<&InstanceBinding> {
+        self.bindings.get(step)
+    }
+
+    /// Returns the original template specification for `template`.
+    pub(crate) fn template_spec(&self, template: &str) -> Option<&TemplateSpec> {
+        self.template_specs.get(template)
     }
 
     /// Parsed timeout duration for a step, if set.
@@ -446,6 +702,164 @@ fn valid_name(name: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_lowercase())
         && characters.all(|one| one.is_ascii_lowercase() || one.is_ascii_digit() || one == '-')
+}
+
+/// Whether `suffix` is a valid lowercase step-name suffix (`a-z`, `0-9`, `-`, non-empty).
+fn valid_suffix(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix
+            .chars()
+            .all(|one| one.is_ascii_lowercase() || one.is_ascii_digit() || one == '-')
+}
+
+/// Validates a step's `matrix` axes and placeholder references, returning
+/// validated `(param, Vec<(label, value)>)` axes when sound.
+fn check_matrix(
+    name: &str,
+    step: &Step,
+    wrong: &mut Vec<String>,
+) -> Vec<(String, Vec<(String, String)>)> {
+    let mut ok = true;
+    let mut axes = Vec::with_capacity(step.matrix.len());
+    for (param, axis) in &step.matrix {
+        if !valid_name(param) {
+            wrong.push(format!(
+                "`{name}` has matrix parameter `{param}`, which is not a valid name: a lowercase \
+                 letter, then lowercase letters, digits and `-`"
+            ));
+            ok = false;
+        }
+        let pairs: Vec<(String, String)> = match axis {
+            MatrixAxis::Values(list) => {
+                if list.is_empty() {
+                    wrong.push(format!("`{name}` has an empty matrix axis `{param}`"));
+                    ok = false;
+                }
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::with_capacity(list.len());
+                for val in list {
+                    if !valid_suffix(val) {
+                        wrong.push(format!(
+                            "`{name}` has matrix value `{val}` for `{param}`, which is not a \
+                             valid step suffix (lowercase letters, digits and `-`); use a \
+                             labeled table for other values"
+                        ));
+                        ok = false;
+                    } else if !seen.insert(val.as_str()) {
+                        wrong.push(format!(
+                            "`{name}` lists matrix value `{val}` more than once for `{param}`"
+                        ));
+                        ok = false;
+                    } else {
+                        out.push((val.clone(), val.clone()));
+                    }
+                }
+                out
+            }
+            MatrixAxis::Labeled(map) => {
+                if map.is_empty() {
+                    wrong.push(format!("`{name}` has an empty matrix axis `{param}`"));
+                    ok = false;
+                }
+                let mut out = Vec::with_capacity(map.len());
+                for (label, val) in map {
+                    if !valid_suffix(label) {
+                        wrong.push(format!(
+                            "`{name}` has matrix label `{label}` for `{param}`, which is not a \
+                             valid step suffix (lowercase letters, digits and `-`)"
+                        ));
+                        ok = false;
+                    } else {
+                        out.push((label.clone(), val.clone()));
+                    }
+                }
+                out
+            }
+        };
+        axes.push((param.clone(), pairs));
+    }
+
+    // Check every `{{param}}` placeholder used in template fields against `step.matrix`.
+    let mut bad_params: BTreeSet<&str> = BTreeSet::new();
+    for text in step
+        .run
+        .iter()
+        .chain(&step.exec)
+        .chain(&step.files)
+        .chain(&step.needs)
+        .chain(&step.after)
+        .chain(step.dir.iter())
+        .chain(step.env.values())
+    {
+        for seg in parse_template(text) {
+            if let Segment::Param(p) = seg
+                && !step.matrix.contains_key(p)
+                && bad_params.insert(p)
+            {
+                wrong.push(format!(
+                    "`{name}` references `{{{{{p}}}}}`, which is not in its `matrix`"
+                ));
+                ok = false;
+            }
+        }
+    }
+    if ok { axes } else { Vec::new() }
+}
+
+/// Computes the Cartesian product of matrix axes.
+fn cartesian(axes: &[(String, Vec<(String, String)>)]) -> Vec<Vec<(String, String, String)>> {
+    let mut acc: Vec<Vec<(String, String, String)>> = vec![Vec::new()];
+    for (param, pairs) in axes {
+        let mut next = Vec::with_capacity(acc.len() * pairs.len());
+        for prefix in &acc {
+            for (label, value) in pairs {
+                let mut row = prefix.clone();
+                row.push((param.clone(), label.clone(), value.clone()));
+                next.push(row);
+            }
+        }
+        acc = next;
+    }
+    acc
+}
+
+/// Instantiates one concrete [`Step`] from a matrix template and parameter values.
+fn instantiate_step(template: &Step, args: &BTreeMap<String, String>) -> Step {
+    let sub = |text: &String| substitute_template(text, args);
+    Step {
+        run: template.run.iter().map(sub).collect(),
+        exec: template.exec.iter().map(sub).collect(),
+        files: template.files.iter().map(sub).collect(),
+        needs: template.needs.iter().map(sub).collect(),
+        after: template.after.iter().map(sub).collect(),
+        dir: template.dir.as_ref().map(sub),
+        env: template
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), sub(v)))
+            .collect(),
+        timeout: template.timeout.clone(),
+        retries: template.retries,
+        matrix: BTreeMap::new(),
+    }
+}
+
+/// Expands any matrix template names inside `refs` into their concrete step names.
+fn expand_refs(refs: &[String], templates: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for name in refs {
+        if let Some(instances) = templates.get(name) {
+            for instance in instances {
+                if seen.insert(instance.as_str()) {
+                    out.push(instance.clone());
+                }
+            }
+        } else if seen.insert(name.as_str()) {
+            out.push(name.clone());
+        }
+    }
+    out
 }
 
 /// Parses a file-set reference (`@name` or `!@name`), returning `(negated, name)`.
@@ -547,33 +961,29 @@ fn check_controls(
     }
 }
 
-/// What is wrong with one step, on its own or in what it needs or comes after.
-fn refused(
+/// What is wrong with one concrete step (after matrix expansion), on its own
+/// or in what it needs or comes after.
+fn refused_concrete(
     name: &str,
     step: &Step,
     steps: &BTreeMap<String, Step>,
+    templates: &BTreeMap<String, Vec<String>>,
     files: &BTreeMap<String, Vec<String>>,
+    skip_cmd_presence: bool,
 ) -> Vec<String> {
     let mut wrong = Vec::new();
-    if !valid_name(name) {
-        wrong.push(format!(
-            "`{name}` is not a name for a step: a lowercase letter, then lowercase letters, \
-             digits and `-`"
-        ));
-    }
-    if name == WHOLE || KEPT.contains(&name) {
-        wrong.push(format!(
-            "`{name}` is not a name for a step: the machine of the steps keeps it"
-        ));
-    }
     match (step.run.is_empty(), step.exec.is_empty()) {
         (true, true) => {
-            wrong.push(format!("`{name}` has no command: give `run` or `exec`"));
+            if !skip_cmd_presence {
+                wrong.push(format!("`{name}` has no command: give `run` or `exec`"));
+            }
         }
         (false, false) => {
-            wrong.push(format!(
-                "`{name}` gives both `run` and `exec`: give one only"
-            ));
+            if !skip_cmd_presence {
+                wrong.push(format!(
+                    "`{name}` gives both `run` and `exec`: give one only"
+                ));
+            }
         }
         (false, true) => {
             if step.run.iter().any(|command| command.trim().is_empty()) {
@@ -598,14 +1008,14 @@ fn refused(
         check_file_entry(name, pattern, files, &mut wrong);
     }
     for needed in &step.needs {
-        if !steps.contains_key(needed) {
+        if !steps.contains_key(needed) && !templates.contains_key(needed) {
             wrong.push(format!(
                 "`{name}` needs `{needed}`, and no step has that name"
             ));
         }
     }
     for after in &step.after {
-        if !steps.contains_key(after) {
+        if !steps.contains_key(after) && !templates.contains_key(after) {
             wrong.push(format!(
                 "`{name}` comes after `{after}`, and no step has that name"
             ));
@@ -619,7 +1029,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use super::{Defaults, Description, KEPT, Need, Step, Steps, WHOLE, parse_duration};
+    use super::{
+        Defaults, Description, KEPT, MatrixAxis, Need, Step, Steps, WHOLE, parse_duration,
+    };
 
     fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
         let own = |list: &[&str]| list.iter().map(|&one| one.to_owned()).collect();
@@ -901,5 +1313,136 @@ mod tests {
         assert_eq!(ov.timeout.as_deref(), Some("30s"));
         assert_eq!(ov.retries, Some(0));
         assert_eq!(steps.timeout("overridden"), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn matrix_validates_expands_and_resolves_template_refs() {
+        // Invalid matrix params, empty axes, bad suffixes, duplicate values,
+        // unknown placeholders, reserved expansions, and collisions are refused.
+        let mut bad_step = step(&["echo {{mode}} {{typo}}"], &["**"], &[], &[]);
+        bad_step.matrix = BTreeMap::from([
+            ("MODE".to_owned(), MatrixAxis::Values(vec![])),
+            (
+                "mode".to_owned(),
+                MatrixAxis::Values(vec![
+                    "fast".to_owned(),
+                    "fast".to_owned(),
+                    "BAD VALUE".to_owned(),
+                ]),
+            ),
+            (
+                "flags".to_owned(),
+                MatrixAxis::Labeled(BTreeMap::from([("Bad_Label".to_owned(), "-x".to_owned())])),
+            ),
+        ]);
+        let mut reserved_exp = step(&["true"], &["**"], &[], &[]);
+        reserved_exp.matrix =
+            BTreeMap::from([("x".to_owned(), MatrixAxis::Values(vec!["fast".to_owned()]))]);
+        let mut collider = step(&["true"], &["**"], &[], &[]);
+        collider.matrix =
+            BTreeMap::from([("x".to_owned(), MatrixAxis::Values(vec!["one".to_owned()]))]);
+        let err = Steps::new(BTreeMap::from([
+            ("bad".to_owned(), bad_step),
+            ("fail".to_owned(), reserved_exp),
+            ("dup".to_owned(), collider),
+            ("dup-one".to_owned(), step(&["true"], &["**"], &[], &[])),
+        ]))
+        .expect_err("must refuse matrix faults");
+        assert!(err.iter().any(|m| m.contains("matrix parameter `MODE`")));
+        assert!(err.iter().any(|m| m.contains("empty matrix axis `MODE`")));
+        assert!(err.iter().any(|m| m.contains("more than once")));
+        assert!(err.iter().any(|m| m.contains("BAD VALUE")));
+        assert!(err.iter().any(|m| m.contains("Bad_Label")));
+        assert!(err.iter().any(|m| m.contains("`{{typo}}`")));
+        assert!(err.iter().any(|m| m.contains("expands to `fail-fast`")));
+        assert!(err.iter().any(|m| m.contains("expands to `dup-one`")));
+
+        // Valid monorepo-style matrix with per-package files, dir, env, and
+        // both parameterized `needs = "build-{{pkg}}"` and whole-template `needs = "test"`.
+        let mut build = step(&["echo build {{pkg}}"], &["pkg/{{pkg}}/**"], &[], &[]);
+        build.matrix = BTreeMap::from([(
+            "pkg".to_owned(),
+            MatrixAxis::Values(vec!["auth".to_owned(), "web".to_owned()]),
+        )]);
+        let mut test = step(
+            &["echo test {{pkg}} {{flags}}"],
+            &["pkg/{{pkg}}/**"],
+            &["build-{{pkg}}"],
+            &[],
+        );
+        test.dir = Some("pkg/{{pkg}}".to_owned());
+        test.env.insert("PKG".to_owned(), "{{pkg}}".to_owned());
+        test.matrix = BTreeMap::from([
+            (
+                "pkg".to_owned(),
+                MatrixAxis::Values(vec!["auth".to_owned(), "web".to_owned()]),
+            ),
+            (
+                "flags".to_owned(),
+                MatrixAxis::Labeled(BTreeMap::from([
+                    ("fast".to_owned(), "--quick".to_owned()),
+                    ("full".to_owned(), "--all --strict".to_owned()),
+                ])),
+            ),
+        ]);
+        let package = step(&["echo pack"], &["release/**"], &["test"], &[]);
+
+        let steps = Steps::new(BTreeMap::from([
+            ("build".to_owned(), build),
+            ("test".to_owned(), test),
+            ("package".to_owned(), package),
+        ]))
+        .expect("sound");
+
+        assert_eq!(steps.templates()["build"], ["build-auth", "build-web"]);
+        assert_eq!(
+            steps.templates()["test"],
+            [
+                "test-fast-auth",
+                "test-fast-web",
+                "test-full-auth",
+                "test-full-web"
+            ]
+        );
+        // `test-fast-auth` depends only on `build-auth`, not `build-web`.
+        assert_eq!(steps.all()["test-fast-auth"].needs, ["build-auth"]);
+        assert_eq!(
+            steps.all()["test-fast-auth"].dir.as_deref(),
+            Some("pkg/auth")
+        );
+        assert_eq!(steps.all()["test-fast-auth"].env["PKG"], "auth");
+        // `package` expanded `needs = "test"` to all four instances.
+        assert_eq!(
+            steps.all()["package"].needs,
+            [
+                "test-fast-auth",
+                "test-fast-web",
+                "test-full-auth",
+                "test-full-web"
+            ]
+        );
+
+        // Changing `pkg/auth/lib.txt` selects only auth steps, not web steps.
+        let changed = ["pkg/auth/lib.txt".to_owned()];
+        let needed = steps.needed(&changed);
+        let keys: Vec<&str> = needed.keys().copied().collect();
+        assert_eq!(keys, ["build-auth", "test-fast-auth", "test-full-auth"]);
+
+        // Changing `release/notes.txt` matches `package`, pulling in all `test-*` and `build-*`.
+        let release = ["release/notes.txt".to_owned()];
+        let needed_release = steps.needed(&release);
+        let keys: Vec<&str> = needed_release.keys().copied().collect();
+        assert_eq!(
+            keys,
+            [
+                "build-auth",
+                "build-web",
+                "package",
+                "test-fast-auth",
+                "test-fast-web",
+                "test-full-auth",
+                "test-full-web",
+            ]
+        );
     }
 }

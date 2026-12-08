@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use machine::syntax::{
     Argument, Arm, Body, Cap, Definition, Ending, Head, Imported, Limit, Literal,
-    MachineDefinition, Module, ModulePath, Pattern, Place, StateDefinition, States,
+    MachineDefinition, Module, ModulePath, Parameter, Pattern, Place, StateDefinition, States,
     Step as MachineStep, Target, Term, TypeExpression, TypeField, Use,
 };
 use machine::{Diagnostic, Does, Flat, Program};
 
-use crate::order;
-use crate::steps::{Step, Steps, WHOLE};
+use crate::order::{self, Scheduled};
+use crate::steps::{Segment, Step, Steps, TemplateSpec, WHOLE, parse_template};
 
 /// Per-step execution metadata carried alongside the compiled flat machine.
 #[derive(Debug, Clone)]
@@ -77,13 +77,15 @@ impl Steps {
         if needed.is_empty() {
             return Ok(None);
         }
-        let mut definitions = Vec::with_capacity(needed.len() + 1);
+
+        // Validate every step name and collect metadata + template groups.
         let mut step_meta = BTreeMap::new();
+        let mut by_template: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for &name in &needed {
-            let step = self.all().get(name);
-            let step = step.ok_or_else(|| vec![format!("`{name}` is not a step")])?;
-            let timeout = self.timeout(name);
-            definitions.push(Definition::Machine(step_machine(name, step, timeout)));
+            let step = self
+                .all()
+                .get(name)
+                .ok_or_else(|| vec![format!("`{name}` is not a step")])?;
             step_meta.insert(
                 name.to_owned(),
                 StepMeta {
@@ -92,11 +94,82 @@ impl Steps {
                     retries: step.retries.unwrap_or(0),
                 },
             );
+            if let Some(binding) = self.binding(name) {
+                by_template
+                    .entry(binding.template.as_str())
+                    .or_default()
+                    .push(name);
+            }
         }
 
+        // Decide which matrix templates compile to one shared parameterized
+        // machine definition (`template(PARAM, ...) = ...`) vs concrete
+        // per-instance definitions (only when multi-command `run` receives a
+        // value with `'` or leading `-` at a command start).
+        let mut shared_templates: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (&tmpl_name, instances) in &by_template {
+            let spec = self.template_spec(tmpl_name).expect("validated template");
+            let used = used_command_params(spec);
+            if can_parameterize(self, spec, instances, &used) {
+                shared_templates.insert(tmpl_name, used);
+            }
+        }
+
+        // Emit definitions in sorted name order (templates and plain/concrete steps).
+        let mut def_map: BTreeMap<&str, MachineDefinition> = BTreeMap::new();
+        for (&tmpl_name, used_params) in &shared_templates {
+            let spec = self.template_spec(tmpl_name).expect("validated template");
+            def_map.insert(tmpl_name, template_machine(tmpl_name, spec, used_params));
+        }
+        for &name in &needed {
+            if let Some(binding) = self.binding(name)
+                && shared_templates.contains_key(binding.template.as_str())
+            {
+                continue;
+            }
+            let step = &self.all()[name];
+            let timeout = self.timeout(name);
+            def_map.insert(name, step_machine(name, step, timeout));
+        }
+        let mut definitions: Vec<Definition> =
+            def_map.into_values().map(Definition::Machine).collect();
+
         let ordered = order::dag(&needed, self.waits());
+        let step_call = |name: &str, labeled: bool| -> Term {
+            if let Some(binding) = self.binding(name)
+                && let Some(used_params) = shared_templates.get(binding.template.as_str())
+            {
+                let arguments = (!used_params.is_empty()).then(|| {
+                    used_params
+                        .iter()
+                        .map(|param| {
+                            let val = binding.args[param].replace("{{", "{{{{");
+                            Argument::Given(Term::Text(val))
+                        })
+                        .collect()
+                });
+                let invoke = Term::Name {
+                    module: None,
+                    name: binding.template.clone(),
+                    arguments,
+                    place: Place::default(),
+                };
+                if labeled {
+                    Term::Labeled {
+                        label: name.to_owned(),
+                        term: Box::new(invoke),
+                        place: Place::default(),
+                    }
+                } else {
+                    invoke
+                }
+            } else {
+                call(name)
+            }
+        };
+
         let (uses, whole) = if ordered.len() == 1 {
-            (Vec::new(), call(ordered[0].step))
+            (Vec::new(), step_call(ordered[0].step, false))
         } else {
             let combinator = if fail_fast { "fail-fast" } else { "all" };
             let uses = vec![Use {
@@ -113,14 +186,15 @@ impl Steps {
                 place: Place::default(),
             }];
             let branches: Vec<Term> = ordered
-                .into_iter()
+                .iter()
                 .map(|item| {
+                    let term = step_call(item.step, true);
                     if item.after.is_empty() {
-                        call(item.step)
+                        term
                     } else {
                         Term::After {
-                            term: Box::new(call(item.step)),
-                            after: item.after.into_iter().map(str::to_owned).collect(),
+                            term: Box::new(term),
+                            after: item.after.iter().map(|&dep| dep.to_owned()).collect(),
                             place: Place::default(),
                         }
                     }
@@ -160,7 +234,7 @@ impl Steps {
             return Err(refused(wrong));
         }
         let mut state_steps = BTreeMap::new();
-        index_work_states(&flat, &needed, &mut state_steps);
+        index_work_states(&flat, &ordered, &mut state_steps);
         let steps = needed.iter().map(|&name| name.to_owned()).collect();
         Ok(Some(Made {
             text,
@@ -172,16 +246,51 @@ impl Steps {
     }
 }
 
-/// Builds the machine definition for one step: a one-step machine when it has
-/// neither a timeout nor retries, or a single-state machine carrying its time
-/// limit and/or retry cap otherwise.
+/// Builds the machine definition for one concrete step.
 fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDefinition {
-    let work_step = work(step);
-    let retries = step.retries.unwrap_or(0);
+    build_step_machine(
+        name,
+        Vec::new(),
+        work(step),
+        timeout,
+        step.retries.unwrap_or(0),
+    )
+}
+
+/// Builds a shared parameterized machine definition for a matrix template.
+fn template_machine(name: &str, spec: &TemplateSpec, used_params: &[String]) -> MachineDefinition {
+    let parameters = used_params
+        .iter()
+        .map(|param| Parameter::Value {
+            name: machine_param_name(param),
+            ty: None,
+            default: None,
+            place: Place::default(),
+        })
+        .collect();
+    build_step_machine(
+        name,
+        parameters,
+        work_template(spec),
+        spec.timeout,
+        spec.retries,
+    )
+}
+
+/// Shared builder for a step machine: a one-step machine when it has neither a
+/// timeout nor retries, or a single-state machine carrying its time limit
+/// and/or retry cap otherwise.
+fn build_step_machine(
+    name: &str,
+    parameters: Vec<Parameter>,
+    work_step: MachineStep,
+    timeout: Option<Duration>,
+    retries: u32,
+) -> MachineDefinition {
     if timeout.is_none() && retries == 0 {
         return MachineDefinition {
             name: name.to_owned(),
-            parameters: Vec::new(),
+            parameters,
             ends: None,
             body: Body::Step(work_step),
             place: Place::default(),
@@ -303,7 +412,7 @@ fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDe
 
     MachineDefinition {
         name: name.to_owned(),
-        parameters: Vec::new(),
+        parameters,
         ends: Some(ends),
         body: Body::States(States {
             shared: Vec::new(),
@@ -322,35 +431,170 @@ fn step_machine(name: &str, step: &Step, timeout: Option<Duration>) -> MachineDe
     }
 }
 
-/// Maps every `Does::Work` state path in `flat` to the step name that owns it.
-fn index_work_states(flat: &Flat, steps: &BTreeSet<&str>, out: &mut BTreeMap<String, String>) {
-    let single = (steps.len() == 1).then(|| *steps.first().expect("one step"));
+/// Maps every `Does::Work` state path in `flat` to the concrete step name
+/// that owns it, matching branches in `Does::Parallel` positionally against
+/// `ordered`.
+fn index_work_states(flat: &Flat, ordered: &[Scheduled<'_>], out: &mut BTreeMap<String, String>) {
+    if ordered.len() == 1 {
+        mark_work_states(flat, ordered[0].step, out);
+        return;
+    }
+    for step in flat.states().values() {
+        if let Does::Parallel(branches) = &step.does {
+            for (branch, item) in branches.iter().zip(ordered) {
+                mark_work_states(&branch.flat, item.step, out);
+            }
+        }
+    }
+}
+
+/// Assigns every `Does::Work` state in `flat` (recursively) to `owner`.
+fn mark_work_states(flat: &Flat, owner: &str, out: &mut BTreeMap<String, String>) {
     for (state, step) in flat.states() {
         match &step.does {
             Does::Work(_) => {
-                // Multi-state step machines (timeout/retries) record the step
-                // name in `within`; one-step machines use the step name as
-                // their final state segment; a single step aliased by
-                // `check = <step>` flattens its states directly at the root.
-                let owner = single
-                    .or_else(|| {
-                        step.within
-                            .iter()
-                            .rev()
-                            .find_map(|call| steps.get(call.machine.as_str()).copied())
-                    })
-                    .or_else(|| state.rsplit('/').next().and_then(|s| steps.get(s).copied()));
-                if let Some(name) = owner {
-                    out.insert(state.clone(), name.to_owned());
-                }
+                out.insert(state.clone(), owner.to_owned());
             }
             Does::Parallel(branches) => {
                 for branch in branches {
-                    index_work_states(&branch.flat, steps, out);
+                    mark_work_states(&branch.flat, owner, out);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Converts a `cimple` lowercase matrix parameter name (`build-type`) into
+/// `machine`'s uppercase value parameter identifier (`BUILD_TYPE`).
+fn machine_param_name(param: &str) -> String {
+    param
+        .chars()
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
+}
+
+/// Collects the sorted matrix parameter names referenced by `spec.run` or `spec.exec`.
+fn used_command_params(spec: &TemplateSpec) -> Vec<String> {
+    let mut used = BTreeSet::new();
+    for text in spec.run.iter().chain(&spec.exec) {
+        for seg in parse_template(text) {
+            if let Segment::Param(name) = seg {
+                used.insert(name.to_owned());
+            }
+        }
+    }
+    used.into_iter().collect()
+}
+
+/// Whether all needed instances of a matrix template can share one
+/// parameterized `machine` definition without breaking `eval '...'` quoting.
+fn can_parameterize(
+    steps: &Steps,
+    spec: &TemplateSpec,
+    instances: &[&str],
+    used_params: &[String],
+) -> bool {
+    if !spec.exec.is_empty() || spec.run.len() <= 1 {
+        return true;
+    }
+    // Multi-command `run` wraps each command in `eval '...'`: reject sharing
+    // only if any substituted value contains `'` or starts a command with `-`.
+    for &instance in instances {
+        let args = &steps.binding(instance).expect("matrix instance").args;
+        for param in used_params {
+            if args[param].contains('\'') {
+                return false;
+            }
+        }
+        for cmd in &spec.run {
+            let parsed = parse_template(cmd);
+            if let Some(Segment::Param(first)) = parsed.first()
+                && args[*first].starts_with('-')
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Renders a template string for `machine`, escaping literal `{{` while
+/// translating `cimple`'s `{{param}}` into `{{!PARAM}}` (for `$` commands)
+/// or `{{PARAM}}` (for `[...]` argument lists).
+fn render_for_machine(text: &str, is_command: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for seg in parse_template(text) {
+        match seg {
+            Segment::Literal(lit) => out.push_str(&lit.replace("{{", "{{{{")),
+            Segment::Param(name) => {
+                let upper = machine_param_name(name);
+                if is_command {
+                    out.push_str(&format!("{{{{!{upper}}}}}"));
+                } else {
+                    out.push_str(&format!("{{{{{upper}}}}}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compiles a matrix template's `run` or `exec` into a parameterized
+/// `machine` step.
+fn work_template(spec: &TemplateSpec) -> MachineStep {
+    if !spec.exec.is_empty() {
+        return MachineStep::Arguments(
+            spec.exec
+                .iter()
+                .map(|arg| render_for_machine(arg, false))
+                .collect(),
+        );
+    }
+    let needs_args = match spec.run.as_slice() {
+        [one] => one.contains('\n') || one.trim() != one || one.ends_with('\\'),
+        several => several
+            .iter()
+            .any(|cmd| cmd.contains('\n') || cmd.ends_with('\\')),
+    };
+    let is_command = !needs_args;
+    let line = match spec.run.as_slice() {
+        [one] => render_for_machine(one, is_command),
+        several => {
+            let whole = |command: &String| {
+                let prefix = if command.starts_with('-') { " " } else { "" };
+                let mut rendered = String::new();
+                for seg in parse_template(command) {
+                    match seg {
+                        Segment::Literal(lit) => {
+                            let quoted = lit.replace('\'', "'\\''");
+                            rendered.push_str(&quoted.replace("{{", "{{{{"));
+                        }
+                        Segment::Param(name) => {
+                            let upper = machine_param_name(name);
+                            if is_command {
+                                rendered.push_str(&format!("{{{{!{upper}}}}}"));
+                            } else {
+                                rendered.push_str(&format!("{{{{{upper}}}}}"));
+                            }
+                        }
+                    }
+                }
+                format!("eval '{prefix}{rendered}'")
+            };
+            several.iter().map(whole).collect::<Vec<_>>().join(" && ")
+        }
+    };
+    if is_command {
+        MachineStep::Command(line)
+    } else {
+        MachineStep::Arguments(vec!["/bin/sh".to_owned(), "-c".to_owned(), line])
     }
 }
 
@@ -411,7 +655,7 @@ mod tests {
     use machine::Val;
     use machine::syntax::Head;
 
-    use crate::steps::{Step, Steps};
+    use crate::steps::{MatrixAxis, Step, Steps};
 
     const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 
@@ -565,5 +809,123 @@ mod tests {
             let made = steps.machine(NAMES);
             assert!(matches!(made, Ok(Some(_))), "is not written: {made:?}");
         }
+    }
+
+    /// Matrix steps compile to a single parameterized machine definition called
+    /// via labeled branches, preserve literal `{{...}}`, work with `exec`,
+    /// `timeout`, `retries`, single-instance selection, zero-command-param
+    /// templates, and multi-command `run` containing single quotes.
+    #[test]
+    fn matrix_steps_compile_to_parameterized_machines_and_run() {
+        let run_mat = Step {
+            run: vec!["printf '%s|%s|%s' {{mode}} '{{{{mode}}' '{{.Go}}'".to_owned()],
+            files: vec!["**".to_owned()],
+            timeout: Some("5s".to_owned()),
+            retries: Some(1),
+            matrix: BTreeMap::from([(
+                "mode".to_owned(),
+                MatrixAxis::Values(vec!["fast".to_owned(), "full".to_owned()]),
+            )]),
+            ..Step::default()
+        };
+
+        let exec_mat = Step {
+            exec: vec!["printf".to_owned(), "%s".to_owned(), "{{msg}}".to_owned()],
+            files: vec!["**".to_owned()],
+            matrix: BTreeMap::from([(
+                "msg".to_owned(),
+                MatrixAxis::Labeled(BTreeMap::from([
+                    ("a".to_owned(), "hello world".to_owned()),
+                    ("b".to_owned(), "{{raw}}".to_owned()),
+                ])),
+            )]),
+            ..Step::default()
+        };
+
+        let env_only = Step {
+            run: vec!["printf '%s' \"$VAL\"".to_owned()],
+            files: vec!["**".to_owned()],
+            env: BTreeMap::from([("VAL".to_owned(), "{{item}}".to_owned())]),
+            matrix: BTreeMap::from([(
+                "item".to_owned(),
+                MatrixAxis::Values(vec!["x".to_owned(), "y".to_owned()]),
+            )]),
+            ..Step::default()
+        };
+
+        let quoted_multi = Step {
+            run: vec![
+                "printf '%s' \"{{text}}\"".to_owned(),
+                "printf '!'".to_owned(),
+            ],
+            files: vec!["**".to_owned()],
+            matrix: BTreeMap::from([(
+                "text".to_owned(),
+                MatrixAxis::Labeled(BTreeMap::from([
+                    ("apostrophe".to_owned(), "it's".to_owned()),
+                    ("plain".to_owned(), "ok".to_owned()),
+                ])),
+            )]),
+            ..Step::default()
+        };
+
+        let steps = Steps::new(BTreeMap::from([
+            ("run-m".to_owned(), run_mat),
+            ("exec-m".to_owned(), exec_mat),
+            ("env-m".to_owned(), env_only),
+            ("multi-m".to_owned(), quoted_multi),
+        ]))
+        .expect("sound");
+
+        // All instances together: shared parameterized definitions emitted once per template.
+        let all_names: Vec<&str> = steps.all().keys().map(String::as_str).collect();
+        let made = steps
+            .machine(all_names)
+            .expect("written")
+            .expect("non-empty");
+        assert!(made.text.contains("run-m(MODE)"), "{}", made.text);
+        assert!(made.text.contains("exec-m(MSG)"), "{}", made.text);
+        assert!(made.text.contains("env-m = $ printf"), "{}", made.text);
+        assert!(
+            made.text.contains("run-m-fast: run-m(\"fast\")"),
+            "{}",
+            made.text
+        );
+        assert!(made.text.contains("env-m-x: env-m"), "{}", made.text);
+
+        let mut outputs = BTreeMap::new();
+        let ends = made
+            .run(|told| {
+                if let crate::Told::Ended { step, output, .. } = told {
+                    outputs.insert(step.to_owned(), output.to_owned());
+                }
+            })
+            .expect("runs");
+        assert!(ends.values().all(|e| *e == crate::End::Passed), "{ends:?}");
+        assert_eq!(outputs["run-m-fast"], "fast|{{mode}}|{{.Go}}");
+        assert_eq!(outputs["run-m-full"], "full|{{mode}}|{{.Go}}");
+        assert_eq!(outputs["exec-m-a"], "hello world");
+        assert_eq!(outputs["exec-m-b"], "{{raw}}");
+        assert_eq!(outputs["env-m-x"], "x");
+        assert_eq!(outputs["env-m-y"], "y");
+        assert_eq!(outputs["multi-m-apostrophe"], "it's!");
+        assert_eq!(outputs["multi-m-plain"], "ok!");
+
+        // Single matrix instance selected alone (`check = exec-m("hello world")`, no `all`).
+        let lone = steps
+            .machine(["exec-m-a"])
+            .expect("written")
+            .expect("non-empty");
+        assert!(!lone.text.contains("use std: all"), "{}", lone.text);
+        let mut lone_out = String::new();
+        let ends = lone
+            .run(|told| {
+                if let crate::Told::Ended { output, .. } = told {
+                    lone_out = output.to_owned();
+                }
+            })
+            .expect("runs");
+        assert_eq!(ends["exec-m-a"], crate::End::Passed);
+        assert_eq!(lone_out, "hello world");
     }
 }

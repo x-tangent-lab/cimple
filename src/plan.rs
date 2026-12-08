@@ -136,6 +136,10 @@ impl Steps {
         for name in only {
             if let Some((known, _)) = self.all().get_key_value(name) {
                 filter.insert(known.as_str());
+            } else if let Some(instances) = self.templates().get(name) {
+                for instance in instances {
+                    filter.insert(instance.as_str());
+                }
             } else {
                 wrong.push(format!("`only` names `{name}`, and no step has that name"));
             }
