@@ -195,7 +195,7 @@ fn act(
         return Ok(clic::exit::OK);
     }
 
-    let made = steps.machine_with(plan.order.iter().map(String::as_str), controls.fail_fast)?;
+    let made = steps.machine_for_plan(&plan, controls.fail_fast)?;
     if matches!(command, Command::Machine) {
         match &made {
             Some(made) => {
@@ -229,16 +229,24 @@ fn act(
                 if !step.needed {
                     say!("==> {name} is not needed");
                 } else {
-                    match (step.files.as_slice(), step.pulled_by.as_slice()) {
-                        ([file], _) => say!("==> {name} is needed by {file}"),
-                        ([file, more @ ..], _) => {
+                    match (
+                        step.files.as_slice(),
+                        step.pulled_by.as_slice(),
+                        step.guard_files.as_slice(),
+                    ) {
+                        ([file], _, _) => say!("==> {name} is needed by {file}"),
+                        ([file, more @ ..], _, _) => {
                             say!("==> {name} is needed by {file} and {} more", more.len());
                         }
-                        ([], [other]) => say!("==> {name} is needed for {other}"),
-                        ([], [other, more @ ..]) => {
+                        ([], [other], _) => say!("==> {name} is needed for {other}"),
+                        ([], [other, more @ ..], _) => {
                             say!("==> {name} is needed for {other} and {} more", more.len());
                         }
-                        ([], []) => say!("==> {name} is not needed"),
+                        ([], [], [file]) => say!("==> {name} is guarded by {file}"),
+                        ([], [], [file, more @ ..]) => {
+                            say!("==> {name} is guarded by {file} and {} more", more.len());
+                        }
+                        ([], [], []) => say!("==> {name} is not needed"),
                     }
                 }
             }
@@ -280,6 +288,7 @@ fn act(
             StepStatus::Passed => "passed",
             StepStatus::Failed => "failed",
             StepStatus::AllowedFailure => "failed (allowed)",
+            StepStatus::Skipped => "skipped",
             StepStatus::Blocked => "blocked",
             StepStatus::NotNeeded => "not needed",
         };
@@ -401,6 +410,7 @@ fn told(told: Told, streamed: bool) {
             let elapsed = format_duration(duration);
             match (end, timed_out, status) {
                 (End::Passed, _, _) => say!("==> {step} passed ({elapsed})"),
+                (End::Skipped, _, _) => say!("==> {step} skipped ({elapsed})"),
                 (End::AllowedFailure, true, _) => {
                     say!("==> {step} timed out ({elapsed}) [allowed]")
                 }

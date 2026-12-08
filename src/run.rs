@@ -10,7 +10,7 @@ use machine::syntax::Head;
 use machine::{RunOptions as MachineRunOptions, Running, ShellOptions, Val};
 use serde::{Deserialize, Serialize};
 
-use crate::made::Made;
+use crate::made::{Made, WorkRole};
 use crate::steps::Steps;
 
 /// A cloneable, thread-safe handle that cancels a run and terminates any
@@ -78,6 +78,9 @@ pub enum End {
     /// Its command failed or timed out, but `allow_failure = true` was set,
     /// so it did not fail the run or block downstream steps.
     AllowedFailure,
+    /// Its runtime `guard` matched `skip_on`, or a prerequisite it `needs` was
+    /// skipped.
+    Skipped,
     /// A step that it waits for failed, or `fail_fast` stopped the run
     /// before it finished.
     Blocked,
@@ -86,7 +89,7 @@ pub enum End {
 /// Final outcome of a step in a [`Report`].
 ///
 /// Serializes in kebab-case: `"passed"`, `"failed"`, `"allowed-failure"`,
-/// `"blocked"`, or `"not-needed"`.
+/// `"skipped"`, `"blocked"`, or `"not-needed"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StepStatus {
@@ -98,6 +101,9 @@ pub enum StepStatus {
     /// Its command failed or timed out, but `allow_failure = true` was set,
     /// so it did not fail the run or block downstream steps.
     AllowedFailure,
+    /// Its runtime `guard` matched `skip_on`, or a prerequisite it `needs` was
+    /// skipped.
+    Skipped,
     /// A step that it waits for failed, or `fail_fast` stopped the run
     /// before it finished.
     Blocked,
@@ -249,7 +255,8 @@ pub enum Told<'a> {
     Ended {
         /// Name of the step.
         step: &'a str,
-        /// Final step outcome ([`End::Passed`], [`End::Failed`], or [`End::AllowedFailure`]).
+        /// Final step outcome ([`End::Passed`], [`End::Failed`],
+        /// [`End::AllowedFailure`], or [`End::Skipped`]).
         end: End,
         /// Whether the final attempt hit the step's `timeout`.
         timed_out: bool,
@@ -310,18 +317,14 @@ impl Made {
             start,
             &machine_options,
             |task, ctx| {
-                let step = self
-                    .state_steps
-                    .get(&task.state)
-                    .map(String::as_str)
-                    .unwrap_or_else(|| task.state.rsplit('/').next().unwrap_or_default());
+                let (step, role) = match self.state_work.get(&task.state) {
+                    Some(work) => (work.step.as_str(), work.role),
+                    None => (
+                        task.state.rsplit('/').next().unwrap_or_default(),
+                        WorkRole::Step,
+                    ),
+                };
                 let meta = &self.step_meta[step];
-                let max_attempts = meta.retries.saturating_add(1);
-                let attempt = task.entry;
-                {
-                    let mut locked = held();
-                    (locked.1)(Told::Started { step, attempt });
-                }
                 let step_dir = match (options.dir, &meta.dir) {
                     (Some(base), Some(rel)) => Some(base.join(rel)),
                     (Some(base), None) => Some(base.to_path_buf()),
@@ -346,6 +349,80 @@ impl Made {
                 let mut shell = ShellOptions::new().cancel(&ctx.cancel).tag(false);
                 if options.stream {
                     shell = shell.on_output(&on_output);
+                }
+
+                if role == WorkRole::Guard {
+                    let started_at = Instant::now();
+                    let outcome = running.shell_with(task, &shell);
+                    let duration = started_at.elapsed();
+                    if ctx.cancel.is_cancelled() {
+                        return outcome;
+                    }
+                    let (ok, timed_out, values) = match &outcome {
+                        Val::Outcome { head, values } => {
+                            (*head == Head::Ok, *head == Head::Timeout, &values[..])
+                        }
+                        _ => (false, false, &[][..]),
+                    };
+                    let status = values.iter().find_map(|value| match value {
+                        Val::Number(status) => Some(*status),
+                        _ => None,
+                    });
+                    let mut texts = values.iter().filter_map(|value| match value {
+                        Val::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    });
+                    let output = texts.next().unwrap_or_default();
+                    let errors = texts.next().unwrap_or_default();
+                    let skip = meta.guard_skip.as_ref().expect("guard skip_on");
+                    let should_skip = if timed_out {
+                        false
+                    } else if ok {
+                        skip.outputs.iter().any(|expected| expected == output)
+                    } else {
+                        skip.exit_any_nonzero
+                            || status.is_some_and(|code| skip.exit_codes.contains(&code))
+                    };
+                    if should_skip {
+                        let mut locked = held();
+                        (locked.1)(Told::Ended {
+                            step,
+                            end: End::Skipped,
+                            timed_out: false,
+                            status: None,
+                            output,
+                            errors,
+                            duration,
+                        });
+                        locked.0.insert(step.to_owned(), End::Skipped);
+                        drop(locked);
+                    } else if !ok {
+                        let end = if meta.allow_failure {
+                            End::AllowedFailure
+                        } else {
+                            End::Failed
+                        };
+                        let mut locked = held();
+                        (locked.1)(Told::Ended {
+                            step,
+                            end,
+                            timed_out,
+                            status,
+                            output,
+                            errors,
+                            duration,
+                        });
+                        locked.0.insert(step.to_owned(), end);
+                        drop(locked);
+                    }
+                    return outcome;
+                }
+
+                let max_attempts = meta.retries.saturating_add(1);
+                let attempt = task.entry;
+                {
+                    let mut locked = held();
+                    (locked.1)(Told::Started { step, attempt });
                 }
                 let started_at = Instant::now();
                 let outcome = running.shell_with(task, &shell);
@@ -408,11 +485,29 @@ impl Made {
             .main_steps
             .iter()
             .any(|step| ends.get(step) == Some(&End::Failed));
-        for step in &self.steps {
+        for step in self.main_order.iter().chain(&self.finally_order) {
             if !main_failed && self.failure_only.contains(step) {
                 continue;
             }
-            ends.entry(step.clone()).or_insert(End::Blocked);
+            if ends.contains_key(step) {
+                continue;
+            }
+            let preds = self.deps.get(step).map(Vec::as_slice).unwrap_or(&[]);
+            let blocked_by_failure = preds
+                .iter()
+                .any(|dep| matches!(ends.get(dep), Some(End::Failed | End::Blocked)));
+            let skipped_by_pred = !blocked_by_failure
+                && preds
+                    .iter()
+                    .any(|dep| matches!(ends.get(dep), Some(End::Skipped)));
+            ends.insert(
+                step.clone(),
+                if skipped_by_pred {
+                    End::Skipped
+                } else {
+                    End::Blocked
+                },
+            );
         }
         Ok(ends)
     }
@@ -477,6 +572,7 @@ impl Made {
                 Some(End::Passed) => StepStatus::Passed,
                 Some(End::Failed) => StepStatus::Failed,
                 Some(End::AllowedFailure) => StepStatus::AllowedFailure,
+                Some(End::Skipped) => StepStatus::Skipped,
                 Some(End::Blocked) => StepStatus::Blocked,
                 None => StepStatus::NotNeeded,
             };
@@ -499,6 +595,7 @@ impl Made {
                     End::Passed => StepStatus::Passed,
                     End::Failed => StepStatus::Failed,
                     End::AllowedFailure => StepStatus::AllowedFailure,
+                    End::Skipped => StepStatus::Skipped,
                     End::Blocked => StepStatus::Blocked,
                 };
                 StepResult {

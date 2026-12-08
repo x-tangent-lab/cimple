@@ -12,8 +12,9 @@
 //! 2. **Describe and validate steps**:
 //!    Build [`Step`] definitions (with shell `run` or no-shell `exec`, ordered
 //!    `files` patterns, hard `needs`, soft `after`, `dir`, `env`, `timeout`,
-//!    `retries`, `allow_failure`, `meta`, and optional [`Matrix`] / [`MatrixAxis`]
-//!    parameter matrices), optional end-of-run [`FinallyStep`] steps
+//!    `retries`, `allow_failure`, `meta`, optional runtime [`Guard`], and
+//!    optional [`Matrix`] / [`MatrixAxis`] parameter matrices), optional
+//!    end-of-run [`FinallyStep`] steps
 //!    ([`FinallyOn`]), shared [`Defaults`], named file sets (`[files]`), and
 //!    named step groups (`[groups]`), and validate them all at once with
 //!    [`Steps::from_description`] (or the shorthands [`Steps::new`] and
@@ -25,9 +26,10 @@
 //!    (topological `order`, parallel `waves`, and per-step [`StepPlan`]
 //!    details, formatted with [`Plan::to_json`]).
 //! 4. **Compile to a `machine`**:
-//!    Call [`Steps::machine`] or [`Steps::machine_with`] (with `fail_fast`)
-//!    to produce a [`Made`] containing the canonical `.machine` text and flat
-//!    executable graph.
+//!    Call [`Steps::machine`], [`Steps::machine_with`] (with `fail_fast`), or
+//!    [`Steps::machine_for_plan`] (honouring conditional [`StepPlan::guarded`]
+//!    flags) to produce a [`Made`] containing the canonical `.machine` text and
+//!    flat executable graph.
 //! 5. **Run, stream, cancel, and report**:
 //!    Run a [`Made`] with [`Made::run`], [`Made::run_with`], or
 //!    [`Made::run_report`], passing [`RunOptions`] (working directory, `jobs`
@@ -57,5 +59,5 @@ pub use crate::made::Made;
 pub use crate::plan::{Plan, Selection, StepPlan};
 pub use crate::run::{Cancel, End, Report, RunOptions, StepResult, StepStatus, Stream, Told};
 pub use crate::steps::{
-    Defaults, Description, FinallyOn, FinallyStep, Matrix, MatrixAxis, Need, Step, Steps,
+    Defaults, Description, FinallyOn, FinallyStep, Guard, Matrix, MatrixAxis, Need, Step, Steps,
 };
