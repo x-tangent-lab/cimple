@@ -14,9 +14,10 @@
 //!    `files` patterns, hard `needs`, soft `after`, `dir`, `env`, `timeout`,
 //!    `retries`, `allow_failure`, and optional [`Matrix`] / [`MatrixAxis`]
 //!    parameter matrices), optional end-of-run [`FinallyStep`] steps
-//!    ([`FinallyOn`]), shared [`Defaults`], and named file sets, and validate
-//!    them all at once with [`Steps::from_description`] (or the shorthands
-//!    [`Steps::new`] and [`Steps::with_files`]).
+//!    ([`FinallyOn`]), shared [`Defaults`], named file sets (`[files]`), and
+//!    named step groups (`[groups]`), and validate them all at once with
+//!    [`Steps::from_description`] (or the shorthands [`Steps::new`] and
+//!    [`Steps::with_files`]).
 //! 3. **Select, subset, and plan**:
 //!    Call [`Steps::needed`] to get the [`Need`] (matching files and pulling
 //!    steps) for each affected step, or [`Steps::plan`] with a [`Selection`]

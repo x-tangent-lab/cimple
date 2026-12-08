@@ -24,6 +24,9 @@ struct Cli {
     /// Named reusable file pattern sets, referenced as `@name` in step `files`.
     #[clic(default)]
     files: BTreeMap<String, Vec<String>>,
+    /// Named reusable step groups, referenced as `@name` in `needs`, `after`, and `--only`.
+    #[clic(default)]
+    groups: BTreeMap<String, Vec<String>>,
     /// Shared default settings (`dir`, `env`, `timeout`, `retries`) inherited by steps.
     #[clic(default)]
     defaults: Serde<Defaults>,
@@ -97,6 +100,7 @@ fn main() -> ExitCode {
             let cli = parsed.value;
             let description = Description {
                 files: cli.files,
+                groups: cli.groups,
                 defaults: cli.defaults.into_inner(),
                 steps: cli
                     .step
