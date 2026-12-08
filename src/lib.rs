@@ -12,11 +12,11 @@
 //! 2. **Describe and validate steps**:
 //!    Build [`Step`] definitions (with shell `run` or no-shell `exec`, ordered
 //!    `files` patterns, hard `needs`, soft `after`, `dir`, `env`, `timeout`,
-//!    `retries`, and optional [`MatrixAxis`] parameter matrices), optional
-//!    end-of-run [`FinallyStep`] steps ([`FinallyOn`]), shared [`Defaults`],
-//!    and named file sets, and validate them all at once with
-//!    [`Steps::from_description`] (or the shorthands [`Steps::new`] and
-//!    [`Steps::with_files`]).
+//!    `retries`, `allow_failure`, and optional [`Matrix`] / [`MatrixAxis`]
+//!    parameter matrices), optional end-of-run [`FinallyStep`] steps
+//!    ([`FinallyOn`]), shared [`Defaults`], and named file sets, and validate
+//!    them all at once with [`Steps::from_description`] (or the shorthands
+//!    [`Steps::new`] and [`Steps::with_files`]).
 //! 3. **Select, subset, and plan**:
 //!    Call [`Steps::needed`] to get the [`Need`] (matching files and pulling
 //!    steps) for each affected step, or [`Steps::plan`] with a [`Selection`]
@@ -56,5 +56,5 @@ pub use crate::made::Made;
 pub use crate::plan::{Plan, Selection, StepPlan};
 pub use crate::run::{Cancel, End, Report, RunOptions, StepResult, StepStatus, Stream, Told};
 pub use crate::steps::{
-    Defaults, Description, FinallyOn, FinallyStep, MatrixAxis, Need, Step, Steps,
+    Defaults, Description, FinallyOn, FinallyStep, Matrix, MatrixAxis, Need, Step, Steps,
 };

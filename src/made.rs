@@ -972,7 +972,7 @@ mod tests {
     use machine::Val;
     use machine::syntax::Head;
 
-    use crate::steps::{MatrixAxis, Step, Steps};
+    use crate::steps::{Matrix, MatrixAxis, Step, Steps};
 
     const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 
@@ -1139,23 +1139,29 @@ mod tests {
             files: vec!["**".to_owned()],
             timeout: Some("5s".to_owned()),
             retries: Some(1),
-            matrix: BTreeMap::from([(
-                "mode".to_owned(),
-                MatrixAxis::Values(vec!["fast".to_owned(), "full".to_owned()]),
-            )]),
+            matrix: Matrix {
+                axes: BTreeMap::from([(
+                    "mode".to_owned(),
+                    MatrixAxis::Values(vec!["fast".to_owned(), "full".to_owned()]),
+                )]),
+                ..Matrix::default()
+            },
             ..Step::default()
         };
 
         let exec_mat = Step {
             exec: vec!["printf".to_owned(), "%s".to_owned(), "{{msg}}".to_owned()],
             files: vec!["**".to_owned()],
-            matrix: BTreeMap::from([(
-                "msg".to_owned(),
-                MatrixAxis::Labeled(BTreeMap::from([
-                    ("a".to_owned(), "hello world".to_owned()),
-                    ("b".to_owned(), "{{raw}}".to_owned()),
-                ])),
-            )]),
+            matrix: Matrix {
+                axes: BTreeMap::from([(
+                    "msg".to_owned(),
+                    MatrixAxis::Labeled(BTreeMap::from([
+                        ("a".to_owned(), "hello world".to_owned()),
+                        ("b".to_owned(), "{{raw}}".to_owned()),
+                    ])),
+                )]),
+                ..Matrix::default()
+            },
             ..Step::default()
         };
 
@@ -1163,10 +1169,13 @@ mod tests {
             run: vec!["printf '%s' \"$VAL\"".to_owned()],
             files: vec!["**".to_owned()],
             env: BTreeMap::from([("VAL".to_owned(), "{{item}}".to_owned())]),
-            matrix: BTreeMap::from([(
-                "item".to_owned(),
-                MatrixAxis::Values(vec!["x".to_owned(), "y".to_owned()]),
-            )]),
+            matrix: Matrix {
+                axes: BTreeMap::from([(
+                    "item".to_owned(),
+                    MatrixAxis::Values(vec!["x".to_owned(), "y".to_owned()]),
+                )]),
+                ..Matrix::default()
+            },
             ..Step::default()
         };
 
@@ -1176,13 +1185,16 @@ mod tests {
                 "printf '!'".to_owned(),
             ],
             files: vec!["**".to_owned()],
-            matrix: BTreeMap::from([(
-                "text".to_owned(),
-                MatrixAxis::Labeled(BTreeMap::from([
-                    ("apostrophe".to_owned(), "it's".to_owned()),
-                    ("plain".to_owned(), "ok".to_owned()),
-                ])),
-            )]),
+            matrix: Matrix {
+                axes: BTreeMap::from([(
+                    "text".to_owned(),
+                    MatrixAxis::Labeled(BTreeMap::from([
+                        ("apostrophe".to_owned(), "it's".to_owned()),
+                        ("plain".to_owned(), "ok".to_owned()),
+                    ])),
+                )]),
+                ..Matrix::default()
+            },
             ..Step::default()
         };
 
