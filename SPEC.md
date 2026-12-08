@@ -22,20 +22,20 @@ This describes cimple as it is on `main` on 7 December 2026 (`v0.1.0`). It stand
 
 ### A description
 
-A description comes from zero or more configuration files (`-c` / `--config <file>`, TOML or JSON, merged in order) and CLI flags (`--base`, `--everything`, `--steps.<name>...`, `--unset`) or bare `key=value` overrides (`overrides = "both"`). No environment variable is read.
+A description comes from zero or more configuration files (`-c` / `--config <file>`, TOML or JSON, merged in order) and CLI flags (`--base`, `--everything`, `--step.<name>...`, `--unset`) or bare `key=value` overrides (`overrides = "both"`). No environment variable is read.
 
 | Key | Type | When it is left out | What it says |
 | --- | --- | --- | --- |
 | `files.<name>` | a list of patterns | no named file sets | A reusable file set referenced as `@<name>` (union) or `!@<name>` (difference) in step `files` or other file sets. |
-| `steps.<name>.run` | text, or a list of texts | required unless `exec` is set | The shell command of the step, or its commands, run in order in one `/bin/sh`. Mutually exclusive with `exec`. |
-| `steps.<name>.exec` | a list of texts | required unless `run` is set | Program and arguments run with no shell. Mutually exclusive with `run`. |
-| `steps.<name>.files` | a list of patterns | it is an error | Ordered include/exclude patterns and `@<name>` file-set references. `**` says every file. |
-| `steps.<name>.needs` | text, or a list of texts | no hard prerequisites | Steps that are pulled into the run whenever this step is needed, and must pass before it starts. |
-| `steps.<name>.after` | text, or a list of texts | no soft gates | Steps that must pass before this step starts when both are needed, without pulling them in when skipped. |
-| `steps.<name>.dir` | text | repository root | Working directory for the step, relative to the repository root. |
-| `steps.<name>.env` | table of texts | none | Environment variables applied to the step. |
-| `steps.<name>.timeout` | duration text | no limit | Time limit for one attempt (e.g. `30s`, `10m`, `1h30m`). |
-| `steps.<name>.retries` | whole number | `0` | Number of retries after an initial failure or timeout. |
+| `step.<name>.run` | text, or a list of texts | required unless `exec` is set | The shell command of the step, or its commands, run in order in one `/bin/sh`. Mutually exclusive with `exec`. |
+| `step.<name>.exec` | a list of texts | required unless `run` is set | Program and arguments run with no shell. Mutually exclusive with `run`. |
+| `step.<name>.files` | a list of patterns | it is an error | Ordered include/exclude patterns and `@<name>` file-set references. `**` says every file. |
+| `step.<name>.needs` | text, or a list of texts | no hard prerequisites | Steps that are pulled into the run whenever this step is needed, and must pass before it starts. |
+| `step.<name>.after` | text, or a list of texts | no soft gates | Steps that must pass before this step starts when both are needed, without pulling them in when skipped. |
+| `step.<name>.dir` | text | repository root | Working directory for the step, relative to the repository root. |
+| `step.<name>.env` | table of texts | none | Environment variables applied to the step. |
+| `step.<name>.timeout` | duration text | no limit | Time limit for one attempt (e.g. `30s`, `10m`, `1h30m`). |
+| `step.<name>.retries` | whole number | `0` | Number of retries after an initial failure or timeout. |
 | `base` | text | it is an error, unless `everything` is `true` | The commit to compare with. |
 | `everything` | `true` or `false` | `false` | Every step is needed, whatever changed. |
 | `only` | a list of step names | no restriction | Restrict execution to these steps (intersected with needed steps, without re-pulling excluded `needs`). |
@@ -65,15 +65,15 @@ One example, used below:
 ```toml
 # check.toml
 
-[steps.format]
+[step.format]
 run = "cargo fmt --check"
 files = ["src/**", "tests/**"]
 
-[steps.lints]
+[step.lints]
 run = "cargo clippy --locked --all-targets -- --deny warnings"
 files = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock"]
 
-[steps.tests]
+[step.tests]
 # Several commands, in one shell: the first that fails ends the step.
 run = [
     "cargo test --locked",
@@ -82,12 +82,12 @@ run = [
 files = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md"]
 after = "lints"
 
-[steps.docs]
+[step.docs]
 run = "cargo doc --locked"
 files = ["src/**", "Cargo.toml", "Cargo.lock", "README.md"]
 after = "lints"
 
-[steps.package]
+[step.package]
 run = "cargo package --locked"
 files = ["**"]
 after = "tests"
@@ -275,7 +275,7 @@ The crate has one feature, `command`, which is on by default: it builds the `cim
 - `cimple plan` prints the JSON `Plan` for the change (and any `--only` filter) to stdout without running anything.
 - `cimple machine` prints the machine that a run would run. It needs `base` or `everything` as a run does, and asks git the same way. When no step is needed, it says so on its standard error and prints nothing.
 - Built-in `clic` flags work on the command: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable, TOML or JSON), `--unset <path>`, `--print-config`, `--print-default-config`, and `--completions <bash|zsh|fish>`.
-- Options accept both POSIX flags (`--base main`, `--everything`, `--only a --only b`, `--results out.json`, `--steps.<name>.run=...`) and bare `key=value` overrides (`base=main`, `everything=true`).
+- Options accept both POSIX flags (`--base main`, `--everything`, `--only a --only b`, `--results out.json`, `--step.<name>.run=...`) and bare `key=value` overrides (`base=main`, `everything=true`).
 
 The keys are those of "A description". The command holds what the library is given, under the same names, plus config-file change detection (making every step needed when a `-c` config file changed) and Unix `SIGINT`/`SIGTERM` cancellation forwarding to `Cancel`.
 

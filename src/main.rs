@@ -23,7 +23,7 @@ struct Cli {
     files: BTreeMap<String, Vec<String>>,
     /// The steps, by name.
     #[clic(default)]
-    steps: BTreeMap<String, Serde<Step>>,
+    step: BTreeMap<String, Serde<Step>>,
     /// The commit to compare with.
     base: Option<String>,
     /// Every step is needed, whatever changed.
@@ -87,7 +87,7 @@ fn main() -> ExitCode {
         Ok(Outcome::Run(parsed)) => {
             let cli = parsed.value;
             let steps = cli
-                .steps
+                .step
                 .into_iter()
                 .map(|(name, step)| (name, step.into_inner()))
                 .collect();

@@ -276,17 +276,17 @@ fn cli_supports_step_and_run_controls() {
             ("sub/hello.txt", "ok\n"),
             (
                 "cimple.toml",
-                "[steps.no-shell]\n\
+                "[step.no-shell]\n\
                  exec = [\"printf\", \"%s\\n\", \"$RAW\"]\n\
                  files = [\"**\"]\n\
                  \n\
-                 [steps.scoped]\n\
+                 [step.scoped]\n\
                  run = \"test -f hello.txt && echo $FLAG\"\n\
                  dir = \"sub\"\n\
                  env = { FLAG = \"set-from-toml\" }\n\
                  files = [\"**\"]\n\
                  \n\
-                 [steps.flaky]\n\
+                 [step.flaky]\n\
                  run = \"n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count; test $n -ge 2\"\n\
                  retries = 2\n\
                  timeout = \"5s\"\n\
@@ -323,8 +323,8 @@ fn cli_supports_step_and_run_controls() {
         &folder,
         &[(
             "fast.toml",
-            "[steps.boom]\nrun = \"exit 1\"\nfiles = [\"**\"]\n\
-             [steps.slow]\nrun = \"sleep 10\"\nfiles = [\"**\"]\n",
+            "[step.boom]\nrun = \"exit 1\"\nfiles = [\"**\"]\n\
+             [step.slow]\nrun = \"sleep 10\"\nfiles = [\"**\"]\n",
         )],
     );
     let m = cimple(
@@ -360,20 +360,20 @@ fn cli_supports_plan_only_and_results() {
             ("e2e/flow.txt", "v1\n"),
             (
                 "cimple.toml",
-                "[steps.api-build]\n\
+                "[step.api-build]\n\
                  run = \"echo api-build >> ran.log\"\n\
                  files = [\"api/**\"]\n\
                  \n\
-                 [steps.web-build]\n\
+                 [step.web-build]\n\
                  run = \"echo web-build >> ran.log\"\n\
                  files = [\"web/**\"]\n\
                  \n\
-                 [steps.api-tests]\n\
+                 [step.api-tests]\n\
                  run = \"echo api-tests >> ran.log\"\n\
                  files = [\"api/**\"]\n\
                  needs = \"api-build\"\n\
                  \n\
-                 [steps.end-to-end]\n\
+                 [step.end-to-end]\n\
                  run = \"echo end-to-end >> ran.log\"\n\
                  files = [\"api/**\", \"web/**\", \"e2e/**\"]\n\
                  needs = [\"api-build\", \"web-build\"]\n\
@@ -542,11 +542,11 @@ fn cli_supports_plan_only_and_results() {
         &folder,
         &[(
             "fail.toml",
-            "[steps.ok]\nrun = \"true\"\nfiles = [\"**\"]\n\
-             [steps.bad]\nrun = \"exit 9\"\nretries = 1\nfiles = [\"**\"]\n\
-             [steps.after-bad]\nrun = \"true\"\nneeds = \"bad\"\nfiles = [\"**\"]\n\
-             [steps.slow]\nrun = \"sleep 5\"\ntimeout = \"100ms\"\nfiles = [\"**\"]\n\
-             [steps.left-out]\nrun = \"true\"\nfiles = [\"**\"]\n",
+            "[step.ok]\nrun = \"true\"\nfiles = [\"**\"]\n\
+             [step.bad]\nrun = \"exit 9\"\nretries = 1\nfiles = [\"**\"]\n\
+             [step.after-bad]\nrun = \"true\"\nneeds = \"bad\"\nfiles = [\"**\"]\n\
+             [step.slow]\nrun = \"sleep 5\"\ntimeout = \"100ms\"\nfiles = [\"**\"]\n\
+             [step.left-out]\nrun = \"true\"\nfiles = [\"**\"]\n",
         )],
     );
     let fail_run = cimple(
@@ -629,7 +629,7 @@ fn cli_handles_edge_cases_and_refusals() {
             ("marker.txt", "ok\n"),
             (
                 "cimple.toml",
-                "[steps.check-marker]\nrun = \"test -f marker.txt\"\nfiles = [\"**\"]\n",
+                "[step.check-marker]\nrun = \"test -f marker.txt\"\nfiles = [\"**\"]\n",
             ),
         ],
     );
@@ -667,12 +667,12 @@ fn cli_handles_edge_cases_and_refusals() {
             ("sub/file.txt", "v1\n"),
             (
                 "cimple.toml",
-                "[steps.from-root]\nrun = \"test -f root-only.txt\"\nfiles = [\"sub/**\"]\n\
-                 [steps.dropped]\nrun = \"false\"\nfiles = [\"**\"]\n",
+                "[step.from-root]\nrun = \"test -f root-only.txt\"\nfiles = [\"sub/**\"]\n\
+                 [step.dropped]\nrun = \"false\"\nfiles = [\"**\"]\n",
             ),
             (
                 "override.json",
-                "{\"steps\": {\"from-root\": {\"run\": \"test -f root-only.txt && echo json-ok\"}}}\n",
+                "{\"step\": {\"from-root\": {\"run\": \"test -f root-only.txt && echo json-ok\"}}}\n",
             ),
         ],
     );
@@ -686,7 +686,7 @@ fn cli_handles_edge_cases_and_refusals() {
             "-c",
             "../cimple.toml",
             "--unset",
-            "steps.dropped",
+            "step.dropped",
             "--base",
             "main",
         ],
@@ -707,7 +707,7 @@ fn cli_handles_edge_cases_and_refusals() {
             "-c",
             "../override.json",
             "--unset",
-            "steps.dropped",
+            "step.dropped",
             "--everything",
         ],
     );
@@ -721,7 +721,7 @@ fn cli_handles_edge_cases_and_refusals() {
         &folder,
         &[(
             "override.json",
-            "{\"steps\": {\"from-root\": {\"run\": \"test -f root-only.txt && echo edited\"}}}\n",
+            "{\"step\": {\"from-root\": {\"run\": \"test -f root-only.txt && echo edited\"}}}\n",
         )],
     );
     let second_changed = cimple(
@@ -733,7 +733,7 @@ fn cli_handles_edge_cases_and_refusals() {
             "-c",
             "../override.json",
             "--unset",
-            "steps.dropped",
+            "step.dropped",
             "--base",
             "main",
         ],
@@ -756,11 +756,11 @@ fn cli_handles_edge_cases_and_refusals() {
             &[
                 (
                     "a.toml",
-                    "[steps.one]\nrun = \"echo from-a\"\nfiles = [\"never/**\"]\n",
+                    "[step.one]\nrun = \"echo from-a\"\nfiles = [\"never/**\"]\n",
                 ),
                 (
                     "b.toml",
-                    "[steps.one]\nrun = \"echo from-b\"\nfiles = [\"never/**\"]\n",
+                    "[step.one]\nrun = \"echo from-b\"\nfiles = [\"never/**\"]\n",
                 ),
             ],
         );
@@ -796,7 +796,7 @@ fn a_signal_stops_the_command_and_its_children() {
         &folder,
         &[(
             "cimple.toml",
-            "[steps.slow]\n\
+            "[step.slow]\n\
              run = \"sleep 30 & echo $! > child.pid; wait\"\n\
              files = [\"**\"]\n",
         )],

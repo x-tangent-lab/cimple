@@ -52,13 +52,13 @@ The steps of a small book, in a file:
 # A named reusable file set; `!` excludes matching paths in order.
 notes = ["notes/**", "!notes/drafts/**"]
 
-[steps.spelling]
+[step.spelling]
 # A command line, which the shell runs.
 run = "! grep --line-number 'teh' notes/*.md"
 # `*` is any characters but `/`.
 files = ["notes/*.md"]
 
-[steps.links]
+[step.links]
 # Several commands, in one shell: the folder of the first holds for the
 # second, and the first that fails ends the step.
 run = [
@@ -68,14 +68,14 @@ run = [
 # `@notes` references the named file set above (`**` matches across folders).
 files = ["@notes"]
 
-[steps.book]
+[step.book]
 run = "cat notes/*.md | wc -l"
 files = ["@notes", "cover.txt"]
 # `needs` pulls prerequisites into the run; `after` orders only when both run.
 needs = "links"
 after = "spelling"
 
-[steps.licence]
+[step.licence]
 # A program and its arguments, run with no shell.
 exec = ["test", "-s", "LICENCE"]
 files = ["LICENCE"]
