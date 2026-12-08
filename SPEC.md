@@ -27,6 +27,10 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 | Key | Type | When it is left out | What it says |
 | --- | --- | --- | --- |
 | `files.<name>` | a list of patterns | no named file sets | A reusable file set referenced as `@<name>` (union) or `!@<name>` (difference) in step `files` or other file sets. |
+| `defaults.dir` | text | repository root | Default working directory relative to the repository root, inherited by steps that omit `dir`. |
+| `defaults.env` | table of texts | none | Default environment variables merged under each step's `env` (step values win on key collisions). |
+| `defaults.timeout` | duration text | no limit | Default time limit for one attempt, inherited by steps that omit `timeout`. |
+| `defaults.retries` | whole number | `0` | Default retry count after failure or timeout, inherited by steps that omit `retries` (a step can set `retries = 0` to override). |
 | `step.<name>.run` | text, or a list of texts | required unless `exec` is set | The shell command of the step, or its commands, run in order in one `/bin/sh`. Mutually exclusive with `exec`. |
 | `step.<name>.exec` | a list of texts | required unless `run` is set | Program and arguments run with no shell. Mutually exclusive with `run`. |
 | `step.<name>.files` | a list of patterns | it is an error | Ordered include/exclude patterns and `@<name>` file-set references. `**` says every file. |
@@ -51,7 +55,7 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 - A step's name (and a file set's name) is a lowercase letter, then lowercase letters, digits and `-`.
 - Six step names are refused, because the machine that is made keeps them: `check`, `all`, `fail-fast`, and the words `use`, `as` and `type` of the machine language.
 - A step must give exactly one of `run` or `exec`; an empty list, blank shell command, or blank `exec` program is refused.
-- `dir` must be non-empty and relative; `env` keys cannot be empty or contain `=` or `\0`; `timeout` must be a positive duration (`d`, `h`, `m`, `s`, `ms`, `us`, `ns`).
+- `dir` must be non-empty and relative (on both `defaults` and each step; `dir = "."` on a step overrides an inherited `defaults.dir` back to the repository root); `env` keys cannot be empty or contain `=` or `\0`; `timeout` must be a positive duration (`d`, `h`, `m`, `s`, `ms`, `us`, `ns`).
 - A pattern that is empty, bare `!`, starts with `/` (or `!/`), or references an unknown `@<name>` file set is refused.
 - A file set that includes itself, directly or through others, is refused.
 - A list of files may be empty. Such a step is needed only when every step is, or when pulled in via `needs`.
@@ -259,8 +263,7 @@ Reasoned, and not run: cimple can check a repository whose crate it depends on, 
 
 A program that uses the library can:
 
-- Describe a step, with `Step`: `run` or `exec`, `files`, hard `needs`, soft `after`, and optional `dir`, `env`, `timeout`, and `retries`.
-- Read steps by name, with `Steps::new` or `Steps::with_files` (supplying `[files]` sets). It gives steps that are sound, or everything that is wrong with them. `Steps::all` and `Steps::files` give them back.
+- Describe steps (`Step`), optional shared defaults (`Defaults`), and named file sets inside a `Description`, validated together with `Steps::from_description` (or shorthands `Steps::new` and `Steps::with_files`). It gives steps that are sound (with defaults resolved), or everything that is wrong with them. `Steps::all`, `Steps::files`, and `Steps::defaults` give them back.
 - Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with a `Need` naming the changed `files` that matched it and the needed `steps` that pulled it in through `needs`.
 - Build a JSON-serializable execution `Plan` (`Selection`, `StepPlan`, `Plan::to_json`) with `Steps::plan(selection, only)`, capturing topological `order`, parallel `waves`, match reasons (`files`, `pulled_by`), and minimal `waits_for` edges while validating `only` step names.
 - Make the machine of some steps, with `Steps::machine` or `Steps::machine_with(needed, fail_fast)`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
@@ -345,7 +348,7 @@ The tests check these properties:
 - **Git says what changed since the work left a commit.** In a repository made for the test: each of the five things that count, what changed in the base only, what git ignores, a commit that git does not know, a name that git would read as an option, and work that never left the base.
 - **The README shows what the command does.** The machine that the command prints is the one shown, and a run matches the header and summary verbatim while keeping every step's output attached to its event line and verifying every step starts before it ends.
 - **CLI edge cases and refusals.** Missing `base`, non-git folder refusal vs git-free `--everything`, running from a subdirectory, multi-file TOML/JSON chains with `--unset`, symlinked config file retargeting, `cimple machine` with nothing needed, and unknown verbs.
-- **Step and run controls.** Library and CLI tests cover `exec` (no shell expansion), per-step `dir` and `env`, `timeout` (process-group termination and `@timeout` reporting), `retries` (retry until pass and preserving last failure status on exhaustion), `fail_fast` (early cancellation of slow parallel siblings), `jobs` concurrency cap, `stream` live prefixed output, `logs` file writing, and elapsed durations.
+- **Step and run controls and defaults.** Library and CLI tests cover `[defaults]` validation, inheritance, partial `env` merging, and per-step overrides (`dir = "."`, `retries = 0`), plus `exec` (no shell expansion), per-step `dir` and `env`, `timeout` (process-group termination and `@timeout` reporting), `retries` (retry until pass and preserving last failure status on exhaustion), `fail_fast` (early cancellation of slow parallel siblings), `jobs` concurrency cap, `stream` live prefixed output, `logs` file writing, and elapsed durations.
 - **Planning, subsetting, and JSON reports.** Library and CLI tests cover `cimple plan` (empty, changed, waves, `pulled_by`, `waits_for`, JSON round-trip, no execution), `--only` subsetting across `plan`/`machine`/`run` (no re-pulling of excluded `needs`, preserved DAG edges, empty intersection, unknown name refusal), and `--results` JSON reporting across empty, passing, retried, failed, timed-out, blocked, not-needed, and unwritable paths.
 - **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
 - **The examples end as they say.** Each of the thirteen changes runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
