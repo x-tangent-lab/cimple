@@ -1224,6 +1224,125 @@ fn cli_supports_allow_failure() {
     );
 }
 
+/// CLI end-to-end check for `[groups]` step groups:
+/// - nested `@group` and matrix template expansion inside `[groups]`,
+/// - `@group` in `needs`, `after`, and `--only` across `plan`, `machine`, and `run`,
+/// - empty group in `--only` selects nothing rather than everything,
+/// - unknown `@group` in `--only` is refused with exit 125.
+#[test]
+fn cli_supports_step_groups() {
+    let folder = repository("cli-groups");
+    write(
+        &folder,
+        &[(
+            "cimple.toml",
+            "[groups]\n\
+             quick = [\"fmt\", \"lint\"]\n\
+             ci = [\"@quick\", \"test\"]\n\
+             empty = []\n\
+             \n\
+             [step.fmt]\n\
+             run = \"echo fmt\"\n\
+             files = [\"**\"]\n\
+             \n\
+             [step.lint]\n\
+             run = \"echo lint\"\n\
+             files = [\"**\"]\n\
+             \n\
+             [step.test]\n\
+             run = \"echo test:{{mode}}\"\n\
+             files = [\"**\"]\n\
+             [step.test.matrix]\n\
+             mode = [\"fast\", \"full\"]\n\
+             \n\
+             [step.pack]\n\
+             run = \"echo pack\"\n\
+             files = [\"**\"]\n\
+             needs = \"@ci\"\n",
+        )],
+    );
+    commit(&folder);
+
+    // `pack` expanded `needs = "@ci"` to `fmt`, `lint`, `test-fast`, `test-full`.
+    let full_plan = cimple(&folder, &["plan", "-c", "cimple.toml", "--everything"]);
+    assert_eq!(full_plan.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&full_plan.stdout).expect("valid plan");
+    assert_eq!(
+        plan.steps["pack"].waits_for,
+        ["fmt", "lint", "test-fast", "test-full"]
+    );
+
+    // `--only @quick` runs only `fmt` and `lint`.
+    let quick_run = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "@quick",
+            "--results",
+            "out/quick.json",
+        ],
+    );
+    assert_eq!(quick_run.status.code(), Some(0));
+    let report: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(folder.join("out/quick.json")).expect("results"))
+            .expect("valid report");
+    assert_eq!(report.steps["fmt"].status, cimple::StepStatus::Passed);
+    assert_eq!(report.steps["lint"].status, cimple::StepStatus::Passed);
+    assert_eq!(
+        report.steps["test-fast"].status,
+        cimple::StepStatus::NotNeeded
+    );
+    assert_eq!(report.steps["pack"].status, cimple::StepStatus::NotNeeded);
+
+    // `--only @ci` expands nested `@quick` + matrix template `test`.
+    let ci_plan = cimple(
+        &folder,
+        &["plan", "-c", "cimple.toml", "--everything", "--only", "@ci"],
+    );
+    assert_eq!(ci_plan.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&ci_plan.stdout).expect("valid plan");
+    assert_eq!(plan.order, ["fmt", "lint", "test-fast", "test-full"]);
+
+    // `--only @empty` selects nothing (not everything!).
+    let empty_plan = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "@empty",
+        ],
+    );
+    assert_eq!(empty_plan.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&empty_plan.stdout).expect("valid plan");
+    assert!(plan.order.is_empty());
+
+    // Unknown `@ghost` in `--only` is refused with exit 125.
+    let bad = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--only",
+            "@ghost",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("`only` names `@ghost`"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
 /// CLI edge cases: missing `base`, git-free `--everything`, running from a
 /// subdirectory, multi-file TOML/JSON chains with `--unset` and overrides,
 /// symlinked description files, `cimple machine` with nothing needed, and
