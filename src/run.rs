@@ -290,10 +290,13 @@ impl Made {
         options: &RunOptions<'_>,
         tell: impl FnMut(Told) + Send,
     ) -> Result<BTreeMap<String, End>, String> {
-        let machine_options = MachineRunOptions {
-            concurrency: options.jobs,
-            cancel: options.cancel.map(|handle| handle.0.clone()),
-        };
+        let mut machine_options = MachineRunOptions::new();
+        if let Some(jobs) = options.jobs {
+            machine_options = machine_options.concurrency(jobs);
+        }
+        if let Some(cancel) = options.cancel {
+            machine_options = machine_options.cancel(cancel.0.clone());
+        }
         // Held while one thing is told, so that two steps never tell at once.
         let state = Mutex::new((BTreeMap::new(), tell));
         let held = || state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -330,18 +333,15 @@ impl Made {
                 let on_output = |_state: &str, stream: machine::Stream, line: &str| {
                     let stream = match stream {
                         machine::Stream::Stdout => Stream::Stdout,
-                        machine::Stream::Stderr => Stream::Stderr,
+                        machine::Stream::Stderr | _ => Stream::Stderr,
                     };
                     let mut locked = held();
                     (locked.1)(Told::Line { step, stream, line });
                 };
-                let shell = ShellOptions {
-                    cancel: Some(&ctx.cancel),
-                    tag: false,
-                    on_output: options
-                        .stream
-                        .then_some(&on_output as &machine::OutputHook<'_>),
-                };
+                let mut shell = ShellOptions::new().cancel(&ctx.cancel).tag(false);
+                if options.stream {
+                    shell = shell.on_output(&on_output);
+                }
                 let started_at = Instant::now();
                 let outcome = running.shell_with(task, &shell);
                 let duration = started_at.elapsed();

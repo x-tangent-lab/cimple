@@ -12,7 +12,7 @@ This describes cimple as it is on `main` on 7 December 2026 (`v0.1.0`). It stand
 - It writes the needed steps as one static dependency graph in the `machine` library, and that library runs it. What `machine` does with parallel branches and `<` dependencies is the whole of the order: nothing else decides what runs or what is blocked.
 - It adds what `machine` does not know: which steps a change needs, how each step ended, and a structured JSON run report (`results`).
 - It says what it will do before anything runs, each step as it starts and as it ends, and how every step ended.
-- The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which `clic` (`v1.0.0`) reads.
+- The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which `clic` (`v2.0.0`) reads.
 - It knows no language and no host: it reads no environment variable (`#[clic(no_env)]`), and prints no mark of a host.
 - It installs nothing, and keeps no record of what passed.
 - It starts no command of a step itself: `machine` does. It starts git.
@@ -155,7 +155,7 @@ With the description above, as the command says it:
 
 ### The machine that is made
 
-- The needed steps are built directly as a `machine::syntax::Module`, formatted canonically with `machine::format_module` (which `cimple machine` prints), and loaded via `Program::of` and `flatten`.
+- The needed steps are built directly as a `machine::syntax::Module`, formatted canonically with `machine::format_module` (which `cimple machine` prints), loaded via `Program::of`, statically checked with `Program::check`, and lowered with `flatten`.
 - Each needed step without `timeout` or `retries` is one line: its name and its command (`$ ...` or `[...]`). A step with `timeout` and/or `retries` is a single-state machine carrying its work time limit and/or retry visit cap `[retries + 1]`. A matrix template compiles to a single parameterized machine definition taking the parameters used by its command, invoked via labeled branches (`step-label: step("...")`).
 - When one step alone is needed, `check = <step>`, with no `use std: ...`.
 - When two or more steps are needed, `check = all(...)` (or `check = fail-fast(...)` when `fail_fast` is `true`) lists them in wave/topological order joined by `&`, with minimal `< dep` or `< (dep1, dep2)` dependency edges.
@@ -384,6 +384,7 @@ The owner's, of 5 December 2026 unless a date is given:
 - **One runner for every repository.** On 6 December 2026: "we want only one runner on this machines (called adeptus-mechanicus on github) with many slots so all our repos can use it without being blocked." Until then the repository had a runner of its own, since its build fetches private repositories.
 - **Upgrade to `machine v0.2.0` and `clic v1.0.0`, and approve the phased roadmap.** On 6 December 2026: upgrade to `machine v0.2.0` (in its own repository, with static DAGs, `format_module`, `Running.dir`, `Cancel`/process-group cleanup) and `clic v1.0.0`, and approved separating hard prerequisites (`needs`) from soft fail-fast gates (`after`) in a later milestone.
 - **Release `v0.1.0`.** On 7 December 2026: "let's make this one v0.1.0".
+- **Upgrade to `machine v1.0.0` and `clic v2.0.0`.** On 8 December 2026: adopt stable `machine v1.0.0` (modular `Program::check`, nominal record types, dynamic parallel fan-out, builder APIs) and `clic v2.0.0`.
 
 Not confirmed by the owner. Each is settled from how the common tools work, and says what it follows. Where one goes apart from GitHub Actions, it says so, and why:
 

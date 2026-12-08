@@ -251,6 +251,7 @@ impl Steps {
             let whole = phase_term(ordered, use_ff);
             MachineDefinition {
                 name: WHOLE.to_owned(),
+                type_parameters: Vec::new(),
                 parameters: Vec::new(),
                 ends: None,
                 body: Body::Step(MachineStep::Run(whole)),
@@ -368,6 +369,7 @@ impl Steps {
             };
             MachineDefinition {
                 name: WHOLE.to_owned(),
+                type_parameters: Vec::new(),
                 parameters: Vec::new(),
                 ends: Some(ends),
                 body: Body::States(States {
@@ -418,6 +420,10 @@ impl Steps {
         };
         let program =
             Program::of(module, &BTreeMap::new()).map_err(|wrong| refused(diagnostics(wrong.0)))?;
+        let checked = diagnostics(program.check(Some(WHOLE), &BTreeMap::new()));
+        if !checked.is_empty() {
+            return Err(refused(checked));
+        }
         let flat = program
             .flatten(Some(WHOLE), &BTreeMap::new())
             .map_err(|wrong| refused(diagnostics(wrong.0)))?;
@@ -510,6 +516,7 @@ fn build_step_machine(
     if !allow_failure && timeout.is_none() && retries == 0 {
         return MachineDefinition {
             name: name.to_owned(),
+            type_parameters: Vec::new(),
             parameters,
             ends: None,
             body: Body::Step(work_step),
@@ -702,6 +709,7 @@ fn build_step_machine(
 
     MachineDefinition {
         name: name.to_owned(),
+        type_parameters: Vec::new(),
         parameters,
         ends: Some(ends),
         body: Body::States(States {
