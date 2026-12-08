@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::order;
-use crate::steps::{Need, Steps};
+use crate::steps::{FinallyOn, Need, Steps};
 
 /// How the candidate set of needed steps was selected for a [`Plan`].
 ///
@@ -52,6 +52,10 @@ pub struct StepPlan {
     /// 0-based execution wave among scheduled steps (`None` if not needed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wave: Option<usize>,
+    /// End-of-run trigger when this step is declared under `[finally.<name>]`
+    /// (`None` for normal `[step.<name>]` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finally_on: Option<FinallyOn>,
 }
 
 /// Complete execution plan for a description and change, serializable as JSON.
@@ -166,11 +170,28 @@ impl Steps {
                 .collect(),
         };
 
-        let scheduled = order::dag(&selected, self.waits());
-        let mut order = Vec::with_capacity(scheduled.len());
+        let selected_main: BTreeSet<&str> = selected
+            .iter()
+            .copied()
+            .filter(|name| self.finally_on(name).is_none())
+            .collect();
+        let selected_finally: BTreeSet<&str> = selected
+            .iter()
+            .copied()
+            .filter(|name| match self.finally_on(name) {
+                Some(FinallyOn::Always) => true,
+                // `on = "failure"` steps only trigger if the main phase runs and fails.
+                Some(FinallyOn::Failure) => !selected_main.is_empty(),
+                None => false,
+            })
+            .collect();
+
+        let main_sched = order::dag(&selected_main, self.waits());
+        let finally_sched = order::dag(&selected_finally, self.waits());
+        let mut order = Vec::with_capacity(main_sched.len() + finally_sched.len());
         let mut waves: Vec<Vec<String>> = Vec::new();
         let mut by_step: BTreeMap<&str, (usize, Vec<String>)> = BTreeMap::new();
-        for item in scheduled {
+        for item in main_sched {
             order.push(item.step.to_owned());
             if waves.len() <= item.wave {
                 waves.resize_with(item.wave + 1, Vec::new);
@@ -184,12 +205,26 @@ impl Steps {
                 ),
             );
         }
+        let finally_offset = waves.len();
+        for item in finally_sched {
+            let wave = finally_offset + item.wave;
+            order.push(item.step.to_owned());
+            if waves.len() <= wave {
+                waves.resize_with(wave + 1, Vec::new);
+            }
+            waves[wave].push(item.step.to_owned());
+            by_step.insert(
+                item.step,
+                (wave, item.after.into_iter().map(str::to_owned).collect()),
+            );
+        }
 
         let steps = self
             .all()
             .keys()
             .map(|name| {
                 let key = name.as_str();
+                let finally_on = self.finally_on(key);
                 let plan = if let Some((wave, waits_for)) = by_step.remove(key) {
                     let (files, pulled_by) = match matched.get(key) {
                         Some(need) => (
@@ -204,6 +239,7 @@ impl Steps {
                         pulled_by,
                         waits_for,
                         wave: Some(wave),
+                        finally_on,
                     }
                 } else {
                     StepPlan {
@@ -212,6 +248,7 @@ impl Steps {
                         pulled_by: Vec::new(),
                         waits_for: Vec::new(),
                         wave: None,
+                        finally_on,
                     }
                 };
                 (name.clone(), plan)

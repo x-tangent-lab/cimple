@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cimple::{
-    Cancel, Defaults, Description, End, Report, RunOptions, Selection, Step, StepStatus, Steps,
-    Told,
+    Cancel, Defaults, Description, End, FinallyStep, Report, RunOptions, Selection, Step,
+    StepStatus, Steps, Told,
 };
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
@@ -30,6 +30,9 @@ struct Cli {
     /// The steps, by name.
     #[clic(default)]
     step: BTreeMap<String, Serde<Step>>,
+    /// End-of-run steps executed after the main steps finish, by name.
+    #[clic(default)]
+    finally: BTreeMap<String, Serde<FinallyStep>>,
     /// The commit to compare with.
     base: Option<String>,
     /// Every step is needed, whatever changed.
@@ -97,6 +100,11 @@ fn main() -> ExitCode {
                 defaults: cli.defaults.into_inner(),
                 steps: cli
                     .step
+                    .into_iter()
+                    .map(|(name, step)| (name, step.into_inner()))
+                    .collect(),
+                finally: cli
+                    .finally
                     .into_iter()
                     .map(|(name, step)| (name, step.into_inner()))
                     .collect(),

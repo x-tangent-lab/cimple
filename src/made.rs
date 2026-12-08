@@ -12,7 +12,7 @@ use machine::syntax::{
 use machine::{Diagnostic, Does, Flat, Program};
 
 use crate::order::{self, Scheduled};
-use crate::steps::{Segment, Step, Steps, TemplateSpec, WHOLE, parse_template};
+use crate::steps::{FinallyOn, Segment, Step, Steps, TemplateSpec, WHOLE, parse_template};
 
 /// Per-step execution metadata carried alongside the compiled flat machine.
 #[derive(Debug, Clone)]
@@ -35,6 +35,8 @@ pub struct Made {
     pub(crate) flat: Flat,
     pub(crate) state_steps: BTreeMap<String, String>,
     pub(crate) step_meta: BTreeMap<String, StepMeta>,
+    pub(crate) main_steps: BTreeSet<String>,
+    pub(crate) failure_only: BTreeSet<String>,
 }
 
 impl Steps {
@@ -73,19 +75,49 @@ impl Steps {
         needed: impl IntoIterator<Item = &'a str>,
         fail_fast: bool,
     ) -> Result<Option<Made>, Vec<String>> {
-        let needed: BTreeSet<&str> = needed.into_iter().collect();
+        let needed_raw: BTreeSet<&str> = needed.into_iter().collect();
+        if needed_raw.is_empty() {
+            return Ok(None);
+        }
+
+        // Validate every step name first, then partition into main vs finally phases.
+        for &name in &needed_raw {
+            if !self.all().contains_key(name) {
+                return Err(vec![format!("`{name}` is not a step")]);
+            }
+        }
+        let main_set: BTreeSet<&str> = needed_raw
+            .iter()
+            .copied()
+            .filter(|name| self.finally_on(name).is_none())
+            .collect();
+        let always_set: BTreeSet<&str> = needed_raw
+            .iter()
+            .copied()
+            .filter(|name| self.finally_on(name) == Some(FinallyOn::Always))
+            .collect();
+        let failure_set: BTreeSet<&str> = needed_raw
+            .iter()
+            .copied()
+            .filter(|name| {
+                !main_set.is_empty() && self.finally_on(name) == Some(FinallyOn::Failure)
+            })
+            .collect();
+        let needed: BTreeSet<&str> = main_set
+            .iter()
+            .chain(&always_set)
+            .chain(&failure_set)
+            .copied()
+            .collect();
         if needed.is_empty() {
             return Ok(None);
         }
 
-        // Validate every step name and collect metadata + template groups.
+        // Collect metadata + template groups for active steps.
         let mut step_meta = BTreeMap::new();
         let mut by_template: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for &name in &needed {
-            let step = self
-                .all()
-                .get(name)
-                .ok_or_else(|| vec![format!("`{name}` is not a step")])?;
+            let step = &self.all()[name];
             step_meta.insert(
                 name.to_owned(),
                 StepMeta {
@@ -134,7 +166,6 @@ impl Steps {
         let mut definitions: Vec<Definition> =
             def_map.into_values().map(Definition::Machine).collect();
 
-        let ordered = order::dag(&needed, self.waits());
         let step_call = |name: &str, labeled: bool| -> Term {
             if let Some(binding) = self.binding(name)
                 && let Some(used_params) = shared_templates.get(binding.template.as_str())
@@ -168,23 +199,19 @@ impl Steps {
             }
         };
 
-        let (uses, whole) = if ordered.len() == 1 {
-            (Vec::new(), step_call(ordered[0].step, false))
-        } else {
-            let combinator = if fail_fast { "fail-fast" } else { "all" };
-            let uses = vec![Use {
-                path: ModulePath {
-                    dots: 0,
-                    parts: vec!["std".to_owned()],
-                },
-                alias: None,
-                names: vec![Imported {
-                    name: combinator.to_owned(),
-                    alias: None,
-                    place: Place::default(),
-                }],
-                place: Place::default(),
-            }];
+        let mut need_all = false;
+        let mut need_fail_fast = false;
+        let mut phase_term = |ordered: &[Scheduled<'_>], use_fail_fast: bool| -> Term {
+            if ordered.len() == 1 {
+                return step_call(ordered[0].step, false);
+            }
+            let combinator = if use_fail_fast {
+                need_fail_fast = true;
+                "fail-fast"
+            } else {
+                need_all = true;
+                "all"
+            };
             let branches: Vec<Term> = ordered
                 .iter()
                 .map(|item| {
@@ -200,21 +227,169 @@ impl Steps {
                     }
                 })
                 .collect();
-            let combined = Term::Name {
+            Term::Name {
                 module: None,
                 name: combinator.to_owned(),
                 arguments: Some(vec![Argument::Given(Term::Side(branches))]),
                 place: Place::default(),
-            };
-            (uses, combined)
+            }
         };
-        definitions.push(Definition::Machine(MachineDefinition {
-            name: WHOLE.to_owned(),
-            parameters: Vec::new(),
-            ends: None,
-            body: Body::Step(MachineStep::Run(whole)),
-            place: Place::default(),
-        }));
+
+        let main_ordered = order::dag(&main_set, self.waits());
+        let always_ordered = order::dag(&always_set, self.waits());
+        let fail_cleanup_set: BTreeSet<&str> = always_set.union(&failure_set).copied().collect();
+        let fail_cleanup_ordered = order::dag(&fail_cleanup_set, self.waits());
+
+        let two_phase = !main_ordered.is_empty() && !fail_cleanup_ordered.is_empty();
+        let check_def = if !two_phase {
+            let (ordered, use_ff) = if !main_ordered.is_empty() {
+                (&main_ordered, fail_fast)
+            } else {
+                (&always_ordered, false)
+            };
+            let whole = phase_term(ordered, use_ff);
+            MachineDefinition {
+                name: WHOLE.to_owned(),
+                parameters: Vec::new(),
+                ends: None,
+                body: Body::Step(MachineStep::Run(whole)),
+                place: Place::default(),
+            }
+        } else {
+            let main_term = phase_term(&main_ordered, fail_fast);
+            let fail_cleanup_term = phase_term(&fail_cleanup_ordered, false);
+            let ok_end = || Target::End {
+                levels: 1,
+                ending: Some(Ending::Outcome {
+                    head: Head::Ok,
+                    values: Vec::new(),
+                }),
+            };
+            let fail_end = || Target::End {
+                levels: 1,
+                ending: Some(Ending::Outcome {
+                    head: Head::Fail,
+                    values: vec![call("failed")],
+                }),
+            };
+            let outcome_arm = |head: Head, target: Target| Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head,
+                    fields: None,
+                    bind: None,
+                }],
+                target,
+                place: Place::default(),
+            };
+
+            let mut states = Vec::new();
+            let main_ok_target = if always_ordered.is_empty() {
+                ok_end()
+            } else {
+                Target::State {
+                    name: "finally-pass".to_owned(),
+                    arguments: Vec::new(),
+                }
+            };
+            states.push(StateDefinition {
+                name: "main".to_owned(),
+                parameters: Vec::new(),
+                cap: None,
+                limit: None,
+                step: MachineStep::Run(main_term),
+                arms: vec![
+                    outcome_arm(Head::Ok, main_ok_target),
+                    outcome_arm(
+                        Head::Fail,
+                        Target::State {
+                            name: "finally-fail".to_owned(),
+                            arguments: Vec::new(),
+                        },
+                    ),
+                ],
+                place: Place::default(),
+            });
+            if !always_ordered.is_empty() {
+                let always_term = phase_term(&always_ordered, false);
+                states.push(StateDefinition {
+                    name: "finally-pass".to_owned(),
+                    parameters: Vec::new(),
+                    cap: None,
+                    limit: None,
+                    step: MachineStep::Run(always_term),
+                    arms: vec![
+                        outcome_arm(Head::Ok, ok_end()),
+                        outcome_arm(Head::Fail, fail_end()),
+                    ],
+                    place: Place::default(),
+                });
+            }
+            states.push(StateDefinition {
+                name: "finally-fail".to_owned(),
+                parameters: Vec::new(),
+                cap: None,
+                limit: None,
+                step: MachineStep::Run(fail_cleanup_term),
+                arms: vec![
+                    outcome_arm(Head::Ok, fail_end()),
+                    outcome_arm(Head::Fail, fail_end()),
+                ],
+                place: Place::default(),
+            });
+
+            let ends = TypeExpression::Union(vec![
+                TypeExpression::Outcome {
+                    head: Head::Ok,
+                    fields: None,
+                },
+                TypeExpression::Outcome {
+                    head: Head::Fail,
+                    fields: Some(vec![TypeField::Literal(Literal::Word("failed".to_owned()))]),
+                },
+            ]);
+            MachineDefinition {
+                name: WHOLE.to_owned(),
+                parameters: Vec::new(),
+                ends: Some(ends),
+                body: Body::States(States {
+                    shared: Vec::new(),
+                    states,
+                    inner: Vec::new(),
+                }),
+                place: Place::default(),
+            }
+        };
+
+        let mut imported = Vec::new();
+        if need_all {
+            imported.push(Imported {
+                name: "all".to_owned(),
+                alias: None,
+                place: Place::default(),
+            });
+        }
+        if need_fail_fast {
+            imported.push(Imported {
+                name: "fail-fast".to_owned(),
+                alias: None,
+                place: Place::default(),
+            });
+        }
+        let uses = if imported.is_empty() {
+            Vec::new()
+        } else {
+            vec![Use {
+                path: ModulePath {
+                    dots: 0,
+                    parts: vec!["std".to_owned()],
+                },
+                alias: None,
+                names: imported,
+                place: Place::default(),
+            }]
+        };
+        definitions.push(Definition::Machine(check_def));
 
         let module = Module { uses, definitions };
         let text = machine::format_module(&module).map_err(|wrong| vec![wrong.to_string()])?;
@@ -234,14 +409,36 @@ impl Steps {
             return Err(refused(wrong));
         }
         let mut state_steps = BTreeMap::new();
-        index_work_states(&flat, &ordered, &mut state_steps);
+        if !two_phase {
+            let ordered = if !main_ordered.is_empty() {
+                &main_ordered
+            } else {
+                &always_ordered
+            };
+            index_work_states(&flat, ordered, &mut state_steps);
+        } else {
+            index_phase_states(&flat, "main", &main_ordered, &mut state_steps);
+            if !always_ordered.is_empty() {
+                index_phase_states(&flat, "finally-pass", &always_ordered, &mut state_steps);
+            }
+            index_phase_states(
+                &flat,
+                "finally-fail",
+                &fail_cleanup_ordered,
+                &mut state_steps,
+            );
+        }
         let steps = needed.iter().map(|&name| name.to_owned()).collect();
+        let main_steps = main_set.into_iter().map(str::to_owned).collect();
+        let failure_only = failure_set.into_iter().map(str::to_owned).collect();
         Ok(Some(Made {
             text,
             steps,
             flat,
             state_steps,
             step_meta,
+            main_steps,
+            failure_only,
         }))
     }
 }
@@ -444,6 +641,33 @@ fn index_work_states(flat: &Flat, ordered: &[Scheduled<'_>], out: &mut BTreeMap<
             for (branch, item) in branches.iter().zip(ordered) {
                 mark_work_states(&branch.flat, item.step, out);
             }
+        }
+    }
+}
+
+/// Maps work states belonging to one phase state (`prefix` or `prefix/...`)
+/// in a two-phase `check` machine against `ordered`.
+fn index_phase_states(
+    flat: &Flat,
+    prefix: &str,
+    ordered: &[Scheduled<'_>],
+    out: &mut BTreeMap<String, String>,
+) {
+    let slash_prefix = format!("{prefix}/");
+    for (state, step) in flat.states() {
+        if state != prefix && !state.starts_with(&slash_prefix) {
+            continue;
+        }
+        match &step.does {
+            Does::Work(_) if ordered.len() == 1 => {
+                out.insert(state.clone(), ordered[0].step.to_owned());
+            }
+            Does::Parallel(branches) => {
+                for (branch, item) in branches.iter().zip(ordered) {
+                    mark_work_states(&branch.flat, item.step, out);
+                }
+            }
+            _ => {}
         }
     }
 }

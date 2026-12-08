@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::order::{self, Waits};
 use crate::pattern::{Matcher, Pattern, Rule};
@@ -135,6 +135,81 @@ pub struct Defaults {
     pub retries: Option<u32>,
 }
 
+/// When an end-of-run `[finally.<name>]` step runs after the main phase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FinallyOn {
+    /// Run after the main phase finishes whether it passed or failed (default).
+    #[default]
+    Always,
+    /// Run after the main phase finishes only if the main phase failed.
+    Failure,
+}
+
+/// An end-of-run step declared under `[finally.<name>]`, executed in a
+/// post-run phase after the main `[step.<name>]` DAG completes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinallyStep {
+    /// When this step runs after the main phase (`always` by default, or `failure`).
+    #[serde(default)]
+    pub on: FinallyOn,
+    /// Its shell commands: one, or a list run in order in one shell, ending
+    /// at the first that fails. Mutually exclusive with `exec`.
+    #[serde(default, deserialize_with = "several")]
+    pub run: Vec<String>,
+    /// A program and its arguments, run with no shell. Mutually exclusive
+    /// with `run`.
+    #[serde(default)]
+    pub exec: Vec<String>,
+    /// The patterns of the files that it reads, each from the root of the
+    /// repository, evaluated in order.
+    pub files: Vec<String>,
+    /// Hard prerequisites among other `[finally.<name>]` steps.
+    #[serde(default, deserialize_with = "several")]
+    pub needs: Vec<String>,
+    /// Soft ordering gates among other `[finally.<name>]` steps.
+    #[serde(default, deserialize_with = "several")]
+    pub after: Vec<String>,
+    /// Optional working directory relative to the repository root.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Optional environment variables applied to this step.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional time limit for one attempt. Inherits [`Defaults::timeout`] when `None`.
+    #[serde(default)]
+    pub timeout: Option<String>,
+    /// Number of retries after an initial failure or timeout.
+    #[serde(default)]
+    pub retries: Option<u32>,
+    /// Optional parameter axes expanding this step into `<step>-<label>...`
+    /// instances with `{{param}}` substitution.
+    #[serde(default)]
+    pub matrix: BTreeMap<String, MatrixAxis>,
+}
+
+impl FinallyStep {
+    /// Splits this end-of-run step into its [`FinallyOn`] trigger and underlying [`Step`].
+    fn into_step(self) -> (FinallyOn, Step) {
+        (
+            self.on,
+            Step {
+                run: self.run,
+                exec: self.exec,
+                files: self.files,
+                needs: self.needs,
+                after: self.after,
+                dir: self.dir,
+                env: self.env,
+                timeout: self.timeout,
+                retries: self.retries,
+                matrix: self.matrix,
+            },
+        )
+    }
+}
+
 /// Full unvalidated description passed to [`Steps::from_description`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Description {
@@ -142,8 +217,10 @@ pub struct Description {
     pub files: BTreeMap<String, Vec<String>>,
     /// Shared default settings inherited by steps (`[defaults]`).
     pub defaults: Defaults,
-    /// Steps, keyed by name (`[step.<name>]`).
+    /// Main steps, keyed by name (`[step.<name>]`).
     pub steps: BTreeMap<String, Step>,
+    /// End-of-run steps executed after the main phase, keyed by name (`[finally.<name>]`).
+    pub finally: BTreeMap<String, FinallyStep>,
 }
 
 /// Why a change needs a step, returned by [`Steps::needed`].
@@ -308,6 +385,7 @@ pub(crate) struct InstanceBinding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Steps {
     steps: BTreeMap<String, Step>,
+    finally_on: BTreeMap<String, FinallyOn>,
     files: BTreeMap<String, Vec<String>>,
     defaults: Defaults,
     templates: BTreeMap<String, Vec<String>>,
@@ -353,13 +431,14 @@ impl Steps {
     }
 
     /// Validates a full [`Description`] (named `[files]`, shared `[defaults]`,
-    /// and `[step.<name>]` definitions including any `matrix` expansions),
-    /// resolving defaults and matrix templates onto concrete steps.
+    /// main `[step.<name>]` definitions, and end-of-run `[finally.<name>]`
+    /// definitions including any `matrix` expansions), resolving defaults and
+    /// matrix templates onto concrete steps.
     ///
-    /// Individual default, step, matrix, and file-set errors are collected and
-    /// reported all at once. Once all entries are valid on their own, cycles
-    /// in `[files]` references and in the combined `needs` + `after` graph are
-    /// checked.
+    /// Individual default, step, finally, matrix, and file-set errors are
+    /// collected and reported all at once. Once all entries are valid on their
+    /// own, cycles in `[files]` references and in the combined `needs` +
+    /// `after` graph are checked.
     ///
     /// # Errors
     ///
@@ -369,6 +448,7 @@ impl Steps {
             files,
             defaults,
             steps: raw_steps,
+            finally: raw_finally,
         } = description;
         let mut wrong = Vec::new();
         for (name, entries) in &files {
@@ -390,22 +470,43 @@ impl Steps {
             defaults.retries,
             &mut wrong,
         );
-        if raw_steps.is_empty() {
+        if raw_steps.is_empty() && raw_finally.is_empty() {
             wrong.push("no step is described".to_owned());
+        }
+
+        // Collect all raw names across both phases so collisions are caught cleanly.
+        let mut all_raw_names: BTreeSet<String> = raw_steps.keys().cloned().collect();
+        for name in raw_finally.keys() {
+            if !all_raw_names.insert(name.clone()) {
+                wrong.push(format!(
+                    "`{name}` is declared in both `step` and `finally`: step names must be unique"
+                ));
+            }
+        }
+
+        // Convert `[finally.<name>]` entries into `(name, Option<FinallyOn>, Step)`
+        // so both phases share one validation and matrix expansion path.
+        let mut raw_entries: Vec<(String, Option<FinallyOn>, Step)> = raw_steps
+            .into_iter()
+            .map(|(name, step)| (name, None, step))
+            .collect();
+        for (name, fstep) in raw_finally {
+            let (on, step) = fstep.into_step();
+            raw_entries.push((name, Some(on), step));
         }
 
         // Phase 1: validate raw step names and matrix definitions, and expand
         // matrix templates into concrete steps.
         let mut expanded: BTreeMap<String, Step> = BTreeMap::new();
+        let mut finally_on: BTreeMap<String, FinallyOn> = BTreeMap::new();
+        let mut template_finally: BTreeMap<String, FinallyOn> = BTreeMap::new();
         let mut templates: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut template_specs: BTreeMap<String, TemplateSpec> = BTreeMap::new();
         let mut bindings: BTreeMap<String, InstanceBinding> = BTreeMap::new();
         let mut owners: BTreeMap<String, String> = BTreeMap::new();
-        // Track raw steps whose command presence (`run` vs `exec`) was already
-        // refused on the template so we do not repeat the same error per instance.
         let mut skip_cmd_check: BTreeSet<String> = BTreeSet::new();
 
-        for (name, step) in &raw_steps {
+        for (name, phase, step) in &raw_entries {
             if !valid_name(name) {
                 wrong.push(format!(
                     "`{name}` is not a name for a step: a lowercase letter, then lowercase \
@@ -418,13 +519,16 @@ impl Steps {
                 ));
             }
             if step.matrix.is_empty() {
-                owners.insert(name.clone(), name.clone());
-                expanded.insert(name.clone(), step.clone());
+                if !owners.contains_key(name) {
+                    owners.insert(name.clone(), name.clone());
+                    if let Some(on) = *phase {
+                        finally_on.insert(name.clone(), on);
+                    }
+                    expanded.insert(name.clone(), step.clone());
+                }
                 continue;
             }
 
-            // Matrix template: validate command presence once, validate axes
-            // and placeholders, then expand Cartesian product.
             if step.run.is_empty() && step.exec.is_empty() {
                 wrong.push(format!("`{name}` has no command: give `run` or `exec`"));
                 skip_cmd_check.insert(name.clone());
@@ -454,7 +558,7 @@ impl Steps {
                     ));
                     continue;
                 }
-                if raw_steps.contains_key(&concrete_name) {
+                if all_raw_names.contains(&concrete_name) {
                     wrong.push(format!(
                         "`{name}` expands to `{concrete_name}`, which collides with another step \
                          of that name"
@@ -474,6 +578,9 @@ impl Steps {
                 let concrete = instantiate_step(step, &args);
                 owners.insert(concrete_name.clone(), name.clone());
                 instances.push(concrete_name.clone());
+                if let Some(on) = *phase {
+                    finally_on.insert(concrete_name.clone(), on);
+                }
                 bindings.insert(
                     concrete_name.clone(),
                     InstanceBinding {
@@ -499,17 +606,27 @@ impl Steps {
                     retries: resolved_retries,
                 },
             );
+            if let Some(on) = *phase {
+                template_finally.insert(name.clone(), on);
+            }
             templates.insert(name.clone(), instances);
         }
 
-        // Phase 2: validate concrete steps (including matrix instances'
-        // substituted fields and template references in `needs`/`after`).
+        // Phase 2: validate concrete steps (including phase rules for `needs`/`after`).
         for (name, step) in &expanded {
             let skip_cmd = bindings
                 .get(name)
                 .is_some_and(|b| skip_cmd_check.contains(&b.template));
             wrong.extend(refused_concrete(
-                name, step, &expanded, &templates, &files, skip_cmd,
+                name,
+                step,
+                finally_on.get(name).copied(),
+                &expanded,
+                &finally_on,
+                &templates,
+                &template_finally,
+                &files,
+                skip_cmd,
             ));
         }
         if !wrong.is_empty() {
@@ -584,6 +701,7 @@ impl Steps {
             .collect();
         Ok(Steps {
             steps: expanded,
+            finally_on,
             files,
             defaults,
             templates,
@@ -595,10 +713,16 @@ impl Steps {
         })
     }
 
-    /// Returns the validated concrete steps (with [`Defaults`] and `matrix`
-    /// templates resolved), keyed by step name.
+    /// Returns the validated concrete steps (both main and `finally`, with
+    /// [`Defaults`] and `matrix` templates resolved), keyed by step name.
     pub fn all(&self) -> &BTreeMap<String, Step> {
         &self.steps
+    }
+
+    /// Returns the [`FinallyOn`] trigger for `step` if it was declared under
+    /// `[finally.<name>]`, or `None` for normal `[step.<name>]` steps.
+    pub fn finally_on(&self, step: &str) -> Option<FinallyOn> {
+        self.finally_on.get(step).copied()
     }
 
     /// Returns the validated named file sets (`[files]`), keyed by name.
@@ -962,12 +1086,16 @@ fn check_controls(
 }
 
 /// What is wrong with one concrete step (after matrix expansion), on its own
-/// or in what it needs or comes after.
+/// or in what it needs or comes after (including cross-phase rules).
+#[allow(clippy::too_many_arguments)]
 fn refused_concrete(
     name: &str,
     step: &Step,
+    my_phase: Option<FinallyOn>,
     steps: &BTreeMap<String, Step>,
+    finally_on: &BTreeMap<String, FinallyOn>,
     templates: &BTreeMap<String, Vec<String>>,
+    template_finally: &BTreeMap<String, FinallyOn>,
     files: &BTreeMap<String, Vec<String>>,
     skip_cmd_presence: bool,
 ) -> Vec<String> {
@@ -1007,18 +1135,32 @@ fn refused_concrete(
     for pattern in &step.files {
         check_file_entry(name, pattern, files, &mut wrong);
     }
-    for needed in &step.needs {
-        if !steps.contains_key(needed) && !templates.contains_key(needed) {
-            wrong.push(format!(
-                "`{name}` needs `{needed}`, and no step has that name"
-            ));
-        }
-    }
-    for after in &step.after {
-        if !steps.contains_key(after) && !templates.contains_key(after) {
-            wrong.push(format!(
-                "`{name}` comes after `{after}`, and no step has that name"
-            ));
+    let dep_phase = |dep: &str| {
+        finally_on
+            .get(dep)
+            .copied()
+            .or_else(|| template_finally.get(dep).copied())
+    };
+    for (verb, list) in [("needs", &step.needs), ("comes after", &step.after)] {
+        for dep in list {
+            if !steps.contains_key(dep) && !templates.contains_key(dep) {
+                wrong.push(format!(
+                    "`{name}` {verb} `{dep}`, and no step has that name"
+                ));
+                continue;
+            }
+            match (my_phase, dep_phase(dep)) {
+                (None, Some(_)) => wrong.push(format!(
+                    "`{name}` {verb} `{dep}`, which is a `finally` step"
+                )),
+                (Some(_), None) => wrong.push(format!(
+                    "`{name}` is a `finally` step and cannot wait for main step `{dep}`"
+                )),
+                (Some(FinallyOn::Always), Some(FinallyOn::Failure)) => wrong.push(format!(
+                    "`{name}` (`on = \"always\"`) cannot wait for `{dep}` (`on = \"failure\"`)"
+                )),
+                _ => {}
+            }
         }
     }
     wrong
@@ -1030,7 +1172,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Defaults, Description, KEPT, MatrixAxis, Need, Step, Steps, WHOLE, parse_duration,
+        Defaults, Description, FinallyOn, FinallyStep, KEPT, MatrixAxis, Need, Step, Steps, WHOLE,
+        parse_duration,
     };
 
     fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
@@ -1444,5 +1587,63 @@ mod tests {
                 "test-full-web",
             ]
         );
+    }
+
+    #[test]
+    fn finally_steps_validate_phase_rules_and_collisions() {
+        let fstep = |on: FinallyOn, needs: &[&str]| FinallyStep {
+            on,
+            run: vec!["true".to_owned()],
+            files: vec!["**".to_owned()],
+            needs: needs.iter().map(|&s| s.to_owned()).collect(),
+            ..FinallyStep::default()
+        };
+
+        let err = Steps::from_description(Description {
+            steps: BTreeMap::from([
+                ("dup".to_owned(), step(&["true"], &["**"], &[], &[])),
+                (
+                    "main-bad".to_owned(),
+                    step(&["true"], &["**"], &["down"], &[]),
+                ),
+            ]),
+            finally: BTreeMap::from([
+                ("dup".to_owned(), fstep(FinallyOn::Always, &[])),
+                ("down".to_owned(), fstep(FinallyOn::Always, &["dump"])),
+                ("dump".to_owned(), fstep(FinallyOn::Failure, &["main-bad"])),
+            ]),
+            ..Description::default()
+        })
+        .expect_err("must refuse cross-phase edges and collisions");
+
+        assert!(
+            err.iter()
+                .any(|m| m.contains("declared in both `step` and `finally`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`main-bad` needs `down`, which is a `finally` step"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("`down` (`on = \"always\"`) cannot wait for `dump`"))
+        );
+        assert!(err.iter().any(|m| {
+            m.contains("`dump` is a `finally` step and cannot wait for main step `main-bad`")
+        }));
+
+        // Valid: `failure` finally step may wait on `always` finally step.
+        let ok = Steps::from_description(Description {
+            steps: BTreeMap::from([("run-it".to_owned(), step(&["true"], &["**"], &[], &[]))]),
+            finally: BTreeMap::from([
+                ("down".to_owned(), fstep(FinallyOn::Always, &[])),
+                ("dump".to_owned(), fstep(FinallyOn::Failure, &["down"])),
+            ]),
+            ..Description::default()
+        })
+        .expect("sound");
+        assert_eq!(ok.finally_on("run-it"), None);
+        assert_eq!(ok.finally_on("down"), Some(FinallyOn::Always));
+        assert_eq!(ok.finally_on("dump"), Some(FinallyOn::Failure));
     }
 }
