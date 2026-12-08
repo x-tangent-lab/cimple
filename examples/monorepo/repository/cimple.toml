@@ -9,7 +9,7 @@ shared = ["shared/**"]
 api = ["api/**", "@shared"]
 web = ["web/**", "@shared"]
 
-[steps.shared-tests]
+[step.shared-tests]
 run = [
     "! grep --recursive --line-number 'FAILS' shared",
     "echo 'the tests of shared passed'",
@@ -17,7 +17,7 @@ run = [
 files = ["@shared"]
 
 # A service reads the library, so a change to the library builds it again.
-[steps.api-build]
+[step.api-build]
 run = [
     "! grep --recursive --line-number 'DOES NOT BUILD' api shared",
     "echo 'api is built'",
@@ -25,7 +25,7 @@ run = [
 files = ["@api"]
 after = "shared-tests"
 
-[steps.api-tests]
+[step.api-tests]
 run = [
     "! grep --recursive --line-number 'FAILS' api",
     "echo 'the tests of api passed'",
@@ -33,7 +33,7 @@ run = [
 files = ["@api"]
 needs = "api-build"
 
-[steps.web-build]
+[step.web-build]
 run = [
     "! grep --recursive --line-number 'DOES NOT BUILD' web shared",
     "echo 'web is built'",
@@ -41,7 +41,7 @@ run = [
 files = ["@web"]
 after = "shared-tests"
 
-[steps.web-tests]
+[step.web-tests]
 run = [
     "! grep --recursive --line-number 'FAILS' web",
     "echo 'the tests of web passed'",
@@ -51,7 +51,7 @@ needs = "web-build"
 
 # The one step that spans both services. It requires both service builds
 # (`needs`) and waits for their unit tests when those run (`after`).
-[steps.end-to-end]
+[step.end-to-end]
 run = [
     "! grep --recursive --line-number 'BREAKS THE JOURNEY' api web e2e",
     "echo 'api and web work together'",

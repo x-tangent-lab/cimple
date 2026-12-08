@@ -7,15 +7,15 @@
 sources = ["src/**", "tests/**"]
 manifest = ["project.toml", "project.lock"]
 
-[steps.format]
+[step.format]
 run = "! grep --recursive --line-number 'BADLY FORMATTED' src tests"
 files = ["@sources"]
 
-[steps.lints]
+[step.lints]
 run = "! grep --recursive --line-number 'LINT' src tests"
 files = ["@sources", "@manifest"]
 
-[steps.tests]
+[step.tests]
 run = [
     "! grep --recursive --line-number 'FAILS' src tests",
     "echo 'every test passed'",
@@ -23,7 +23,7 @@ run = [
 files = ["@sources", "@manifest", "README.md"]
 after = "lints"
 
-[steps.docs]
+[step.docs]
 run = [
     "! grep --recursive --line-number 'DEAD LINK' src README.md",
     "echo 'the documentation is built'",
@@ -31,7 +31,7 @@ run = [
 files = ["src/**", "@manifest", "README.md"]
 after = "lints"
 
-[steps.package]
+[step.package]
 run = [
     "test -s LICENCE",
     "echo 'the package is made'",
