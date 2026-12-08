@@ -1511,6 +1511,88 @@ fn cli_handles_edge_cases_and_refusals() {
     }
 }
 
+/// CLI end-to-end test for `[defaults.meta]`, `[step.<name>.meta]`, matrix
+/// metadata substitution, CLI overrides, and emission in `plan` and `--results`.
+#[test]
+fn cli_supports_step_meta() {
+    let folder = repository("meta");
+    write(
+        &folder,
+        &[
+            (
+                "cimple.toml",
+                "[defaults.meta]\n\
+                 pool = \"cpu\"\n\
+                 tier = \"ci\"\n\
+                 \n\
+                 [step.lint]\n\
+                 run = \"echo lint\"\n\
+                 files = [\"src/**\"]\n\
+                 \n\
+                 [step.test]\n\
+                 run = \"echo {{suite}}\"\n\
+                 files = [\"src/**\", \"tests/**\"]\n\
+                 [step.test.matrix]\n\
+                 suite = [\"fast\", \"heavy\"]\n\
+                 [step.test.meta]\n\
+                 pool = \"pool-{{suite}}\"\n",
+            ),
+            ("src/lib.txt", "v1\n"),
+            ("tests/a.txt", "v1\n"),
+        ],
+    );
+    commit(&folder);
+
+    write(&folder, &[("tests/a.txt", "v2\n")]);
+    let results_path = folder.join("report.json");
+
+    // `cimple plan` includes resolved metadata and honours CLI overrides.
+    let planned = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--step.lint.meta.pool=tiny",
+        ],
+    );
+    assert_eq!(planned.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&planned.stdout).expect("valid plan JSON");
+    assert_eq!(plan.steps["lint"].meta["pool"], "tiny");
+    assert_eq!(plan.steps["lint"].meta["tier"], "ci");
+    assert!(!plan.steps["lint"].needed);
+    assert!(plan.steps["test-fast"].needed);
+    assert_eq!(plan.steps["test-fast"].meta["pool"], "pool-fast");
+    assert_eq!(plan.steps["test-fast"].meta["tier"], "ci");
+    assert_eq!(plan.steps["test-heavy"].meta["pool"], "pool-heavy");
+
+    // `cimple run --results` carries the same metadata into the JSON report.
+    let ran = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--results",
+            results_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(0));
+    let report: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(&results_path).expect("report file"))
+            .expect("valid report JSON");
+    assert!(report.passed);
+    assert_eq!(report.steps["lint"].status, cimple::StepStatus::NotNeeded);
+    assert_eq!(report.steps["lint"].meta["pool"], "cpu");
+    assert_eq!(report.steps["test-fast"].status, cimple::StepStatus::Passed);
+    assert_eq!(report.steps["test-fast"].meta["pool"], "pool-fast");
+    assert_eq!(report.steps["test-heavy"].meta["pool"], "pool-heavy");
+}
+
 /// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the
 /// child process tree of running steps without leaving orphans.
 #[cfg(unix)]

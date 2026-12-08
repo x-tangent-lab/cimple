@@ -33,8 +33,8 @@ pub enum Selection {
 
 /// Planned status, selection reasons, and minimal wait edges for one step in a [`Plan`].
 ///
-/// Empty lists (`files`, `pulled_by`, `waits_for`) and `wave: None` are
-/// omitted when serialized to JSON.
+/// Empty lists (`files`, `pulled_by`, `waits_for`), empty `meta`, and
+/// `wave: None` are omitted when serialized to JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepPlan {
     /// Whether this step is scheduled to run.
@@ -56,6 +56,10 @@ pub struct StepPlan {
     /// (`None` for normal `[step.<name>]` steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finally_on: Option<FinallyOn>,
+    /// Opaque user-defined metadata attached to this step (resolved from
+    /// `[defaults.meta]` and `[step.<name>.meta]`, with matrix parameters substituted).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
 }
 
 /// Complete execution plan for a description and change, serializable as JSON.
@@ -240,6 +244,7 @@ impl Steps {
             .map(|name| {
                 let key = name.as_str();
                 let finally_on = self.finally_on(key);
+                let meta = self.all()[key].meta.clone();
                 let plan = if let Some((wave, waits_for)) = by_step.remove(key) {
                     let (files, pulled_by) = match matched.get(key) {
                         Some(need) => (
@@ -255,6 +260,7 @@ impl Steps {
                         waits_for,
                         wave: Some(wave),
                         finally_on,
+                        meta,
                     }
                 } else {
                     StepPlan {
@@ -264,6 +270,7 @@ impl Steps {
                         waits_for: Vec::new(),
                         wave: None,
                         finally_on,
+                        meta,
                     }
                 };
                 (name.clone(), plan)
@@ -376,5 +383,45 @@ mod tests {
         assert_eq!(err.len(), 2);
         assert!(err[0].contains("`only` names `nope`"));
         assert!(err[1].contains("`only` names `also-missing`"));
+
+        // Steps without metadata omit `meta` in JSON; steps with metadata include it.
+        assert!(!json.contains("\"meta\""));
+        let mut tagged = Step {
+            run: vec!["true".to_owned()],
+            files: vec!["a/**".to_owned()],
+            meta: BTreeMap::from([("pool".to_owned(), "gpu".to_owned())]),
+            ..Step::default()
+        };
+        let untagged = Step {
+            run: vec!["true".to_owned()],
+            files: vec!["b/**".to_owned()],
+            ..Step::default()
+        };
+        tagged.meta.insert("tier".to_owned(), "nightly".to_owned());
+        let with_meta = Steps::new(BTreeMap::from([
+            ("tagged".to_owned(), tagged),
+            ("untagged".to_owned(), untagged),
+        ]))
+        .expect("sound");
+        let meta_plan = with_meta
+            .plan(
+                Selection::Changed {
+                    base: "main".to_owned(),
+                    files: vec!["a/x.txt".to_owned()],
+                },
+                std::iter::empty(),
+            )
+            .expect("planned");
+        assert_eq!(
+            meta_plan.steps["tagged"].meta,
+            BTreeMap::from([
+                ("pool".to_owned(), "gpu".to_owned()),
+                ("tier".to_owned(), "nightly".to_owned()),
+            ])
+        );
+        assert!(meta_plan.steps["untagged"].meta.is_empty());
+        let meta_json = meta_plan.to_json().expect("serializes");
+        let meta_back: Plan = serde_json::from_str(&meta_json).expect("deserializes");
+        assert_eq!(meta_back, meta_plan);
     }
 }
