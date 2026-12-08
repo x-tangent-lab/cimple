@@ -663,6 +663,145 @@ fn cli_supports_plan_only_and_results() {
     );
 }
 
+/// CLI end-to-end check for matrix steps: plain lists and labeled tables,
+/// lowercase `{{param}}` substitution, shared parameterized `machine`
+/// definitions with labeled branches, per-instance `files`/`dir`/`env`,
+/// and `--only` targeting either a template name or a single instance.
+#[test]
+fn cli_supports_matrix_steps() {
+    let folder = repository("cli-matrix");
+    write(
+        &folder,
+        &[
+            ("pkg/auth/code.txt", "v1\n"),
+            ("pkg/web/code.txt", "v1\n"),
+            (
+                "cimple.toml",
+                "[step.build]\n\
+                 run = \"echo build:{{pkg}}:$TAG\"\n\
+                 dir = \"pkg/{{pkg}}\"\n\
+                 env = { TAG = \"{{pkg}}\" }\n\
+                 files = [\"pkg/{{pkg}}/**\"]\n\
+                 [step.build.matrix]\n\
+                 pkg = [\"auth\", \"web\"]\n\
+                 \n\
+                 [step.test]\n\
+                 run = \"echo test:{{pkg}}:{{flags}}\"\n\
+                 files = [\"pkg/{{pkg}}/**\"]\n\
+                 needs = \"build-{{pkg}}\"\n\
+                 [step.test.matrix]\n\
+                 pkg = [\"auth\", \"web\"]\n\
+                 [step.test.matrix.flags]\n\
+                 fast = \"--quick\"\n\
+                 full = \"--all --strict\"\n\
+                 \n\
+                 [step.summary]\n\
+                 run = \"echo all-done\"\n\
+                 files = [\"release/**\"]\n\
+                 needs = \"test\"\n",
+            ),
+        ],
+    );
+    commit(&folder);
+
+    // `cimple machine --everything` emits parameterized `build(PKG)` and `test(FLAGS, PKG)` once each.
+    let m = cimple(&folder, &["machine", "-c", "cimple.toml", "--everything"]);
+    assert_eq!(m.status.code(), Some(0));
+    let m_text = String::from_utf8_lossy(&m.stdout);
+    assert!(
+        m_text.contains("build(PKG) = $ echo build:{{!PKG}}:$TAG"),
+        "{m_text}"
+    );
+    assert!(
+        m_text.contains("test(FLAGS, PKG) = $ echo test:{{!PKG}}:{{!FLAGS}}"),
+        "{m_text}"
+    );
+    assert!(m_text.contains("build-auth: build(\"auth\")"), "{m_text}");
+    assert!(
+        m_text.contains("test-fast-auth: test(\"--quick\", \"auth\") < build-auth"),
+        "{m_text}"
+    );
+
+    // Changing only `pkg/auth/code.txt` runs auth build + both auth test instances, skipping web.
+    write(&folder, &[("pkg/auth/code.txt", "v2\n")]);
+    let run = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--results",
+            "matrix-results.json",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("build:auth:auth"), "{out}");
+    assert!(out.contains("test:auth:--quick"), "{out}");
+    assert!(out.contains("test:auth:--all --strict"), "{out}");
+    let report: cimple::Report = serde_json::from_str(
+        &fs::read_to_string(folder.join("matrix-results.json")).expect("results written"),
+    )
+    .expect("valid report");
+    assert!(report.passed);
+    assert_eq!(
+        report.steps["build-auth"].status,
+        cimple::StepStatus::Passed
+    );
+    assert_eq!(
+        report.steps["test-fast-auth"].status,
+        cimple::StepStatus::Passed
+    );
+    assert_eq!(
+        report.steps["test-full-auth"].status,
+        cimple::StepStatus::Passed
+    );
+    assert_eq!(
+        report.steps["build-web"].status,
+        cimple::StepStatus::NotNeeded
+    );
+    assert_eq!(
+        report.steps["summary"].status,
+        cimple::StepStatus::NotNeeded
+    );
+
+    // `--only test` expands template name to all scheduled `test-*` instances without `build-*`.
+    let only_tmpl = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--only",
+            "test",
+        ],
+    );
+    assert_eq!(only_tmpl.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&only_tmpl.stdout).expect("valid plan");
+    assert_eq!(plan.order, ["test-fast-auth", "test-full-auth"]);
+
+    // `--only test-full-auth` targets a single expanded instance.
+    let only_one = cimple(
+        &folder,
+        &[
+            "plan",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--only",
+            "test-full-auth",
+        ],
+    );
+    assert_eq!(only_one.status.code(), Some(0));
+    let plan: cimple::Plan = serde_json::from_slice(&only_one.stdout).expect("valid plan");
+    assert_eq!(plan.order, ["test-full-auth"]);
+}
+
 /// CLI edge cases: missing `base`, git-free `--everything`, running from a
 /// subdirectory, multi-file TOML/JSON chains with `--unset` and overrides,
 /// symlinked description files, `cimple machine` with nothing needed, and
