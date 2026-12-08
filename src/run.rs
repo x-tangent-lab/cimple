@@ -75,6 +75,9 @@ pub enum End {
     /// Its command ended with another status, timed out, was ended by a
     /// signal, or could not start (after exhausting any retries).
     Failed,
+    /// Its command failed or timed out, but `allow_failure = true` was set,
+    /// so it did not fail the run or block downstream steps.
+    AllowedFailure,
     /// A step that it waits for failed, or `fail_fast` stopped the run
     /// before it finished.
     Blocked,
@@ -82,8 +85,8 @@ pub enum End {
 
 /// Final outcome of a step in a [`Report`].
 ///
-/// Serializes in kebab-case: `"passed"`, `"failed"`, `"blocked"`, or
-/// `"not-needed"`.
+/// Serializes in kebab-case: `"passed"`, `"failed"`, `"allowed-failure"`,
+/// `"blocked"`, or `"not-needed"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StepStatus {
@@ -92,6 +95,9 @@ pub enum StepStatus {
     /// Its command ended with another status, timed out, was ended by a
     /// signal, or could not start (after exhausting any retries).
     Failed,
+    /// Its command failed or timed out, but `allow_failure = true` was set,
+    /// so it did not fail the run or block downstream steps.
+    AllowedFailure,
     /// A step that it waits for failed, or `fail_fast` stopped the run
     /// before it finished.
     Blocked,
@@ -238,7 +244,7 @@ pub enum Told<'a> {
     Ended {
         /// Name of the step.
         step: &'a str,
-        /// Final step outcome ([`End::Passed`] or [`End::Failed`]).
+        /// Final step outcome ([`End::Passed`], [`End::Failed`], or [`End::AllowedFailure`]).
         end: End,
         /// Whether the final attempt hit the step's `timeout`.
         timed_out: bool,
@@ -368,7 +374,13 @@ impl Made {
                     Val::Text(text) => Some(text.as_str()),
                     _ => None,
                 });
-                let end = if passed { End::Passed } else { End::Failed };
+                let end = if passed {
+                    End::Passed
+                } else if meta.allow_failure {
+                    End::AllowedFailure
+                } else {
+                    End::Failed
+                };
                 let mut locked = held();
                 (locked.1)(Told::Ended {
                     step,
@@ -459,6 +471,7 @@ impl Made {
             let status = match ends.get(name) {
                 Some(End::Passed) => StepStatus::Passed,
                 Some(End::Failed) => StepStatus::Failed,
+                Some(End::AllowedFailure) => StepStatus::AllowedFailure,
                 Some(End::Blocked) => StepStatus::Blocked,
                 None => StepStatus::NotNeeded,
             };
@@ -479,6 +492,7 @@ impl Made {
                 let status = match end {
                     End::Passed => StepStatus::Passed,
                     End::Failed => StepStatus::Failed,
+                    End::AllowedFailure => StepStatus::AllowedFailure,
                     End::Blocked => StepStatus::Blocked,
                 };
                 StepResult {

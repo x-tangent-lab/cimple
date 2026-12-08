@@ -175,13 +175,16 @@ impl Steps {
             .copied()
             .filter(|name| self.finally_on(name).is_none())
             .collect();
+        let main_can_fail = selected_main
+            .iter()
+            .any(|name| !self.all()[*name].allow_failure);
         let selected_finally: BTreeSet<&str> = selected
             .iter()
             .copied()
             .filter(|name| match self.finally_on(name) {
                 Some(FinallyOn::Always) => true,
-                // `on = "failure"` steps only trigger if the main phase runs and fails.
-                Some(FinallyOn::Failure) => !selected_main.is_empty(),
+                // `on = "failure"` steps only trigger if the main phase can fail.
+                Some(FinallyOn::Failure) => main_can_fail,
                 None => false,
             })
             .collect();
