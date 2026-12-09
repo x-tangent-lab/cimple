@@ -207,7 +207,7 @@ impl Steps {
             .collect();
         let main_can_fail = selected_main
             .iter()
-            .any(|name| !self.all()[*name].allow_failure);
+            .any(|name| !self.all()[*name].allows_failure());
         let selected_finally: BTreeSet<&str> = selected
             .iter()
             .copied()
@@ -328,7 +328,7 @@ mod tests {
         let own = |list: &[&str]| list.iter().map(|&one| one.to_owned()).collect();
         Step {
             run: vec!["true".to_owned()],
-            files: own(files),
+            files: Some(own(files)),
             needs: own(needs),
             after: own(after),
             ..Step::default()
@@ -417,13 +417,13 @@ mod tests {
         assert!(!json.contains("\"meta\""));
         let mut tagged = Step {
             run: vec!["true".to_owned()],
-            files: vec!["a/**".to_owned()],
+            files: Some(vec!["a/**".to_owned()]),
             meta: BTreeMap::from([("pool".to_owned(), "gpu".to_owned())]),
             ..Step::default()
         };
         let untagged = Step {
             run: vec!["true".to_owned()],
-            files: vec!["b/**".to_owned()],
+            files: Some(vec!["b/**".to_owned()]),
             ..Step::default()
         };
         tagged.meta.insert("tier".to_owned(), "nightly".to_owned());

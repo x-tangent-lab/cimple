@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use cimple::{
     Cancel, Defaults, Description, End, FinallyStep, Report, RunOptions, Selection, Step,
-    StepStatus, Steps, Told,
+    StepStatus, Steps, Template, Told,
 };
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
@@ -30,6 +30,9 @@ struct Cli {
     /// Shared default settings (`dir`, `env`, `timeout`, `retries`, `meta`) inherited by steps.
     #[clic(default)]
     defaults: Serde<Defaults>,
+    /// Reusable composable step templates, referenced by steps via `use` and `with`.
+    #[clic(default)]
+    template: BTreeMap<String, Serde<Template>>,
     /// The steps, by name.
     #[clic(default)]
     step: BTreeMap<String, Serde<Step>>,
@@ -102,6 +105,11 @@ fn main() -> ExitCode {
                 files: cli.files,
                 groups: cli.groups,
                 defaults: cli.defaults.into_inner(),
+                templates: cli
+                    .template
+                    .into_iter()
+                    .map(|(name, template)| (name, template.into_inner()))
+                    .collect(),
                 steps: cli
                     .step
                     .into_iter()

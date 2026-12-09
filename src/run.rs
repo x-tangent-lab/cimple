@@ -925,6 +925,7 @@ mod tests {
     fn ran(run: &[&str]) -> (End, Option<i64>, String) {
         let step = Step {
             run: run.iter().map(|&command| command.to_owned()).collect(),
+            files: Some(vec!["**".to_owned()]),
             ..Step::default()
         };
         let steps = Steps::new(BTreeMap::from([("one".to_owned(), step)])).expect("is sound");
@@ -1043,10 +1044,12 @@ mod tests {
                 "%s".to_owned(),
                 "$HOME {{raw}}".to_owned(),
             ],
+            files: Some(vec!["**".to_owned()]),
             ..Step::default()
         };
         let step_env_dir = Step {
             run: vec!["printf '%s:%s\n' \"$GREET\" \"$(basename \"$PWD\")\"".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             dir: Some("sub".to_owned()),
             env: BTreeMap::from([("GREET".to_owned(), "hello".to_owned())]),
             ..Step::default()
@@ -1092,6 +1095,7 @@ mod tests {
         // 2. `timeout` marks step timed out and fails.
         let timed = Step {
             run: vec!["sleep 5".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             timeout: Some("100ms".to_owned()),
             ..Step::default()
         };
@@ -1117,11 +1121,13 @@ mod tests {
         );
         let flaky = Step {
             run: vec![flaky_script],
+            files: Some(vec!["**".to_owned()]),
             retries: Some(2),
             ..Step::default()
         };
         let always_bad = Step {
             run: vec!["exit 7".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             retries: Some(1),
             ..Step::default()
         };
@@ -1164,6 +1170,7 @@ mod tests {
                 "fast-fail".to_owned(),
                 Step {
                     run: vec!["exit 1".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     ..Step::default()
                 },
             ),
@@ -1171,6 +1178,7 @@ mod tests {
                 "slow-ok".to_owned(),
                 Step {
                     run: vec!["sleep 10".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     ..Step::default()
                 },
             ),
@@ -1210,6 +1218,7 @@ mod tests {
                 "ok".to_owned(),
                 Step {
                     run: vec!["true".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     ..Step::default()
                 },
             ),
@@ -1217,6 +1226,7 @@ mod tests {
                 "flaky".to_owned(),
                 Step {
                     run: vec![flaky_script],
+                    files: Some(vec!["**".to_owned()]),
                     retries: Some(2),
                     ..Step::default()
                 },
@@ -1225,6 +1235,7 @@ mod tests {
                 "bad".to_owned(),
                 Step {
                     run: vec!["exit 7".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     retries: Some(1),
                     ..Step::default()
                 },
@@ -1233,6 +1244,7 @@ mod tests {
                 "blocked".to_owned(),
                 Step {
                     run: vec!["true".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     needs: vec!["bad".to_owned()],
                     ..Step::default()
                 },
@@ -1241,6 +1253,7 @@ mod tests {
                 "slow".to_owned(),
                 Step {
                     run: vec!["sleep 5".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     timeout: Some("100ms".to_owned()),
                     ..Step::default()
                 },
@@ -1249,6 +1262,7 @@ mod tests {
                 "skipped".to_owned(),
                 Step {
                     run: vec!["true".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     ..Step::default()
                 },
             ),
@@ -1310,6 +1324,7 @@ mod tests {
                 "run-me".to_owned(),
                 Step {
                     run: vec!["true".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     meta: BTreeMap::from([("pool".to_owned(), "primary".to_owned())]),
                     ..Step::default()
                 },
@@ -1318,6 +1333,7 @@ mod tests {
                 "skip-me".to_owned(),
                 Step {
                     run: vec!["true".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     meta: BTreeMap::from([("pool".to_owned(), "secondary".to_owned())]),
                     ..Step::default()
                 },
