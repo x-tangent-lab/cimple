@@ -2539,10 +2539,13 @@ mod tests {
                         ]),
                     ),
                 ]),
-                exclude: vec![BTreeMap::from([
-                    ("os".to_owned(), "mac".to_owned()),
-                    ("rows".to_owned(), "gpu".to_owned()),
-                ])],
+                exclude: BTreeMap::from([(
+                    "no-mac-gpu".to_owned(),
+                    BTreeMap::from([
+                        ("os".to_owned(), "mac".to_owned()),
+                        ("rows".to_owned(), "gpu".to_owned()),
+                    ]),
+                )]),
             },
             ..Step::default()
         };
