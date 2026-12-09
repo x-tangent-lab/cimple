@@ -5,10 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-use std::fmt;
-
-use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::order::{self, Waits};
 use crate::pattern::{Matcher, Pattern, Rule};
@@ -36,148 +33,37 @@ pub enum MatrixAxis {
 }
 
 /// Parameter matrix on a [`Step`] or [`FinallyStep`]: independent Cartesian
-/// axes, named coupled [`rows`](Self::rows), and optional [`exclude`](Self::exclude)
-/// combinations dropped from the expanded product.
+/// [`axes`](Self::axes), named coupled [`rows`](Self::rows), and named
+/// [`exclude`](Self::exclude) combinations dropped from the expanded product.
 ///
-/// In TOML/JSON, `rows` and `exclude` are reserved keywords inside
-/// `[step.<name>.matrix]`:
+/// Every key inside `[step.<name>.matrix]` must be one of `axes`, `rows`, or
+/// `exclude`:
+/// - `axes` maps each lowercase parameter name to a [`MatrixAxis`].
 /// - `rows` maps each lowercase step-name suffix to a coupled table of
 ///   `param = "value"` bindings (every row must declare the same parameter
 ///   names, disjoint from any axis names).
-/// - `exclude` accepts either a list of comma-separated `axis=label` strings
-///   (for example `exclude = ["os=win, arch=arm64"]`, using `rows=<label>` to
-///   match a coupled row), a named table of `axis = "label"` tables, or (in
-///   JSON) a list of `axis -> label` objects.
-///
-/// Every other key in `[step.<name>.matrix]` is an independent parameter axis
-/// ([`MatrixAxis`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// - `exclude` maps each exclusion name to a partial or exact `axis = "label"`
+///   (or `rows = "<row-label>"`) table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Matrix {
     /// Independent Cartesian parameter axes, keyed by lowercase parameter name.
+    #[serde(default)]
     pub axes: BTreeMap<String, MatrixAxis>,
     /// Named coupled parameter rows, mapping each lowercase step-name suffix
     /// to its parameter bindings (`param -> value`).
+    #[serde(default)]
     pub rows: BTreeMap<String, BTreeMap<String, String>>,
-    /// Combinations (partial or exact `param -> label` or `rows -> label` maps)
-    /// excluded from the expanded product.
-    pub exclude: Vec<BTreeMap<String, String>>,
+    /// Named combinations excluded from the expanded product, mapping each
+    /// exclusion name to a partial or exact `param -> label` (or `rows -> label`) map.
+    #[serde(default)]
+    pub exclude: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Matrix {
     /// Returns `true` when this matrix defines no axes, no rows, and no exclusions.
     pub fn is_empty(&self) -> bool {
         self.axes.is_empty() && self.rows.is_empty() && self.exclude.is_empty()
-    }
-}
-
-/// Parses one `"axis=label, axis2=label2"` matrix exclusion string.
-fn parse_exclude_str(raw: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut entry = BTreeMap::new();
-    for part in raw.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return Err(format!(
-                "invalid matrix exclusion `{raw}`: expected comma-separated `axis=label` pairs"
-            ));
-        }
-        let Some((key, val)) = part.split_once('=') else {
-            return Err(format!(
-                "invalid matrix exclusion `{raw}`: `{part}` must be `axis=label`"
-            ));
-        };
-        let key = key.trim();
-        let val = val.trim();
-        if key.is_empty() || val.is_empty() {
-            return Err(format!(
-                "invalid matrix exclusion `{raw}`: `{part}` must be `axis=label`"
-            ));
-        }
-        if entry.insert(key.to_owned(), val.to_owned()).is_some() {
-            return Err(format!(
-                "invalid matrix exclusion `{raw}`: duplicate axis `{key}`"
-            ));
-        }
-    }
-    Ok(entry)
-}
-
-impl<'de> Deserialize<'de> for Matrix {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum ExcludeItem {
-            Text(String),
-            Map(BTreeMap<String, String>),
-        }
-
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum ExcludeSpec {
-            List(Vec<ExcludeItem>),
-            Named(BTreeMap<String, BTreeMap<String, String>>),
-        }
-
-        struct MatrixVisitor;
-
-        impl<'de> Visitor<'de> for MatrixVisitor {
-            type Value = Matrix;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter
-                    .write_str("a matrix table of parameter axes and optional `rows` / `exclude`")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Matrix, A::Error> {
-                let mut axes = BTreeMap::new();
-                let mut rows: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
-                let mut exclude: Option<Vec<BTreeMap<String, String>>> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "exclude" {
-                        if exclude.is_some() {
-                            return Err(de::Error::duplicate_field("exclude"));
-                        }
-                        let parsed = match map.next_value::<ExcludeSpec>()? {
-                            ExcludeSpec::List(items) => {
-                                let mut out = Vec::with_capacity(items.len());
-                                for item in items {
-                                    match item {
-                                        ExcludeItem::Text(text) => {
-                                            out.push(
-                                                parse_exclude_str(&text)
-                                                    .map_err(de::Error::custom)?,
-                                            );
-                                        }
-                                        ExcludeItem::Map(m) => out.push(m),
-                                    }
-                                }
-                                out
-                            }
-                            ExcludeSpec::Named(named) => named.into_values().collect(),
-                        };
-                        exclude = Some(parsed);
-                    } else if key == "rows" {
-                        if rows.is_some() {
-                            return Err(de::Error::duplicate_field("rows"));
-                        }
-                        rows = Some(map.next_value()?);
-                    } else {
-                        if axes.contains_key(&key) {
-                            return Err(de::Error::custom(format!(
-                                "duplicate matrix axis `{key}`"
-                            )));
-                        }
-                        axes.insert(key, map.next_value()?);
-                    }
-                }
-                Ok(Matrix {
-                    axes,
-                    rows: rows.unwrap_or_default(),
-                    exclude: exclude.unwrap_or_default(),
-                })
-            }
-        }
-
-        deserializer.deserialize_map(MatrixVisitor)
     }
 }
 
@@ -227,10 +113,10 @@ pub struct Each {
     /// Must be `None` when `format` is `"json-records"`.
     #[serde(default)]
     pub item: Option<String>,
-    /// Declared object fields for `"json-records"`: accepts either a list of
-    /// field names (all `"text"`) or a `field = "text" | "number"` table.
-    /// Required and non-empty for `"json-records"`; must be empty for `"json-list"`.
-    #[serde(default, deserialize_with = "deserialize_each_fields")]
+    /// Declared object fields for `"json-records"`, mapping each field name to
+    /// its explicit [`FieldType`] (`"text"` or `"number"`). Required and
+    /// non-empty for `"json-records"`; must be empty for `"json-list"`.
+    #[serde(default)]
     pub fields: BTreeMap<String, FieldType>,
     /// Optional time limit for the discovery command itself (e.g. `"30s"`).
     #[serde(default)]
@@ -249,33 +135,6 @@ impl Each {
             EachFormat::JsonList => vec![self.item_name()],
             EachFormat::JsonRecords => self.fields.keys().map(String::as_str).collect(),
         }
-    }
-}
-
-/// Deserializes `each.fields` from either a list of field names (all `Text`)
-/// or a `field -> FieldType` map.
-fn deserialize_each_fields<'de, D: Deserializer<'de>>(
-    data: D,
-) -> Result<BTreeMap<String, FieldType>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum FieldsSpec {
-        List(Vec<String>),
-        Typed(BTreeMap<String, FieldType>),
-    }
-    match FieldsSpec::deserialize(data)? {
-        FieldsSpec::List(names) => {
-            let mut map = BTreeMap::new();
-            for name in names {
-                if map.insert(name.clone(), FieldType::Text).is_some() {
-                    return Err(de::Error::custom(format!(
-                        "duplicate field `{name}` in `each.fields`"
-                    )));
-                }
-            }
-            Ok(map)
-        }
-        FieldsSpec::Typed(map) => Ok(map),
     }
 }
 
@@ -410,65 +269,111 @@ fn parse_skip_on(owner: &str, raw: &[String], wrong: &mut Vec<String>) -> SkipOn
 /// and `{{param}}` placeholders in `run`, `exec`, `files`, `needs`, `after`,
 /// `dir`, `env`, and `meta` values are substituted with that instance's values.
 /// Use `{{{{` to write a literal `{{` inside a matrix template.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Step {
     /// Its shell commands: one, or a list run in order in one shell, ending
     /// at the first that fails. Mutually exclusive with `exec`.
-    #[serde(default, deserialize_with = "several")]
     pub run: Vec<String>,
     /// A program and its arguments, run with no shell. Mutually exclusive
     /// with `run`.
-    #[serde(default)]
     pub exec: Vec<String>,
     /// The patterns of the files that it reads, each from the root of the
     /// repository, evaluated in order. `**` says every file, `!` excludes
     /// matching paths, and `@name` (or `!@name`) references a named file set.
+    /// May be omitted in TOML/JSON when `guard.files` is non-empty.
     pub files: Vec<String>,
     /// Hard prerequisites: if this step is needed, these steps are pulled
     /// into the run too and must pass before it starts.
-    #[serde(default, deserialize_with = "several")]
     pub needs: Vec<String>,
     /// Soft ordering gates: if these steps are also needed, they must pass
     /// before this step starts; otherwise they are skipped and block nothing.
-    #[serde(default, deserialize_with = "several")]
     pub after: Vec<String>,
     /// Optional working directory relative to the repository root.
-    #[serde(default)]
     pub dir: Option<String>,
     /// Optional environment variables applied to this step.
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Optional time limit for one attempt (e.g. `"30s"`, `"10m"`, `"1h30m"`).
     /// Inherits [`Defaults::timeout`] when `None`.
-    #[serde(default)]
     pub timeout: Option<String>,
     /// Number of retries after an initial failure or timeout (`Some(0)` = run
     /// once, overriding any [`Defaults::retries`]; `None` inherits the default
     /// or `0`).
-    #[serde(default)]
     pub retries: Option<u32>,
     /// Optional parameter matrix expanding this step into `<step>-<label>...`
     /// instances with `{{param}}` substitution and optional `exclude` entries.
-    #[serde(default)]
     pub matrix: Matrix,
     /// When `true`, failure or timeout of this step does not fail the run,
     /// trigger `--fail-fast`, trigger `finally` `on = "failure"` steps, or
     /// block downstream dependents.
-    #[serde(default)]
     pub allow_failure: bool,
     /// Optional opaque string metadata attached to this step, merged over
     /// [`Defaults::meta`] and forwarded verbatim to [`Plan`](crate::Plan) and
     /// [`Report`](crate::Report) JSON.
-    #[serde(default)]
     pub meta: BTreeMap<String, String>,
     /// Optional runtime [`Guard`] evaluated before this step's command runs.
-    #[serde(default)]
     pub guard: Option<Guard>,
     /// Optional dynamic fan-out ([`Each`]) discovering items at runtime and
     /// running this step's command in parallel for each item.
-    #[serde(default)]
     pub each: Option<Each>,
+}
+
+impl<'de> Deserialize<'de> for Step {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawStep {
+            #[serde(default, deserialize_with = "several")]
+            run: Vec<String>,
+            #[serde(default)]
+            exec: Vec<String>,
+            #[serde(default)]
+            files: Option<Vec<String>>,
+            #[serde(default, deserialize_with = "several")]
+            needs: Vec<String>,
+            #[serde(default, deserialize_with = "several")]
+            after: Vec<String>,
+            #[serde(default)]
+            dir: Option<String>,
+            #[serde(default)]
+            env: BTreeMap<String, String>,
+            #[serde(default)]
+            timeout: Option<String>,
+            #[serde(default)]
+            retries: Option<u32>,
+            #[serde(default)]
+            matrix: Matrix,
+            #[serde(default)]
+            allow_failure: bool,
+            #[serde(default)]
+            meta: BTreeMap<String, String>,
+            #[serde(default)]
+            guard: Option<Guard>,
+            #[serde(default)]
+            each: Option<Each>,
+        }
+        let raw = RawStep::deserialize(deserializer)?;
+        let files = match raw.files {
+            Some(files) => files,
+            None if raw.guard.as_ref().is_some_and(|g| !g.files.is_empty()) => Vec::new(),
+            None => return Err(de::Error::missing_field("files")),
+        };
+        Ok(Step {
+            run: raw.run,
+            exec: raw.exec,
+            files,
+            needs: raw.needs,
+            after: raw.after,
+            dir: raw.dir,
+            env: raw.env,
+            timeout: raw.timeout,
+            retries: raw.retries,
+            matrix: raw.matrix,
+            allow_failure: raw.allow_failure,
+            meta: raw.meta,
+            guard: raw.guard,
+            each: raw.each,
+        })
+    }
 }
 
 /// Shared default settings inherited by every [`Step`] that leaves the
@@ -508,61 +413,109 @@ pub enum FinallyOn {
 
 /// An end-of-run step declared under `[finally.<name>]`, executed in a
 /// post-run phase after the main `[step.<name>]` DAG completes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FinallyStep {
     /// When this step runs after the main phase (`always` by default, or `failure`).
-    #[serde(default)]
     pub on: FinallyOn,
     /// Its shell commands: one, or a list run in order in one shell, ending
     /// at the first that fails. Mutually exclusive with `exec`.
-    #[serde(default, deserialize_with = "several")]
     pub run: Vec<String>,
     /// A program and its arguments, run with no shell. Mutually exclusive
     /// with `run`.
-    #[serde(default)]
     pub exec: Vec<String>,
     /// The patterns of the files that it reads, each from the root of the
-    /// repository, evaluated in order.
+    /// repository, evaluated in order. May be omitted in TOML/JSON when
+    /// `guard.files` is non-empty.
     pub files: Vec<String>,
     /// Hard prerequisites among other `[finally.<name>]` steps.
-    #[serde(default, deserialize_with = "several")]
     pub needs: Vec<String>,
     /// Soft ordering gates among other `[finally.<name>]` steps.
-    #[serde(default, deserialize_with = "several")]
     pub after: Vec<String>,
     /// Optional working directory relative to the repository root.
-    #[serde(default)]
     pub dir: Option<String>,
     /// Optional environment variables applied to this step.
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Optional time limit for one attempt. Inherits [`Defaults::timeout`] when `None`.
-    #[serde(default)]
     pub timeout: Option<String>,
     /// Number of retries after an initial failure or timeout.
-    #[serde(default)]
     pub retries: Option<u32>,
     /// Optional parameter matrix expanding this step into `<step>-<label>...`
     /// instances with `{{param}}` substitution and optional `exclude` entries.
-    #[serde(default)]
     pub matrix: Matrix,
     /// When `true`, failure or timeout of this step does not fail the run or
     /// block downstream `finally` dependents.
-    #[serde(default)]
     pub allow_failure: bool,
     /// Optional opaque string metadata attached to this step, merged over
     /// [`Defaults::meta`] and forwarded verbatim to [`Plan`](crate::Plan) and
     /// [`Report`](crate::Report) JSON.
-    #[serde(default)]
     pub meta: BTreeMap<String, String>,
     /// Optional runtime [`Guard`] evaluated before this step's command runs.
-    #[serde(default)]
     pub guard: Option<Guard>,
     /// Optional dynamic fan-out ([`Each`]) discovering items at runtime and
     /// running this step's command in parallel for each item.
-    #[serde(default)]
     pub each: Option<Each>,
+}
+
+impl<'de> Deserialize<'de> for FinallyStep {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawFinallyStep {
+            #[serde(default)]
+            on: FinallyOn,
+            #[serde(default, deserialize_with = "several")]
+            run: Vec<String>,
+            #[serde(default)]
+            exec: Vec<String>,
+            #[serde(default)]
+            files: Option<Vec<String>>,
+            #[serde(default, deserialize_with = "several")]
+            needs: Vec<String>,
+            #[serde(default, deserialize_with = "several")]
+            after: Vec<String>,
+            #[serde(default)]
+            dir: Option<String>,
+            #[serde(default)]
+            env: BTreeMap<String, String>,
+            #[serde(default)]
+            timeout: Option<String>,
+            #[serde(default)]
+            retries: Option<u32>,
+            #[serde(default)]
+            matrix: Matrix,
+            #[serde(default)]
+            allow_failure: bool,
+            #[serde(default)]
+            meta: BTreeMap<String, String>,
+            #[serde(default)]
+            guard: Option<Guard>,
+            #[serde(default)]
+            each: Option<Each>,
+        }
+        let raw = RawFinallyStep::deserialize(deserializer)?;
+        let files = match raw.files {
+            Some(files) => files,
+            None if raw.guard.as_ref().is_some_and(|g| !g.files.is_empty()) => Vec::new(),
+            None => return Err(de::Error::missing_field("files")),
+        };
+        Ok(FinallyStep {
+            on: raw.on,
+            run: raw.run,
+            exec: raw.exec,
+            files,
+            needs: raw.needs,
+            after: raw.after,
+            dir: raw.dir,
+            env: raw.env,
+            timeout: raw.timeout,
+            retries: raw.retries,
+            matrix: raw.matrix,
+            allow_failure: raw.allow_failure,
+            meta: raw.meta,
+            guard: raw.guard,
+            each: raw.each,
+        })
+    }
 }
 
 impl FinallyStep {
@@ -1476,10 +1429,9 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
     let mut labels_by_dim: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut known_params: BTreeSet<&str> = BTreeSet::new();
     for (param, axis) in &step.matrix.axes {
-        if param == "exclude" || param == "rows" {
+        if !step.matrix.rows.is_empty() && param == "rows" {
             wrong.push(format!(
-                "`{name}` uses `{param}` as a matrix parameter name, which is reserved for \
-                 `matrix.{param}`"
+                "`{name}` cannot use `rows` as a matrix axis name when `matrix.rows` is set"
             ));
             ok = false;
         } else if !valid_name(param) {
@@ -1566,11 +1518,11 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
                 ok = false;
             }
             for param in fields.keys() {
-                if param == "exclude" || param == "rows" {
+                if param == "rows" {
                     if bad_row_params.insert(param.as_str()) {
                         wrong.push(format!(
-                            "`{name}` uses `{param}` as a matrix parameter name, which is \
-                             reserved for `matrix.{param}`"
+                            "`{name}` uses `rows` as a matrix parameter name, which is reserved \
+                             for `matrix.rows`"
                         ));
                     }
                     ok = false;
@@ -1613,9 +1565,18 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         labels_by_dim.insert("rows", valid_row_labels);
     }
 
-    for entry in &step.matrix.exclude {
+    for (excl_name, entry) in &step.matrix.exclude {
+        if !valid_name(excl_name) {
+            wrong.push(format!(
+                "`{name}` has matrix exclusion `{excl_name}`, which is not a valid name: a \
+                 lowercase letter, then lowercase letters, digits and `-`"
+            ));
+            ok = false;
+        }
         if entry.is_empty() {
-            wrong.push(format!("`{name}` has an empty entry in `matrix.exclude`"));
+            wrong.push(format!(
+                "`{name}` has an empty entry `{excl_name}` in `matrix.exclude`"
+            ));
             ok = false;
             continue;
         }
@@ -1707,8 +1668,11 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
 }
 
 /// Whether `labels` matches any `exclude` entry (partial or exact `dim -> label`).
-fn is_excluded(labels: &[(String, String)], exclude: &[BTreeMap<String, String>]) -> bool {
-    exclude.iter().any(|rule| {
+fn is_excluded(
+    labels: &[(String, String)],
+    exclude: &BTreeMap<String, BTreeMap<String, String>>,
+) -> bool {
+    exclude.values().any(|rule| {
         rule.iter()
             .all(|(dim, label)| labels.iter().any(|(d, l)| d == dim && l == label))
     })
@@ -2628,11 +2592,17 @@ mod tests {
                     MatrixAxis::Values(vec!["x64".to_owned(), "arm64".to_owned()]),
                 ),
             ]),
-            exclude: vec![
-                BTreeMap::new(),
-                BTreeMap::from([("ghost".to_owned(), "linux".to_owned())]),
-                BTreeMap::from([("os".to_owned(), "bsd".to_owned())]),
-            ],
+            exclude: BTreeMap::from([
+                ("Bad_Name".to_owned(), BTreeMap::new()),
+                (
+                    "bad-axis".to_owned(),
+                    BTreeMap::from([("ghost".to_owned(), "linux".to_owned())]),
+                ),
+                (
+                    "bad-val".to_owned(),
+                    BTreeMap::from([("os".to_owned(), "bsd".to_owned())]),
+                ),
+            ]),
             ..Matrix::default()
         };
         let mut excl_all = step(&["echo {{os}}"], &["**"], &[], &[]);
@@ -2641,11 +2611,17 @@ mod tests {
                 "os".to_owned(),
                 MatrixAxis::Values(vec!["linux".to_owned()]),
             )]),
-            exclude: vec![BTreeMap::from([("os".to_owned(), "linux".to_owned())])],
+            exclude: BTreeMap::from([(
+                "all".to_owned(),
+                BTreeMap::from([("os".to_owned(), "linux".to_owned())]),
+            )]),
             ..Matrix::default()
         };
         let mut no_axes = step(&["true"], &["**"], &[], &[]);
-        no_axes.matrix.exclude = vec![BTreeMap::from([("os".to_owned(), "linux".to_owned())])];
+        no_axes.matrix.exclude = BTreeMap::from([(
+            "only".to_owned(),
+            BTreeMap::from([("os".to_owned(), "linux".to_owned())]),
+        )]);
 
         let err = Steps::new(BTreeMap::from([
             ("bad".to_owned(), bad_excl),
@@ -2655,7 +2631,11 @@ mod tests {
         .expect_err("must refuse bad exclude entries");
         assert!(
             err.iter()
-                .any(|m| m.contains("empty entry in `matrix.exclude`"))
+                .any(|m| m.contains("matrix exclusion `Bad_Name`"))
+        );
+        assert!(
+            err.iter()
+                .any(|m| m.contains("empty entry `Bad_Name` in `matrix.exclude`"))
         );
         assert!(err.iter().any(|m| m.contains("excludes `ghost`")));
         assert!(err.iter().any(|m| m.contains("`os = \"bsd\"`")));
@@ -2683,19 +2663,25 @@ mod tests {
                     MatrixAxis::Values(vec!["fast".to_owned(), "full".to_owned()]),
                 ),
             ]),
-            exclude: vec![
+            exclude: BTreeMap::from([
                 // Partial: removes both `fast` and `full` for win + arm64 (2 combos).
-                BTreeMap::from([
-                    ("os".to_owned(), "win".to_owned()),
-                    ("arch".to_owned(), "arm64".to_owned()),
-                ]),
+                (
+                    "no-win-arm".to_owned(),
+                    BTreeMap::from([
+                        ("os".to_owned(), "win".to_owned()),
+                        ("arch".to_owned(), "arm64".to_owned()),
+                    ]),
+                ),
                 // Exact: removes mac + x64 + full (1 combo).
-                BTreeMap::from([
-                    ("os".to_owned(), "mac".to_owned()),
-                    ("arch".to_owned(), "x64".to_owned()),
-                    ("mode".to_owned(), "full".to_owned()),
-                ]),
-            ],
+                (
+                    "no-mac-x64-full".to_owned(),
+                    BTreeMap::from([
+                        ("os".to_owned(), "mac".to_owned()),
+                        ("arch".to_owned(), "x64".to_owned()),
+                        ("mode".to_owned(), "full".to_owned()),
+                    ]),
+                ),
+            ]),
             ..Matrix::default()
         };
         let steps = Steps::new(BTreeMap::from([("test".to_owned(), mat)])).expect("sound");
@@ -2938,7 +2924,7 @@ mod tests {
                     BTreeMap::from([("k".to_owned(), "3".to_owned())]),
                 ),
             ]),
-            exclude: Vec::new(),
+            exclude: BTreeMap::new(),
         };
         let err = Steps::new(BTreeMap::from([("bad".to_owned(), bad_rows)]))
             .expect_err("must refuse bad matrix.rows");
@@ -3010,10 +2996,13 @@ mod tests {
                     ]),
                 ),
             ]),
-            exclude: vec![BTreeMap::from([
-                ("os".to_owned(), "mac".to_owned()),
-                ("rows".to_owned(), "gpu".to_owned()),
-            ])],
+            exclude: BTreeMap::from([(
+                "no-mac-gpu".to_owned(),
+                BTreeMap::from([
+                    ("os".to_owned(), "mac".to_owned()),
+                    ("rows".to_owned(), "gpu".to_owned()),
+                ]),
+            )]),
         };
 
         let steps = Steps::new(BTreeMap::from([
@@ -3285,5 +3274,114 @@ mod tests {
             .expect("planned");
         assert!(plan.steps["run-linux"].dynamic);
         assert!(plan.steps["run-mac"].dynamic);
+    }
+
+    #[test]
+    fn tightened_schema_deserialization_contracts() {
+        // Explicit `matrix.axes` + named `matrix.exclude` succeeds.
+        let ok: Step = serde_json::from_str(
+            r#"{
+                "run": "echo {{os}} {{arch}}",
+                "files": ["**"],
+                "matrix": {
+                    "axes": { "os": ["linux", "win"], "arch": ["x64", "arm64"] },
+                    "exclude": { "no-win-arm": { "os": "win", "arch": "arm64" } }
+                }
+            }"#,
+        )
+        .expect("explicit matrix schema parses");
+        assert_eq!(ok.matrix.axes.len(), 2);
+        assert_eq!(ok.matrix.exclude.len(), 1);
+
+        // Old implicit top-level axis inside `matrix` is refused.
+        let err = serde_json::from_str::<Step>(
+            r#"{
+                "run": "echo {{os}}",
+                "files": ["**"],
+                "matrix": { "os": ["linux"] }
+            }"#,
+        )
+        .expect_err("implicit axis under matrix must fail");
+        assert!(err.to_string().contains("unknown field `os`"), "{err}");
+
+        // Old string-list `matrix.exclude` mini-DSL is refused.
+        let err = serde_json::from_str::<Step>(
+            r#"{
+                "run": "echo {{os}}",
+                "files": ["**"],
+                "matrix": {
+                    "axes": { "os": ["linux", "win"] },
+                    "exclude": ["os=win"]
+                }
+            }"#,
+        )
+        .expect_err("string-list matrix.exclude must fail");
+        assert!(err.to_string().contains("invalid type"), "{err}");
+
+        // Old untyped list form of `each.fields` is refused; typed map succeeds.
+        let err = serde_json::from_str::<Step>(
+            r#"{
+                "run": "echo {{path}}",
+                "files": ["**"],
+                "each": {
+                    "run": "echo []",
+                    "format": "json-records",
+                    "fields": ["path"]
+                }
+            }"#,
+        )
+        .expect_err("untyped list each.fields must fail");
+        assert!(err.to_string().contains("invalid type"), "{err}");
+
+        let ok_each: Step = serde_json::from_str(
+            r#"{
+                "run": "echo {{path}} {{n}}",
+                "files": ["**"],
+                "each": {
+                    "run": "echo []",
+                    "format": "json-records",
+                    "fields": { "path": "text", "n": "number" }
+                }
+            }"#,
+        )
+        .expect("typed map each.fields parses");
+        assert_eq!(
+            ok_each.each.unwrap().fields,
+            BTreeMap::from([
+                ("n".to_owned(), FieldType::Number),
+                ("path".to_owned(), FieldType::Text),
+            ])
+        );
+
+        // Omitting `files` succeeds when `guard.files` is non-empty, on both Step and FinallyStep.
+        let guarded_step: Step = serde_json::from_str(
+            r#"{
+                "run": "true",
+                "guard": { "run": "true", "files": ["deps.lock"] }
+            }"#,
+        )
+        .expect("files may be omitted when guard.files is set");
+        assert!(guarded_step.files.is_empty());
+
+        let guarded_finally: FinallyStep = serde_json::from_str(
+            r#"{
+                "run": "true",
+                "guard": { "run": "true", "files": ["deps.lock"] }
+            }"#,
+        )
+        .expect("finally files may be omitted when guard.files is set");
+        assert!(guarded_finally.files.is_empty());
+
+        // Omitting `files` without `guard.files` is refused on both Step and FinallyStep.
+        for bad in [
+            r#"{ "run": "true" }"#,
+            r#"{ "run": "true", "guard": { "run": "true" } }"#,
+        ] {
+            let err = serde_json::from_str::<Step>(bad).expect_err("missing files must fail");
+            assert!(err.to_string().contains("missing field `files`"), "{err}");
+            let err = serde_json::from_str::<FinallyStep>(bad)
+                .expect_err("missing finally files must fail");
+            assert!(err.to_string().contains("missing field `files`"), "{err}");
+        }
     }
 }

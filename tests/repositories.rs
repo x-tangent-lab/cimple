@@ -682,16 +682,16 @@ fn cli_supports_matrix_steps() {
                  dir = \"pkg/{{pkg}}\"\n\
                  env = { TAG = \"{{pkg}}\" }\n\
                  files = [\"pkg/{{pkg}}/**\"]\n\
-                 [step.build.matrix]\n\
+                 [step.build.matrix.axes]\n\
                  pkg = [\"auth\", \"web\"]\n\
                  \n\
                  [step.test]\n\
                  run = \"echo test:{{pkg}}:{{flags}}\"\n\
                  files = [\"pkg/{{pkg}}/**\"]\n\
                  needs = \"build-{{pkg}}\"\n\
-                 [step.test.matrix]\n\
+                 [step.test.matrix.axes]\n\
                  pkg = [\"auth\", \"web\"]\n\
-                 [step.test.matrix.flags]\n\
+                 [step.test.matrix.axes.flags]\n\
                  fast = \"--quick\"\n\
                  full = \"--all --strict\"\n\
                  \n\
@@ -801,42 +801,24 @@ fn cli_supports_matrix_steps() {
     let plan: cimple::Plan = serde_json::from_slice(&only_one.stdout).expect("valid plan");
     assert_eq!(plan.order, ["test-full-auth"]);
 
-    // `matrix.exclude` supports both comma-separated `axis=label` strings and named tables in TOML.
+    // `matrix.exclude` filters partial and exact combinations via named tables.
     write(
         &folder,
-        &[
-            (
-                "exclude-list.toml",
-                "[step.combo]\n\
-                 run = \"echo {{os}}:{{arch}}:{{flags}}\"\n\
-                 files = [\"**\"]\n\
-                 [step.combo.matrix]\n\
-                 os = [\"linux\", \"win\"]\n\
-                 arch = [\"x64\", \"arm64\"]\n\
-                 exclude = [\n\
-                     \"os=win, arch=arm64\",\n\
-                     \"os=linux, arch=x64, flags=strict\",\n\
-                 ]\n\
-                 [step.combo.matrix.flags]\n\
-                 fast = \"--quick\"\n\
-                 strict = \"--strict\"\n",
-            ),
-            (
-                "exclude-named.toml",
-                "[step.combo]\n\
-                 run = \"echo {{os}}:{{arch}}:{{flags}}\"\n\
-                 files = [\"**\"]\n\
-                 [step.combo.matrix]\n\
-                 os = [\"linux\", \"win\"]\n\
-                 arch = [\"x64\", \"arm64\"]\n\
-                 [step.combo.matrix.flags]\n\
-                 fast = \"--quick\"\n\
-                 strict = \"--strict\"\n\
-                 [step.combo.matrix.exclude]\n\
-                 no-win-arm = { os = \"win\", arch = \"arm64\" }\n\
-                 no-linux-strict = { os = \"linux\", arch = \"x64\", flags = \"strict\" }\n",
-            ),
-        ],
+        &[(
+            "exclude-named.toml",
+            "[step.combo]\n\
+             run = \"echo {{os}}:{{arch}}:{{flags}}\"\n\
+             files = [\"**\"]\n\
+             [step.combo.matrix.axes]\n\
+             os = [\"linux\", \"win\"]\n\
+             arch = [\"x64\", \"arm64\"]\n\
+             [step.combo.matrix.axes.flags]\n\
+             fast = \"--quick\"\n\
+             strict = \"--strict\"\n\
+             [step.combo.matrix.exclude]\n\
+             no-win-arm = { os = \"win\", arch = \"arm64\" }\n\
+             no-linux-strict = { os = \"linux\", arch = \"x64\", flags = \"strict\" }\n",
+        )],
     );
     let expected = [
         "combo-arm64-fast-linux",
@@ -845,17 +827,18 @@ fn cli_supports_matrix_steps() {
         "combo-x64-fast-win",
         "combo-x64-strict-win",
     ];
-    for file in ["exclude-list.toml", "exclude-named.toml"] {
-        let excl_plan = cimple(&folder, &["plan", "-c", file, "--everything"]);
-        assert_eq!(
-            excl_plan.status.code(),
-            Some(0),
-            "{file}: {}",
-            String::from_utf8_lossy(&excl_plan.stderr)
-        );
-        let plan: cimple::Plan = serde_json::from_slice(&excl_plan.stdout).expect("valid plan");
-        assert_eq!(plan.order, expected, "{file}");
-    }
+    let excl_plan = cimple(
+        &folder,
+        &["plan", "-c", "exclude-named.toml", "--everything"],
+    );
+    assert_eq!(
+        excl_plan.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&excl_plan.stderr)
+    );
+    let plan: cimple::Plan = serde_json::from_slice(&excl_plan.stdout).expect("valid plan");
+    assert_eq!(plan.order, expected);
 }
 
 /// CLI end-to-end check for `[finally.<name>]` end-of-run steps:
@@ -1252,7 +1235,7 @@ fn cli_supports_step_groups() {
              [step.test]\n\
              run = \"echo test:{{mode}}\"\n\
              files = [\"**\"]\n\
-             [step.test.matrix]\n\
+             [step.test.matrix.axes]\n\
              mode = [\"fast\", \"full\"]\n\
              \n\
              [step.pack]\n\
@@ -1532,7 +1515,7 @@ fn cli_supports_step_meta() {
                  [step.test]\n\
                  run = \"echo {{suite}}\"\n\
                  files = [\"src/**\", \"tests/**\"]\n\
-                 [step.test.matrix]\n\
+                 [step.test.matrix.axes]\n\
                  suite = [\"fast\", \"heavy\"]\n\
                  [step.test.meta]\n\
                  pool = \"pool-{{suite}}\"\n",
@@ -1609,9 +1592,10 @@ fn cli_supports_coupled_matrix_rows() {
                  files = [\"src/**\"]\n\
                  [step.suite.meta]\n\
                  pool = \"{{pool}}\"\n\
-                 [step.suite.matrix]\n\
+                 [step.suite.matrix.axes]\n\
                  os = [\"linux\", \"mac\"]\n\
-                 exclude = [\"os=mac, rows=gpu\"]\n\
+                 [step.suite.matrix.exclude]\n\
+                 no-mac-gpu = { os = \"mac\", rows = \"gpu\" }\n\
                  [step.suite.matrix.rows.unit]\n\
                  markers = \"not slow\"\n\
                  workers = \"4\"\n\
@@ -1704,7 +1688,14 @@ fn cli_supports_runtime_guards() {
                  [step.after-precond]\n\
                  run = \"echo ran-after\"\n\
                  files = [\"deps.lock\"]\n\
-                 needs = [\"always-guarded\"]\n",
+                 needs = [\"always-guarded\"]\n\
+                 \n\
+                 [step.guard-only]\n\
+                 run = \"echo ran-guard-only\"\n\
+                 [step.guard-only.guard]\n\
+                 files = [\"deps.lock\"]\n\
+                 run = \"cat flag.txt\"\n\
+                 skip_on = [\"output:false\"]\n",
             ),
             ("mod/a.txt", "v1\n"),
             ("pack/p.txt", "v1\n"),
@@ -1767,6 +1758,10 @@ fn cli_supports_runtime_guards() {
     assert_eq!(
         report.steps["pack-mod"].status,
         cimple::StepStatus::NotNeeded
+    );
+    assert_eq!(
+        report.steps["guard-only"].status,
+        cimple::StepStatus::Skipped
     );
 
     // 2. Also edit `mod/a.txt` (matches `step.files`): `build-mod` bypasses its
