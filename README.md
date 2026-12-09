@@ -4,7 +4,7 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 
 ## Scope
 
-- Read main steps (`[step.<name>]`), optional end-of-run teardown steps (`[finally.<name>]`, running after the main DAG passes or fails via `on = "always"` or `on = "failure"`), optional named file sets (`[files]`), optional named step groups (`[groups]`, referenced as `@group` in `needs`, `after`, and `--only`), and optional shared defaults (`[defaults]` for `dir`, `env`, `timeout`, `retries`, and `meta`). Each step has a name, a shell command (`run`, one or a list) or no-shell argument list (`exec`), ordered include/exclude file patterns (`!pattern` and `@group`; optional when `guard.files` is set), hard prerequisites (`needs`), soft ordering gates (`after`), optional per-step `dir`, `env`, `timeout`, `retries`, `allow_failure`, opaque `meta` key-value labels (forwarded to `plan` and `results` JSON), optional runtime `guard` checks (`[step.<name>.guard]` with guarded `files` and `skip_on` rules cascading `skipped` through `needs`), optional dynamic `each` fan-out (`[step.<name>.each]` discovering JSON lists or explicitly typed records at runtime), and optional `matrix` (`axes`, coupled `rows`, and named `exclude` tables, with `{{param}}` substitution) expanding one template across combinations.
+- Read main steps (`[step.<name>]`), optional end-of-run teardown steps (`[finally.<name>]`, running after the main DAG passes or fails via `on = "always"` or `on = "failure"`), optional composable step templates (`[template.<name>]`, applied via `use` and `with`), optional named file sets (`[files]`), optional named step groups (`[groups]`, referenced as `@group` in `needs`, `after`, and `--only`), and optional shared defaults (`[defaults]` for `dir`, `env`, `timeout`, `retries`, and `meta`). Each step has a name, a shell command (`run`, one or a list) or no-shell argument list (`exec`), ordered include/exclude file patterns (`!pattern` and `@group`; optional when inherited from a template or when `guard.files` is set), hard prerequisites (`needs`), soft ordering gates (`after`), optional per-step `dir`, `env`, `timeout`, `retries`, `allow_failure`, opaque `meta` key-value labels (forwarded to `plan` and `results` JSON), optional runtime `guard` checks (`[step.<name>.guard]` with guarded `files` and `skip_on` rules cascading `skipped` through `needs`), optional dynamic `each` fan-out (`[step.<name>.each]` discovering JSON lists or explicitly typed records at runtime), and optional `matrix` (`axes`, coupled `rows`, and named `exclude` tables, with `{{param}}` substitution) expanding one template across combinations.
 - Run the commands of a `run` list in order, in one shell, and end the step at the first that fails.
 - Ask git which files changed since the work of a repository left a commit.
 - Say which steps a change needs: those matching a changed file plus any prerequisites pulled in through `needs` (`after` orders steps when both run without pulling skipped steps in), optionally sliced to a subset with `only` and inspectable as a JSON execution plan (`plan`).
@@ -126,7 +126,7 @@ fn main() -> Result<(), Vec<String>> {
     let texts = |texts: &[&str]| -> Vec<String> { texts.iter().map(|one| one.to_string()).collect() };
     let step = |run: &[&str], files: &[&str], needs: &[&str], after: &[&str]| Step {
         run: texts(run),
-        files: texts(files),
+        files: Some(texts(files)),
         needs: texts(needs),
         after: texts(after),
         ..Step::default()
@@ -164,7 +164,7 @@ fn main() -> Result<(), Vec<String>> {
                 "licence".to_owned(),
                 Step {
                     exec: texts(&["test", "-s", "LICENCE"]),
-                    files: texts(&["LICENCE"]),
+                    files: Some(texts(&["LICENCE"])),
                     ..Step::default()
                 },
             ),

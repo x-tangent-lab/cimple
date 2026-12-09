@@ -1878,6 +1878,122 @@ fn cli_supports_dynamic_each() {
     );
 }
 
+/// CLI end-to-end test for composable `[template.<name>]` definitions:
+/// multi-template `use`, nested inheritance, required `params` + defaulted `with`,
+/// `files`/`needs`/`meta` merging, `allow_failure = false` override, template +
+/// `matrix`, CLI `with` override, and refusal of missing required params.
+#[test]
+fn cli_supports_step_templates() {
+    let folder = repository("step-templates");
+    write(
+        &folder,
+        &[
+            (
+                "cimple.toml",
+                "[defaults.meta]\n\
+                 tier = \"ci\"\n\
+                 \n\
+                 [template.pkg-check]\n\
+                 params = [\"pkg\"]\n\
+                 with = { flags = \"--fast\" }\n\
+                 run = \"echo check:{{pkg}}:{{flags}}\"\n\
+                 files = [\"packages/{{pkg}}/**\"]\n\
+                 allow_failure = true\n\
+                 \n\
+                 [template.gpu-runner]\n\
+                 meta = { pool = \"gpu\" }\n\
+                 timeout = \"10m\"\n\
+                 \n\
+                 [template.svc-check]\n\
+                 use = \"pkg-check\"\n\
+                 params = [\"svc\"]\n\
+                 with = { pkg = \"svc-{{svc}}\" }\n\
+                 \n\
+                 [step.check-vision]\n\
+                 use = [\"pkg-check\", \"gpu-runner\"]\n\
+                 with = { pkg = \"vision\" }\n\
+                 files = [\"shared/cuda/**\"]\n\
+                 allow_failure = false\n\
+                 \n\
+                 [step.check-api]\n\
+                 use = \"svc-check\"\n\
+                 with = { svc = \"api\" }\n\
+                 \n\
+                 [step.check-matrix]\n\
+                 use = \"pkg-check\"\n\
+                 [step.check-matrix.matrix.axes]\n\
+                 pkg = [\"auth\", \"web\"]\n",
+            ),
+            ("packages/vision/a.txt", "v1\n"),
+            ("packages/svc-api/a.txt", "v1\n"),
+            ("packages/auth/a.txt", "v1\n"),
+            ("packages/web/a.txt", "v1\n"),
+            ("shared/cuda/k.txt", "v1\n"),
+        ],
+    );
+    commit(&folder);
+
+    // Changing `shared/cuda/k.txt` triggers only `check-vision` (appended `files`),
+    // carrying merged `meta` (`tier = ci`, `pool = gpu`) and CLI `with.flags` override.
+    write(&folder, &[("shared/cuda/k.txt", "v2\n")]);
+    let planned = cimple(&folder, &["plan", "-c", "cimple.toml", "--base", "main"]);
+    assert_eq!(
+        planned.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&planned.stderr)
+    );
+    let plan: cimple::Plan = serde_json::from_slice(&planned.stdout).expect("valid plan JSON");
+    assert_eq!(plan.order, ["check-vision"]);
+    assert_eq!(plan.steps["check-vision"].meta["tier"], "ci");
+    assert_eq!(plan.steps["check-vision"].meta["pool"], "gpu");
+
+    // `run --everything` with CLI override on `with.flags` executes all expanded steps.
+    let ran = cimple(
+        &folder,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--everything",
+            "--step.check-vision.with.flags=--strict",
+        ],
+    );
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(out.contains("check:vision:--strict"), "{out}");
+    assert!(out.contains("check:svc-api:--fast"), "{out}");
+    assert!(out.contains("check:auth:--fast"), "{out}");
+    assert!(out.contains("check:web:--fast"), "{out}");
+
+    // Missing required parameter exits 125 with a clear diagnostic.
+    write(
+        &folder,
+        &[(
+            "bad.toml",
+            "[template.t]\n\
+             params = [\"pkg\"]\n\
+             run = \"echo {{pkg}}\"\n\
+             files = [\"**\"]\n\
+             [step.broken]\n\
+             use = \"t\"\n",
+        )],
+    );
+    let bad = cimple(&folder, &["plan", "-c", "bad.toml", "--everything"]);
+    assert_eq!(bad.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr)
+            .contains("`broken` is missing required template parameter `pkg`"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
 /// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the
 /// child process tree of running steps without leaving orphans.
 #[cfg(unix)]

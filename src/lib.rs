@@ -10,10 +10,11 @@
 //!    [`root`] locates the git repository root and [`changed`] lists paths
 //!    differing from the merge-base with a commit.
 //! 2. **Describe and validate steps**:
-//!    Build [`Step`] definitions (with shell `run` or no-shell `exec`, ordered
-//!    `files` patterns, hard `needs`, soft `after`, `dir`, `env`, `timeout`,
-//!    `retries`, `allow_failure`, `meta`, optional runtime [`Guard`], optional
-//!    dynamic [`Each`] fan-out ([`EachFormat`], [`FieldType`]), and optional
+//!    Build [`Step`] definitions (with optional composable [`Template`]s via
+//!    `use`/`with`, shell `run` or no-shell `exec`, ordered `files` patterns,
+//!    hard `needs`, soft `after`, `dir`, `env`, `timeout`, `retries`,
+//!    `allow_failure`, `meta`, optional runtime [`Guard`], optional dynamic
+//!    [`Each`] fan-out ([`EachFormat`], [`FieldType`]), and optional
 //!    [`Matrix`] / [`MatrixAxis`] parameter matrices), optional end-of-run
 //!    [`FinallyStep`] steps
 //!    ([`FinallyOn`]), shared [`Defaults`], named file sets (`[files]`), and
@@ -61,5 +62,5 @@ pub use crate::plan::{Plan, Selection, StepPlan};
 pub use crate::run::{Cancel, End, Report, RunOptions, StepResult, StepStatus, Stream, Told};
 pub use crate::steps::{
     Defaults, Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard, Matrix,
-    MatrixAxis, Need, Step, Steps,
+    MatrixAxis, Need, Step, Steps, Template,
 };

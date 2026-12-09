@@ -171,7 +171,9 @@ impl Steps {
             .copied()
             .filter(|name| self.finally_on(name) == Some(FinallyOn::Always))
             .collect();
-        let main_can_fail = main_set.iter().any(|name| !self.all()[*name].allow_failure);
+        let main_can_fail = main_set
+            .iter()
+            .any(|name| !self.all()[*name].allows_failure());
         let failure_set: BTreeSet<&str> = needed_raw
             .iter()
             .copied()
@@ -199,7 +201,7 @@ impl Steps {
                     dir: step.dir.clone(),
                     env: step.env.clone(),
                     retries: step.retries.unwrap_or(0),
-                    allow_failure: step.allow_failure,
+                    allow_failure: step.allows_failure(),
                     guard_skip: guard_active
                         .then(|| self.guard_skip(name).expect("validated").clone()),
                     each: step.each.clone(),
@@ -443,10 +445,10 @@ impl Steps {
         let fail_cleanup_ordered = order::dag(&fail_cleanup_set, self.waits());
         let always_can_fail = always_set
             .iter()
-            .any(|name| !self.all()[*name].allow_failure);
+            .any(|name| !self.all()[*name].allows_failure());
         let fail_cleanup_can_fail = fail_cleanup_set
             .iter()
-            .any(|name| !self.all()[*name].allow_failure);
+            .any(|name| !self.all()[*name].allows_failure());
 
         let phase_can_skip_directly = |ordered: &[Scheduled<'_>]| -> bool {
             ordered.len() == 1
@@ -799,7 +801,7 @@ fn step_machine(
         work(step),
         timeout,
         step.retries.unwrap_or(0),
-        step.allow_failure,
+        step.allows_failure(),
         guard,
     )
 }
@@ -1358,7 +1360,7 @@ fn build_each_step_machine(
         worker_step,
         timeout,
         step.retries.unwrap_or(0),
-        step.allow_failure,
+        step.allows_failure(),
         None,
     );
 
@@ -1381,7 +1383,7 @@ fn build_each_step_machine(
     let mut states = Vec::new();
     let has_guard = guard.is_some();
     if let Some(g) = guard {
-        let (guard_state, _, _) = build_guard_state(g, step.allow_failure, "discover");
+        let (guard_state, _, _) = build_guard_state(g, step.allows_failure(), "discover");
         states.push(guard_state);
     }
 
@@ -1396,7 +1398,7 @@ fn build_each_step_machine(
                 fields: None,
                 bind: None,
             }],
-            target: if step.allow_failure {
+            target: if step.allows_failure() {
                 allowed_end()
             } else {
                 timed_out_end()
@@ -1427,7 +1429,7 @@ fn build_each_step_machine(
         },
         place: Place::default(),
     });
-    if step.allow_failure {
+    if step.allows_failure() {
         discover_arms.push(Arm {
             early: false,
             patterns: vec![Pattern::Outcome {
@@ -1544,7 +1546,7 @@ fn build_each_step_machine(
         },
         place: Place::default(),
     }];
-    if !step.allow_failure {
+    if !step.allows_failure() {
         fan_arms.push(Arm {
             early: false,
             patterns: vec![Pattern::Outcome {
@@ -1584,7 +1586,7 @@ fn build_each_step_machine(
             fields: None,
         });
     }
-    if step.allow_failure {
+    if step.allows_failure() {
         end_types.push(TypeExpression::Outcome {
             head: Head::Ok,
             fields: Some(vec![TypeField::Literal(Literal::Word(
@@ -2051,6 +2053,7 @@ fn render_for_machine(text: &str, targets: &BTreeMap<String, String>, is_command
     for seg in parse_template(text) {
         match seg {
             Segment::Literal(lit) => out.push_str(&lit.replace("{{", "{{{{")),
+            Segment::Escaped => out.push_str("{{{{"),
             Segment::Param(name) => {
                 let target = &targets[name];
                 if is_command {
@@ -2103,6 +2106,7 @@ fn work_template_commands(
                             let quoted = lit.replace('\'', "'\\''");
                             rendered.push_str(&quoted.replace("{{", "{{{{"));
                         }
+                        Segment::Escaped => rendered.push_str("{{{{"),
                         Segment::Param(name) => {
                             let target = &targets[name];
                             if is_command {
@@ -2208,6 +2212,7 @@ mod tests {
                 let needs = (0..count).filter(|&other| waits[step][other]);
                 let step_of = Step {
                     run: vec!["true".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     needs: needs.map(|other| NAMES[other].to_owned()).collect(),
                     ..Step::default()
                 };
@@ -2310,6 +2315,7 @@ mod tests {
         let steps = needs.into_iter().map(|(name, needs, timeout, retries)| {
             let step = Step {
                 run: vec!["true".to_owned()],
+                files: Some(vec!["**".to_owned()]),
                 needs: needs.into_iter().map(str::to_owned).collect(),
                 timeout: timeout.map(str::to_owned),
                 retries: Some(retries),
@@ -2353,7 +2359,7 @@ mod tests {
     fn matrix_steps_compile_to_parameterized_machines_and_run() {
         let run_mat = Step {
             run: vec!["printf '%s|%s|%s' {{mode}} '{{{{mode}}' '{{.Go}}'".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             timeout: Some("5s".to_owned()),
             retries: Some(1),
             matrix: Matrix {
@@ -2368,7 +2374,7 @@ mod tests {
 
         let exec_mat = Step {
             exec: vec!["printf".to_owned(), "%s".to_owned(), "{{msg}}".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             matrix: Matrix {
                 axes: BTreeMap::from([(
                     "msg".to_owned(),
@@ -2384,7 +2390,7 @@ mod tests {
 
         let env_only = Step {
             run: vec!["printf '%s' \"$VAL\"".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             env: BTreeMap::from([("VAL".to_owned(), "{{item}}".to_owned())]),
             matrix: Matrix {
                 axes: BTreeMap::from([(
@@ -2401,7 +2407,7 @@ mod tests {
                 "printf '%s' \"{{text}}\"".to_owned(),
                 "printf '!'".to_owned(),
             ],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             matrix: Matrix {
                 axes: BTreeMap::from([(
                     "text".to_owned(),
@@ -2486,7 +2492,7 @@ mod tests {
             run: vec![
                 "ROW=keep; printf '%s|%s|%s' \"$ROW\" '{{build-type}}' '{{type}}'".to_owned(),
             ],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             matrix: Matrix {
                 rows: BTreeMap::from([
                     (
@@ -2517,7 +2523,7 @@ mod tests {
                 "{{markers}}".to_owned(),
                 "{{workers}}".to_owned(),
             ],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             matrix: Matrix {
                 axes: BTreeMap::from([(
                     "os".to_owned(),
@@ -2597,7 +2603,7 @@ mod tests {
         //    also verify a step literally named `guard` works cleanly.
         let mut a = Step {
             run: vec!["echo should-not-run".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             guard: Some(Guard {
                 run: vec!["exit 1".to_owned()],
                 ..Guard::default()
@@ -2606,24 +2612,24 @@ mod tests {
         };
         let b = Step {
             run: vec!["echo b-should-not-run".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             needs: vec!["a".to_owned()],
             ..Step::default()
         };
         let c = Step {
             run: vec!["echo c-should-not-run".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             needs: vec!["b".to_owned()],
             ..Step::default()
         };
         let sib = Step {
             run: vec!["echo sib-ok".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             ..Step::default()
         };
         let named_guard = Step {
             run: vec!["echo ran-guard-step".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             guard: Some(Guard {
                 run: vec!["exit 0".to_owned()],
                 ..Guard::default()
@@ -2644,7 +2650,7 @@ mod tests {
                     FinallyStep {
                         on: FinallyOn::Always,
                         run: vec!["echo cleaned".to_owned()],
-                        files: vec!["**".to_owned()],
+                        files: Some(vec!["**".to_owned()]),
                         ..FinallyStep::default()
                     },
                 ),
@@ -2653,7 +2659,7 @@ mod tests {
                     FinallyStep {
                         on: FinallyOn::Failure,
                         run: vec!["echo failed-only".to_owned()],
-                        files: vec!["**".to_owned()],
+                        files: Some(vec!["**".to_owned()]),
                         ..FinallyStep::default()
                     },
                 ),
@@ -2705,7 +2711,7 @@ mod tests {
                 "out-skip".to_owned(),
                 Step {
                     run: vec!["echo nope".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     guard: Some(Guard {
                         run: vec!["echo false".to_owned()],
                         skip_on: vec!["output:false".to_owned()],
@@ -2718,7 +2724,7 @@ mod tests {
                 "out-run".to_owned(),
                 Step {
                     run: vec!["echo ran".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     guard: Some(Guard {
                         run: vec!["echo true".to_owned()],
                         skip_on: vec!["output:false".to_owned()],
@@ -2731,7 +2737,7 @@ mod tests {
                 "out-crash".to_owned(),
                 Step {
                     run: vec!["echo nope".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     guard: Some(Guard {
                         run: vec!["exit 1".to_owned()],
                         skip_on: vec!["output:false".to_owned()],
@@ -2744,7 +2750,7 @@ mod tests {
                 "any-skip".to_owned(),
                 Step {
                     run: vec!["echo nope".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     guard: Some(Guard {
                         run: vec!["exit 42".to_owned()],
                         skip_on: vec!["exit:1+".to_owned()],
@@ -2757,7 +2763,7 @@ mod tests {
                 "any-timeout".to_owned(),
                 Step {
                     run: vec!["echo nope".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     guard: Some(Guard {
                         run: vec!["sleep 5".to_owned()],
                         timeout: Some("80ms".to_owned()),
@@ -2771,8 +2777,8 @@ mod tests {
                 "allowed-guard".to_owned(),
                 Step {
                     run: vec!["echo nope".to_owned()],
-                    files: vec!["**".to_owned()],
-                    allow_failure: true,
+                    files: Some(vec!["**".to_owned()]),
+                    allow_failure: Some(true),
                     guard: Some(Guard {
                         run: vec!["exit 7".to_owned()],
                         ..Guard::default()
@@ -2784,7 +2790,7 @@ mod tests {
                 "retried-guarded".to_owned(),
                 Step {
                     run: vec!["exit 1".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     retries: Some(1),
                     guard: Some(Guard {
                         run: vec!["exit 0".to_owned()],
@@ -2829,7 +2835,7 @@ mod tests {
                 "skip-fast".to_owned(),
                 Step {
                     run: vec!["echo nope".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     guard: Some(Guard {
                         run: vec!["exit 1".to_owned()],
                         ..Guard::default()
@@ -2841,7 +2847,7 @@ mod tests {
                 "slow-ok".to_owned(),
                 Step {
                     run: vec!["sleep 0.05; echo ok".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     ..Step::default()
                 },
             ),
@@ -2881,7 +2887,7 @@ mod tests {
         let retry_flag = temp.join("retry-once.flag");
         let list_step = Step {
             run: vec!["printf 'pkg:%s' '{{pkg}}'".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             each: Some(Each {
                 run: vec!["printf '[\"alpha\",\"beta\",\"gamma\"]'".to_owned()],
                 exec: Vec::new(),
@@ -2894,7 +2900,7 @@ mod tests {
         };
         let records_step = Step {
             run: vec!["ITEM=keep; printf '%s|%s|%s' \"$ITEM\" '{{path}}' '{{workers}}'".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             each: Some(Each {
                 run: vec![
                     "printf '[{\"path\":\"a\",\"workers\":4},{\"path\":\"b\",\"workers\":2}]'"
@@ -2913,7 +2919,7 @@ mod tests {
         };
         let empty_step = Step {
             exec: vec!["printf".to_owned(), "%s".to_owned(), "{{item}}".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             each: Some(Each {
                 run: vec!["printf '[]'".to_owned()],
                 exec: Vec::new(),
@@ -2926,7 +2932,7 @@ mod tests {
         };
         let guarded_each = Step {
             run: vec!["echo '{{item}}'".to_owned()],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             guard: Some(Guard {
                 run: vec!["exit 1".to_owned()],
                 ..Guard::default()
@@ -2947,7 +2953,7 @@ mod tests {
                 retry_flag.display(),
                 retry_flag.display(),
             )],
-            files: vec!["**".to_owned()],
+            files: Some(vec!["**".to_owned()]),
             retries: Some(1),
             each: Some(Each {
                 run: vec!["printf '[\"solid\",\"flaky\"]'".to_owned()],
@@ -2973,7 +2979,7 @@ mod tests {
                 FinallyStep {
                     on: FinallyOn::Always,
                     run: vec!["echo clean:{{item}}".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     each: Some(Each {
                         run: vec!["printf '[\"one\"]'".to_owned()],
                         exec: Vec::new(),
@@ -3045,7 +3051,7 @@ mod tests {
                 "bad-json".to_owned(),
                 Step {
                     run: vec!["echo '{{item}}'".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     each: Some(Each {
                         run: vec!["printf 'not json'".to_owned()],
                         exec: Vec::new(),
@@ -3061,7 +3067,7 @@ mod tests {
                 "after-bad".to_owned(),
                 Step {
                     run: vec!["echo nope".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     needs: vec!["bad-json".to_owned()],
                     ..Step::default()
                 },
@@ -3070,7 +3076,7 @@ mod tests {
                 "bad-field".to_owned(),
                 Step {
                     run: vec!["echo '{{path}}:{{workers}}'".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     each: Some(Each {
                         run: vec!["printf '[{\"path\":\"a\",\"workers\":\"four\"}]'".to_owned()],
                         exec: Vec::new(),
@@ -3089,7 +3095,7 @@ mod tests {
                 "missing-field".to_owned(),
                 Step {
                     run: vec!["echo '{{path}}'".to_owned()],
-                    files: vec!["**".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
                     each: Some(Each {
                         run: vec!["printf '[{\"path\":\"a\"}]'".to_owned()],
                         exec: Vec::new(),
@@ -3108,8 +3114,8 @@ mod tests {
                 "allowed-bad".to_owned(),
                 Step {
                     run: vec!["echo '{{item}}'".to_owned()],
-                    files: vec!["**".to_owned()],
-                    allow_failure: true,
+                    files: Some(vec!["**".to_owned()]),
+                    allow_failure: Some(true),
                     each: Some(Each {
                         run: vec!["printf '[1, 2]'".to_owned()],
                         exec: Vec::new(),
@@ -3167,7 +3173,7 @@ mod tests {
             "shards".to_owned(),
             Step {
                 run: vec!["if [ '{{item}}' = 'fail' ]; then exit 3; else sleep 5; fi".to_owned()],
-                files: vec!["**".to_owned()],
+                files: Some(vec!["**".to_owned()]),
                 each: Some(Each {
                     run: vec!["printf '[\"fail\",\"slow\"]'".to_owned()],
                     exec: Vec::new(),
