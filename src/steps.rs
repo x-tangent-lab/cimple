@@ -24,6 +24,7 @@ const KEPT: [&str; 5] = ["all", "fail-fast", "use", "as", "type"];
 /// or paths).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum MatrixAxis {
     /// Plain list of values; each value is both the step-name suffix and the
     /// substituted value (for example `["linux", "mac"]`).
@@ -71,6 +72,7 @@ impl Matrix {
 /// Expected JSON output format of a step's dynamic [`Each`] discovery command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum EachFormat {
     /// A JSON array of strings (for example `["pkg-a", "pkg-b"]`), bound to
     /// [`Each::item`] (default `"item"`).
@@ -83,6 +85,7 @@ pub enum EachFormat {
 /// Type of a field inside an [`EachFormat::JsonRecords`] JSON object.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum FieldType {
     /// JSON string (`Text` in `machine`).
     #[default]
@@ -469,6 +472,7 @@ pub struct Defaults {
 /// When an end-of-run `[finally.<name>]` step runs after the main phase.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum FinallyOn {
     /// Run after the main phase finishes whether it passed or failed (default).
     #[default]
@@ -593,6 +597,7 @@ pub struct Description {
 /// Fully resolved concrete definition of one step (with `[defaults]`,
 /// `[template.*]`, `[groups]`, and `matrix` expanded), serializable as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ResolvedStep {
     /// Shell command(s) run in one `/bin/sh` (omitted from JSON when `exec` is used).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -641,6 +646,7 @@ pub struct ResolvedStep {
 /// Complete resolved view of a validated description, returned by
 /// [`Steps::resolved`] and printed by `cimple show`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Resolved {
     /// Wire-format schema version ([`SCHEMA_VERSION`]).
     #[serde(default = "default_schema_version")]
@@ -670,6 +676,7 @@ fn is_false(value: &bool) -> bool {
 
 /// Why a change needs a step, returned by [`Steps::needed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Need<'a> {
     /// Changed files that directly matched the step's `files` rules, in input order.
     pub files: Vec<&'a str>,

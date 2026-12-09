@@ -12,6 +12,7 @@ use crate::steps::{Description, Steps};
 ///
 /// Returned by [`check_description`] and printed by `cimple check --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CheckReport {
     /// Wire-format schema version ([`SCHEMA_VERSION`]).
     #[serde(default = "default_schema_version")]

@@ -42,6 +42,7 @@ impl Cancel {
 
 /// Which output stream of a step produced a [`Told::Line`] event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stream {
     /// Standard output (`stdout`).
     Stdout,
@@ -50,7 +51,12 @@ pub enum Stream {
 }
 
 /// Execution options for [`Made::run_with`] and [`Made::run_report`].
+///
+/// Construct with [`RunOptions::new`] (or [`RunOptions::default`]) and
+/// configure via the builder methods ([`dir`](Self::dir), [`jobs`](Self::jobs),
+/// [`logs`](Self::logs), [`stream`](Self::stream), [`cancel`](Self::cancel)).
 #[derive(Default)]
+#[non_exhaustive]
 pub struct RunOptions<'a> {
     /// Base working directory (repository root). Defaults to the current folder.
     /// Individual steps with `dir` run relative to this directory.
@@ -65,11 +71,51 @@ pub struct RunOptions<'a> {
     pub cancel: Option<&'a Cancel>,
 }
 
+impl<'a> RunOptions<'a> {
+    /// Creates default execution options (current folder, unlimited concurrency,
+    /// buffered output, no log files, and no cancellation handle).
+    pub fn new() -> RunOptions<'a> {
+        RunOptions::default()
+    }
+
+    /// Sets the base working directory (repository root).
+    pub fn dir(mut self, dir: &'a Path) -> Self {
+        self.dir = Some(dir);
+        self
+    }
+
+    /// Caps how many steps run concurrently (`0` means unlimited).
+    pub fn jobs(mut self, jobs: usize) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Sets the folder where per-step stdout and stderr logs are written.
+    pub fn logs(mut self, logs: &'a Path) -> Self {
+        self.logs = Some(logs);
+        self
+    }
+
+    /// Enables or disables live [`Told::Line`] streaming.
+    pub fn stream(mut self, stream: bool) -> Self {
+        self.stream = stream;
+        self
+    }
+
+    /// Attaches a [`Cancel`] handle to abort the run and terminate active child
+    /// process groups.
+    pub fn cancel(mut self, cancel: &'a Cancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
 /// How a scheduled step ended during [`Made::run`] or [`Made::run_with`].
 ///
 /// For a report that covers every step in the description (including
 /// [`StepStatus::NotNeeded`]), see [`Made::run_report`] and [`StepStatus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum End {
     /// Its command ended with status 0.
     Passed,
@@ -93,6 +139,7 @@ pub enum End {
 /// `"skipped"`, `"blocked"`, or `"not-needed"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum StepStatus {
     /// Its command ended with status 0.
     Passed,
@@ -117,6 +164,7 @@ pub enum StepStatus {
 /// `timed_out` (when `false`), `exit_status` (when `None`), and empty `meta`
 /// are omitted from JSON output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StepResult {
     /// Final outcome of the step.
     pub status: StepStatus,
@@ -158,6 +206,7 @@ pub struct StepResult {
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Report {
     /// Wire-format schema version ([`SCHEMA_VERSION`]).
     #[serde(default = "default_schema_version")]
@@ -337,6 +386,7 @@ fn json_kind(value: &serde_json::Value) -> &'static str {
 /// Events are serialized behind a mutex so two concurrent steps never invoke
 /// the callback at the same time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Told<'a> {
     /// A step started running an attempt.
     Started {
@@ -1074,13 +1124,7 @@ mod tests {
         let mut outputs = BTreeMap::new();
         let ends = made
             .run_with(
-                &RunOptions {
-                    dir: Some(&dir),
-                    jobs: Some(1),
-                    logs: Some(&logs),
-                    stream: true,
-                    cancel: None,
-                },
+                &RunOptions::new().dir(&dir).jobs(1).logs(&logs).stream(true),
                 |told| match told {
                     Told::Line { step, stream, line } => {
                         lines.push((step.to_owned(), stream, line.to_owned()));

@@ -338,18 +338,22 @@ fn act(
                 }
             }
         }
+        _ => {}
     }
     let report = match &made {
         Some(made) => {
             let cancel = Cancel::new();
             let guard = signals::Guard::install(cancel.clone());
-            let run_options = RunOptions {
-                dir: Some(&work_dir),
-                jobs: controls.jobs,
-                logs: controls.logs.as_deref(),
-                stream: controls.stream,
-                cancel: Some(&cancel),
-            };
+            let mut run_options = RunOptions::new()
+                .dir(&work_dir)
+                .stream(controls.stream)
+                .cancel(&cancel);
+            if let Some(jobs) = controls.jobs {
+                run_options = run_options.jobs(jobs);
+            }
+            if let Some(logs) = controls.logs.as_deref() {
+                run_options = run_options.logs(logs);
+            }
             let stream = controls.stream;
             let ran = made.run_report(&steps, &run_options, |event| told(event, stream));
             if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
@@ -378,6 +382,7 @@ fn act(
             StepStatus::Skipped => "skipped",
             StepStatus::Blocked => "blocked",
             StepStatus::NotNeeded => "not needed",
+            _ => "unknown",
         };
         say!("    {name:width$}  {end}");
     }
@@ -521,6 +526,7 @@ fn told(told: Told, streamed: bool) {
                 }
             }
         }
+        _ => {}
     }
 }
 

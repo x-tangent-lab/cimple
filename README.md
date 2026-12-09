@@ -15,7 +15,7 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 
 ## The command
 
-- `cimple run` says what changed and which steps are needed, runs them, and says how each step ended: passed, failed, blocked or not needed.
+- `cimple run` says what changed and which steps are needed, runs them, and says how each step ended: passed, failed, failed (allowed), skipped, blocked, or not needed.
 - `cimple plan` prints the execution plan (selection, topological order, parallel waves, match reasons, and direct wait edges) as versioned JSON (`schema_version = 1`), without running anything.
 - `cimple machine` prints the machine that a run would run.
 - `cimple check [--json]` validates the description and compiled machines offline (no git repository or `--base` required, no commands executed), printing diagnostics to stderr or structured JSON with `--json`.
