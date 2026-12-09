@@ -2,7 +2,7 @@
 
 Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs.
 
-This describes cimple as it is on `main` on 7 December 2026 (`v0.1.0`). It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
+This describes cimple as it is on `main` on 9 December 2026. It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
 
 ## Scope
 
@@ -212,8 +212,9 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 
 - A step passes when its command ends with status 0.
 - It fails when its command ends with another status, times out, is ended by a signal, or cannot start (after exhausting any `retries`). When `allow_failure` is `true`, that failure is recorded as `allowed-failure` instead and does not fail the run, trigger `--fail-fast`, trigger `finally` `on = "failure"` steps, or block dependents.
+- It is skipped when its runtime `guard` matched `skip_on`, or when a hard prerequisite in its `needs` was skipped.
 - It is blocked when a step that it waits for failed or was blocked, or when `fail_fast` stopped the run before it finished.
-- So each step of a description ends as one of five: passed, failed, allowed failure, blocked, not needed.
+- So each step of a description ends as one of six: passed, failed, allowed failure, skipped, blocked, not needed.
 - One thing is told at a time: a step start, a streamed line (when `stream` is `true`), a retry notice, or a step end with its duration and (when buffered) what it wrote, whole. Two steps are never mixed mid-line.
 - What a step wrote is two texts, its output and its errors, each without its last line break. The order between the two is lost unless combined (`2>&1`) or streamed (`stream = true`).
 - `jobs` caps how many steps run concurrently (`RunOptions.concurrency`). `logs` writes per-step stdout/stderr files via `machine::Running.logs`.
@@ -226,13 +227,13 @@ With `package` needing both `tests` and `docs`, `check` becomes `check = all(for
 - Every step needed: `==> every step is needed:` and why. The reason is one of "`everything` is set", "git cannot say what changed since `<base>`", and "`<file>` of the description changed".
 - Otherwise the files: `==> no file changed since` and the commit, or `==> 1 file changed since` or `==> 3 files changed since` and the commit, then one line for each file, after four spaces.
 - When `only` is non-empty: `==> restricted to: <names>`.
-- Then one line for each step, in the order of the names: `==> lints is needed by Cargo.lock` (with `and 2 more` when other files match too), `==> api-build is needed for end-to-end` (with `and 1 more` when pulled in by multiple steps via `needs` and matching no file directly), or `==> format is not needed`.
+- Then one line for each step, in the order of the names: `==> lints is needed by Cargo.lock` (with `and 2 more` when other files match too), `==> api-build is needed for end-to-end` (with `and 1 more` when pulled in by multiple steps via `needs` and matching no file directly), `==> suite is guarded by deps.lock` (when only `guard.files` matched), or `==> format is not needed`.
 - When no step is needed: `==> no step is needed: nothing is to run`.
 - `==> lints started` (or `==> lints started (attempt 2)` on retries).
 - With `stream = true`: `[<step>] <line>` as each line arrives.
 - On a failed attempt with retries remaining: `==> lints failed with status 1 (12ms), retrying (1/3)`.
-- When a step ends: `==> lints passed (12ms)`, `==> lints timed out (10.0s)`, `==> lints failed with status 1 (15ms)`, or `==> lints failed (15ms)` (with ` [allowed]` when `allow_failure` is `true`). When `stream` is `false`, its output then its errors follow when non-empty.
-- At the end, `==> how each step ended (<total>):` and one line for each step of the description: four spaces, its name, and one of `passed`, `failed`, `failed (allowed)`, `blocked`, `not needed`.
+- When a step ends: `==> lints passed (12ms)`, `==> suite skipped (4ms)`, `==> lints timed out (10.0s)`, `==> lints failed with status 1 (15ms)`, or `==> lints failed (15ms)` (with ` [allowed]` when `allow_failure` is `true`). When `stream` is `false`, its output then its errors follow when non-empty.
+- At the end, `==> how each step ended (<total>):` and one line for each step of the description: four spaces, its name, and one of `passed`, `failed`, `failed (allowed)`, `skipped`, `blocked`, `not needed`.
 - What it cannot do is said on its standard error, one line for each thing, after `cimple:`.
 - When its reader has left, the lines are lost and the run goes on.
 
@@ -282,8 +283,10 @@ A program that uses the library can:
 - Decide which steps a change needs, from a list of changed files and with no git, with `Steps::needed`. Each needed step comes with a `Need` naming the changed `files` that matched it and the needed `steps` that pulled it in through `needs`.
 - Build a JSON-serializable execution `Plan` (`Selection`, `StepPlan`, `Plan::to_json`) with `Steps::plan(selection, only)`, capturing topological `order`, parallel `waves`, match reasons (`files`, `pulled_by`), and minimal `waits_for` edges while validating `only` step names.
 - Make the machine of some steps, with `Steps::machine` or `Steps::machine_with(needed, fail_fast)`. It gives a `Made`, with the `text` of the machine file and the `steps` that it holds, or nothing when no step is named.
-- Run it, with `Made::run` (in the current folder), `Made::run_with(&RunOptions { dir, jobs, logs, stream, cancel }, tell)` (returning `BTreeMap<String, End>`), or `Made::run_report(&steps, &options, tell)` (returning a JSON-serializable `Report` with `passed`, `duration_ms`, and per-step `StepResult { status: StepStatus, timed_out, exit_status, attempts, duration_ms }`, plus `Report::not_needed` and `Report::to_json`). `tell` (`impl FnMut(Told) + Send`) is told `Told::Started`, `Told::Line` (when streaming), `Told::Retrying`, and `Told::Ended` (with `end`, `timed_out`, `status`, `output`, `errors`, `duration`), one at a time.
+- Run it, with `Made::run` (in the current folder), `Made::run_with(&options, tell)` (returning `BTreeMap<String, End>`), or `Made::run_report(&steps, &options, tell)` (returning a JSON-serializable `Report` with `schema_version`, `passed`, `duration_ms`, and per-step `StepResult { status: StepStatus, timed_out, exit_status, attempts, duration_ms, meta }`, plus `Report::not_needed` and `Report::to_json`). `RunOptions` is constructed with `RunOptions::new()` / `RunOptions::default()` and configured via `.dir()`, `.jobs()`, `.logs()`, `.stream()`, and `.cancel()`. `tell` (`impl FnMut(Told) + Send`) is told `Told::Started`, `Told::Line` (when streaming), `Told::Retrying`, and `Told::Ended` (with `end`, `timed_out`, `status`, `output`, `errors`, `duration`), one at a time.
 - Ask git for the root of the repository that holds a folder, with `root`, and for the files that changed since the work left a commit, with `changed`, which gives nothing when git cannot say.
+
+All public enums (`End`, `StepStatus`, `Told`, `Stream`, `Selection`, `FinallyOn`, `EachFormat`, `FieldType`, `MatrixAxis`, `SchemaTarget`) and output/options structs (`RunOptions`, `Plan`, `StepPlan`, `Report`, `StepResult`, `Need`, `Made`, `CheckReport`, `Resolved`, `ResolvedStep`) are `#[non_exhaustive]` for forward-compatible `1.x` evolution; input description structs (`Description`, `Step`, `FinallyStep`, `Template`, `Defaults`, `Matrix`, `Guard`, `Each`) remain open for `..Default::default()` construction.
 
 The crate has one feature, `command`, which is on by default: it builds the `cimple` command and brings `clic`. Without it, the library depends on `machine` (with feature `run`), `serde`, and `serde_json`.
 
@@ -312,20 +315,21 @@ It ends with one of four classes of codes:
 - A Unix system, with `git` and `/bin/sh`.
 - The toolchain of `rust-toolchain.toml`, which is 1.100.0.
 - `machine` and `clic` come from private repositories, which the manifest names. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says, so the machine needs a key that reads them.
-- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v0.2.0` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v1.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
+- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v1.0.0` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v2.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
 - CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
-- Released as `v0.1.0` (git tag `v0.1.0`).
+- Latest tagged release: `v0.1.0` (crate version in `Cargo.toml` kept at `0.1.0` pending owner sign-off for `v1.0.0`).
 
-Relevant `machine v0.2.0` contracts that `cimple` relies on:
+Relevant `machine v1.0.0` contracts that `cimple` relies on:
 
-- `all` takes a list of two or more branches (`&`), with optional `< dep` or `< (dep1, dep2)` dependencies referencing earlier branches in topological order; a blocked branch yields `@blocked` without starting, and `all` fails with the root failure. For one step alone, `check = <step>` is emitted without importing `all`.
-- `format_module(&Module)` prints canonical `.machine` text and verifies round-trip parse equivalence.
+- `all` and `fail-fast` take two or more branches (`&`), with optional `< dep` or `< (dep1, dep2)` dependencies referencing earlier branches in topological order; a blocked branch yields `@blocked` without starting, and `all`/`fail-fast` fail with the root failure. For one step alone, `check = <step>` is emitted without importing `all`.
+- `format_module(&Module)` prints canonical `.machine` text and verifies round-trip parse equivalence; `Program::of` loads and `Program::check` statically checks modular programs before `flatten`.
+- Nominal record `type` definitions (`type Name = (field: Text, ...)`) and `for E in ITEMS` dynamic parallel fan-out power coupled `matrix.rows` and runtime `each` discovery.
 - `{{NAME}}` in a command or argument list is interpolated; `{{{{` writes literal `{{`.
 - `$` command lines cannot hold line breaks, strip leading/trailing whitespace, and continue on trailing `\`, so any command with those properties is emitted as `Step::Arguments(["/bin/sh", "-c", ...])`.
 - `Running.dir` runs commands in the given working directory without changing process cwd.
-- `Flat::run_with` + `RunOptions { cancel, .. }` + `ShellOptions { cancel, .. }` isolate each command in its own Unix process group and terminate entire process trees on cancellation.
-- The state name of a one-step machine inside `all(...)` ends with `/<step_name>`.
+- `Flat::run_with` + `RunOptions::new().cancel(...)` + `ShellOptions::new().cancel(...)` isolate each command in its own Unix process group and terminate entire process trees on cancellation.
+- The state name of a one-step machine inside `all(...)` ends with `/<step_name>`, and dynamic `for E in ITEMS` tasks are named `<for_each_state>/<index>/<inner_state>`.
 
 ## Files
 
@@ -435,7 +439,7 @@ The investigation that led here compares about fifty tools, with its sources. It
 ## Not built
 
 - cimple as the check of a repository on a host, with what a pull request and a push give.
-- More examples. Two exist.
+- More examples. Three exist (`one-project`, `monorepo`, `adaptive`).
 
 Left for later, each with why it waits:
 

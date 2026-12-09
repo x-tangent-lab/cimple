@@ -15,6 +15,7 @@ use crate::steps::{FinallyOn, Need, Steps};
 /// `"kind": "changed"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Selection {
     /// Every step in the description was selected as a candidate.
     Everything {
@@ -38,6 +39,7 @@ pub enum Selection {
 /// `guarded: false`, `dynamic: false`, and `wave: None` are omitted when
 /// serialized to JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StepPlan {
     /// Whether this step is scheduled to run.
     pub needed: bool,
@@ -107,6 +109,7 @@ fn is_false(value: &bool) -> bool {
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Plan {
     /// Wire-format schema version ([`SCHEMA_VERSION`]).
     #[serde(default = "default_schema_version")]

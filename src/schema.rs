@@ -17,6 +17,7 @@ pub(crate) fn default_schema_version() -> u32 {
 /// Which JSON Schema [`schema`] generates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum SchemaTarget {
     /// Configuration file schema (`cimple.toml` / JSON config).
     #[default]

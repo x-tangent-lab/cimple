@@ -56,6 +56,7 @@ pub(crate) struct StepMeta {
 /// [`Steps::machine_for_plan`], and executed via [`Made::run`],
 /// [`Made::run_with`], or [`Made::run_report`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Made {
     /// Canonical `.machine` source text formatted by `machine::format_module`.
     pub text: String,
