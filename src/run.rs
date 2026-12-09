@@ -11,6 +11,7 @@ use machine::{RunOptions as MachineRunOptions, Running, ShellOptions, Val};
 use serde::{Deserialize, Serialize};
 
 use crate::made::{Made, WorkRole};
+use crate::schema::{SCHEMA_VERSION, default_schema_version};
 use crate::steps::{Each, EachFormat, FieldType, Steps};
 
 /// A cloneable, thread-safe handle that cancels a run and terminates any
@@ -144,6 +145,7 @@ pub struct StepResult {
 ///
 /// ```json
 /// {
+///   "schema_version": 1,
 ///   "passed": false,
 ///   "duration_ms": 142,
 ///   "steps": {
@@ -157,6 +159,9 @@ pub struct StepResult {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
+    /// Wire-format schema version ([`SCHEMA_VERSION`]).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     /// `true` when no step failed (`blocked` and `not-needed` do not fail a run
     /// on their own, though `blocked` only occurs alongside a failure).
     pub passed: bool,
@@ -188,6 +193,7 @@ impl Report {
             })
             .collect();
         Report {
+            schema_version: SCHEMA_VERSION,
             passed: true,
             duration_ms: millis(duration),
             steps,
@@ -904,6 +910,7 @@ impl Made {
         }
         let passed = !steps.values().any(|step| step.status == StepStatus::Failed);
         Ok(Report {
+            schema_version: SCHEMA_VERSION,
             passed,
             duration_ms: millis(duration),
             steps,

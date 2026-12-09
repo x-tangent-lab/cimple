@@ -16,8 +16,11 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 ## The command
 
 - `cimple run` says what changed and which steps are needed, runs them, and says how each step ended: passed, failed, blocked or not needed.
-- `cimple plan` prints the execution plan (selection, topological order, parallel waves, match reasons, and direct wait edges) as JSON, without running anything.
+- `cimple plan` prints the execution plan (selection, topological order, parallel waves, match reasons, and direct wait edges) as versioned JSON (`schema_version = 1`), without running anything.
 - `cimple machine` prints the machine that a run would run.
+- `cimple check [--json]` validates the description and compiled machines offline (no git repository or `--base` required, no commands executed), printing diagnostics to stderr or structured JSON with `--json`.
+- `cimple show [--only <step|@group>]` prints every fully resolved concrete step (with defaults, templates, groups, and matrices expanded) as versioned JSON without inspecting git or running commands.
+- `cimple schema [--target config|plan|report|show]` prints the canonical Draft 2020-12 JSON Schema for configuration files or JSON outputs without needing a configuration file.
 - `-c` / `--config` loads one or more TOML or JSON files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed (and runs from the current folder if not inside a git repository).
 - Optional controls: `--only <step|@group>` (repeatable; restrict to a subset of steps, matrix templates, or `@group` step groups intersected with needed steps without re-pulling excluded `needs`), `--jobs <n>` (max concurrent steps), `--fail-fast` (cancel remaining steps on first failure), `--stream` (stream `[<step>]` prefixed lines live instead of buffering), `--logs <dir>` (keep per-step stdout/stderr files), and `--results <file>` (write a JSON summary of every step's outcome, exit status, attempts, and duration).
 - Every step is needed too when git cannot say what changed, and when a configuration file of the description changed.

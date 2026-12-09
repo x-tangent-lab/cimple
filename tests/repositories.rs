@@ -1994,6 +1994,176 @@ fn cli_supports_step_templates() {
     );
 }
 
+/// CLI end-to-end test for `check [--json]`, `show [--only ...]`, and
+/// `schema [--target config|plan|report|show]`, verifying all three work
+/// outside a git repository without `--base` or `--everything` and stamp
+/// `schema_version = 1` on JSON outputs.
+#[test]
+fn cli_supports_check_show_and_schema_offline() {
+    let plain = std::env::temp_dir().join(format!("cimple-offline-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&plain);
+    fs::create_dir_all(&plain).expect("folder made");
+    write(
+        &plain,
+        &[
+            (
+                "valid.toml",
+                "[defaults]\n\
+                 timeout = \"5m\"\n\
+                 [defaults.meta]\n\
+                 tier = \"ci\"\n\
+                 \n\
+                 [groups]\n\
+                 checks = [\"lint\", \"pkg\"]\n\
+                 \n\
+                 [template.pkg-test]\n\
+                 params = [\"name\"]\n\
+                 run = \"echo test:{{name}}\"\n\
+                 files = [\"packages/{{name}}/**\"]\n\
+                 \n\
+                 [step.lint]\n\
+                 run = \"echo lint\"\n\
+                 files = [\"**\"]\n\
+                 \n\
+                 [step.pkg]\n\
+                 use = \"pkg-test\"\n\
+                 needs = \"lint\"\n\
+                 [step.pkg.matrix.axes]\n\
+                 name = [\"core\", \"web\"]\n\
+                 \n\
+                 [finally.clean]\n\
+                 on = \"always\"\n\
+                 run = \"echo clean\"\n\
+                 files = [\"**\"]\n",
+            ),
+            (
+                "invalid-semantic.toml",
+                "[step.broken]\n\
+                 use = \"nonexistent\"\n",
+            ),
+            (
+                "invalid-schema.toml",
+                "[step.bad]\n\
+                 run = \"true\"\n\
+                 files = [\"**\"]\n\
+                 unknown_field = true\n",
+            ),
+        ],
+    );
+    let run_no_git = |args: &[&str]| {
+        let mut cmd = alone(env!("CARGO_BIN_EXE_cimple"));
+        cmd.current_dir(&plain)
+            .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+            .args(args);
+        cmd.output().expect("command starts")
+    };
+
+    // 1. `cimple check` valid (text + JSON), invalid semantic (text + JSON), invalid parse (JSON).
+    let ok_text = run_no_git(&["check", "-c", "valid.toml"]);
+    assert_eq!(ok_text.status.code(), Some(0));
+    assert!(ok_text.stderr.is_empty());
+
+    let ok_json = run_no_git(&["check", "--json", "-c", "valid.toml"]);
+    assert_eq!(ok_json.status.code(), Some(0));
+    let report: cimple::CheckReport =
+        serde_json::from_slice(&ok_json.stdout).expect("valid check JSON");
+    assert_eq!(report.schema_version, cimple::SCHEMA_VERSION);
+    assert!(report.valid);
+    assert_eq!(report.steps, ["clean", "lint", "pkg-core", "pkg-web"]);
+    assert!(report.diagnostics.is_empty());
+
+    let bad_text = run_no_git(&["check", "-c", "invalid-semantic.toml"]);
+    assert_eq!(bad_text.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&bad_text.stderr).contains("uses template `nonexistent`"),
+        "{}",
+        String::from_utf8_lossy(&bad_text.stderr)
+    );
+
+    let bad_json = run_no_git(&["check", "--json", "-c", "invalid-semantic.toml"]);
+    assert_eq!(bad_json.status.code(), Some(125));
+    let bad_report: cimple::CheckReport =
+        serde_json::from_slice(&bad_json.stdout).expect("valid error check JSON");
+    assert_eq!(bad_report.schema_version, cimple::SCHEMA_VERSION);
+    assert!(!bad_report.valid);
+    assert!(
+        bad_report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("uses template `nonexistent`")),
+        "{bad_report:?}"
+    );
+
+    let bad_schema = run_no_git(&["check", "--json", "-c", "invalid-schema.toml"]);
+    assert_eq!(bad_schema.status.code(), Some(125));
+    let parse_report: cimple::CheckReport =
+        serde_json::from_slice(&bad_schema.stdout).expect("parse error still emits JSON");
+    assert!(!parse_report.valid);
+    assert!(!parse_report.diagnostics.is_empty());
+
+    // 2. `cimple show` full and filtered with `--only`.
+    let shown = run_no_git(&["show", "-c", "valid.toml"]);
+    assert_eq!(shown.status.code(), Some(0));
+    let resolved: cimple::Resolved =
+        serde_json::from_slice(&shown.stdout).expect("valid resolved JSON");
+    assert_eq!(resolved.schema_version, cimple::SCHEMA_VERSION);
+    assert_eq!(resolved.steps.len(), 4);
+    assert_eq!(resolved.steps["pkg-core"].run, ["echo test:core"]);
+    assert_eq!(resolved.steps["pkg-core"].files, ["packages/core/**"]);
+    assert_eq!(resolved.steps["pkg-core"].needs, ["lint"]);
+    assert_eq!(resolved.steps["pkg-core"].timeout.as_deref(), Some("5m"));
+    assert_eq!(resolved.steps["pkg-core"].meta["tier"], "ci");
+    assert_eq!(
+        resolved.steps["clean"].finally_on,
+        Some(cimple::FinallyOn::Always)
+    );
+
+    let sliced = run_no_git(&["show", "-c", "valid.toml", "--only", "pkg"]);
+    assert_eq!(sliced.status.code(), Some(0));
+    let sliced_resolved: cimple::Resolved =
+        serde_json::from_slice(&sliced.stdout).expect("valid sliced resolved JSON");
+    let names: Vec<&str> = sliced_resolved.steps.keys().map(String::as_str).collect();
+    assert_eq!(names, ["pkg-core", "pkg-web"]);
+
+    // 3. `cimple schema` needs no `-c` config file and supports all four targets.
+    for (args, expected_id) in [
+        (&["schema"][..], "urn:cimple:schema:v1:config"),
+        (
+            &["schema", "--target", "config"][..],
+            "urn:cimple:schema:v1:config",
+        ),
+        (
+            &["schema", "--target", "plan"][..],
+            "urn:cimple:schema:v1:plan",
+        ),
+        (
+            &["schema", "--target", "report"][..],
+            "urn:cimple:schema:v1:report",
+        ),
+        (
+            &["schema", "--target", "show"][..],
+            "urn:cimple:schema:v1:show",
+        ),
+    ] {
+        let out = run_no_git(args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON schema");
+        assert_eq!(
+            doc["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(doc["$id"], expected_id);
+    }
+
+    let _ = fs::remove_dir_all(&plain);
+}
+
 /// Sending `SIGTERM` to `cimple` stops the run with 143 and terminates the
 /// child process tree of running steps without leaving orphans.
 #[cfg(unix)]
