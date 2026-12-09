@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::order;
+use crate::schema::{SCHEMA_VERSION, default_schema_version};
 use crate::steps::{FinallyOn, Need, Steps};
 
 /// How the candidate set of needed steps was selected for a [`Plan`].
@@ -84,6 +85,7 @@ fn is_false(value: &bool) -> bool {
 ///
 /// ```json
 /// {
+///   "schema_version": 1,
 ///   "selection": {
 ///     "kind": "changed",
 ///     "base": "main",
@@ -106,6 +108,9 @@ fn is_false(value: &bool) -> bool {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
+    /// Wire-format schema version ([`SCHEMA_VERSION`]).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     /// How the change was determined (`everything` or `changed`).
     pub selection: Selection,
     /// Sorted, deduplicated `only` step filter when one was applied (omitted
@@ -153,34 +158,7 @@ impl Steps {
         selection: Selection,
         only: impl IntoIterator<Item = &'a str>,
     ) -> Result<Plan, Vec<String>> {
-        let mut wrong = Vec::new();
-        let mut has_only = false;
-        let mut filter: BTreeSet<&str> = BTreeSet::new();
-        for name in only {
-            has_only = true;
-            if let Some(group) = name.strip_prefix('@') {
-                if let Some(members) = self.groups().get(group) {
-                    for member in members {
-                        filter.insert(member.as_str());
-                    }
-                } else {
-                    wrong.push(format!(
-                        "`only` names `@{group}`, and no step group has that name"
-                    ));
-                }
-            } else if let Some((known, _)) = self.all().get_key_value(name) {
-                filter.insert(known.as_str());
-            } else if let Some(instances) = self.templates().get(name) {
-                for instance in instances {
-                    filter.insert(instance.as_str());
-                }
-            } else {
-                wrong.push(format!("`only` names `{name}`, and no step has that name"));
-            }
-        }
-        if !wrong.is_empty() {
-            return Err(wrong);
-        }
+        let filter = self.resolve_only(only)?;
 
         let matched: BTreeMap<&str, Need<'_>> = match &selection {
             Selection::Everything { .. } => BTreeMap::new(),
@@ -191,12 +169,12 @@ impl Steps {
                 .all()
                 .keys()
                 .map(String::as_str)
-                .filter(|name| !has_only || filter.contains(name))
+                .filter(|name| filter.as_ref().is_none_or(|f| f.contains(name)))
                 .collect(),
             Selection::Changed { .. } => matched
                 .keys()
                 .copied()
-                .filter(|name| !has_only || filter.contains(name))
+                .filter(|name| filter.as_ref().is_none_or(|f| f.contains(name)))
                 .collect(),
         };
 
@@ -306,8 +284,11 @@ impl Steps {
             })
             .collect();
 
-        let only = filter.into_iter().map(str::to_owned).collect();
+        let only = filter
+            .map(|f| f.into_iter().map(str::to_owned).collect())
+            .unwrap_or_default();
         Ok(Plan {
+            schema_version: SCHEMA_VERSION,
             selection,
             only,
             order,

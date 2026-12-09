@@ -1,6 +1,7 @@
 //! The `cimple` command: reads steps from configuration files and CLI
-//! options, asks git what changed since a commit, and plans the execution
-//! graph (`plan`), prints the machine (`machine`), or runs the needed steps
+//! options, validates descriptions (`check`), inspects resolved steps (`show`),
+//! emits JSON Schemas (`schema`), asks git what changed since a commit, and
+//! plans (`plan`), prints the machine (`machine`), or runs the needed steps
 //! (`run`), optionally writing a JSON results report.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +13,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cimple::{
-    Cancel, Defaults, Description, End, FinallyStep, Report, RunOptions, Selection, Step,
-    StepStatus, Steps, Template, Told,
+    Cancel, CheckReport, Defaults, Description, End, FinallyStep, Report, RunOptions, SchemaTarget,
+    Selection, Step, StepStatus, Steps, Template, Told, check_description, schema,
 };
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
@@ -61,6 +62,30 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Default, Clic)]
+enum CliSchemaTarget {
+    /// Configuration file schema (`cimple.toml` / JSON config).
+    #[default]
+    Config,
+    /// Execution plan output schema (`cimple plan`).
+    Plan,
+    /// Run report output schema (`cimple run --results <file>`).
+    Report,
+    /// Resolved concrete step view schema (`cimple show`).
+    Show,
+}
+
+impl From<CliSchemaTarget> for SchemaTarget {
+    fn from(target: CliSchemaTarget) -> Self {
+        match target {
+            CliSchemaTarget::Config => SchemaTarget::Config,
+            CliSchemaTarget::Plan => SchemaTarget::Plan,
+            CliSchemaTarget::Report => SchemaTarget::Report,
+            CliSchemaTarget::Show => SchemaTarget::Show,
+        }
+    }
+}
+
 #[derive(Clic)]
 enum Command {
     /// Say what changed and which steps are needed, run them, and say how each ended.
@@ -69,6 +94,19 @@ enum Command {
     Machine,
     /// Print the execution plan for the change as JSON, without running anything.
     Plan,
+    /// Validate the description and compiled machines without inspecting git or running commands.
+    Check {
+        /// Emit validation results as structured JSON.
+        json: bool,
+    },
+    /// Print every fully resolved concrete step as JSON, without inspecting git or running commands.
+    Show,
+    /// Print canonical JSON Schema (Draft 2020-12) for configuration or JSON outputs.
+    Schema {
+        /// Schema target to emit (`config`, `plan`, `report`, or `show`).
+        #[clic(default)]
+        target: CliSchemaTarget,
+    },
 }
 
 /// Prints a line. A reader that has left misses it, and the run goes on.
@@ -145,8 +183,20 @@ fn main() -> ExitCode {
             }))
         }
         Err(error) => {
-            for issue in error.issues() {
-                eprintln!("cimple: {issue}");
+            let raw_args: Vec<String> = env::args().skip(1).collect();
+            let wants_check_json = raw_args.iter().any(|a| a == "check")
+                && raw_args.iter().any(|a| a == "--json" || a == "json=true");
+            if wants_check_json {
+                let diagnostics: Vec<String> =
+                    error.issues().iter().map(ToString::to_string).collect();
+                let report = CheckReport::invalid(diagnostics);
+                if let Ok(json) = report.to_json() {
+                    say!("{json}");
+                }
+            } else {
+                for issue in error.issues() {
+                    eprintln!("cimple: {issue}");
+                }
             }
             ExitCode::from(clic::exit::FAILED)
         }
@@ -165,7 +215,36 @@ fn act(
     config_files: &[PathBuf],
 ) -> Result<u8, Vec<String>> {
     let one = |wrong: String| vec![wrong];
+    if let Command::Schema { target } = command {
+        let doc = schema(target.into());
+        let json = serde_json::to_string_pretty(&doc).map_err(|err| one(err.to_string()))?;
+        say!("{json}");
+        return Ok(clic::exit::OK);
+    }
+    if let Command::Check { json } = command {
+        let report = check_description(description);
+        if json {
+            let rendered = report.to_json().map_err(one)?;
+            say!("{rendered}");
+            return Ok(if report.valid {
+                clic::exit::OK
+            } else {
+                clic::exit::FAILED
+            });
+        }
+        return if report.valid {
+            Ok(clic::exit::OK)
+        } else {
+            Err(report.diagnostics)
+        };
+    }
     let steps = Steps::from_description(description)?;
+    if matches!(command, Command::Show) {
+        let resolved = steps.resolved(controls.only.iter().map(String::as_str))?;
+        let json = resolved.to_json().map_err(one)?;
+        say!("{json}");
+        return Ok(clic::exit::OK);
+    }
     let (work_dir, selection) = if everything {
         let dir = cimple::root(Path::new(".")).unwrap_or_else(|_| PathBuf::from("."));
         (

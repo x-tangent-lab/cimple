@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::order::{self, Waits};
 use crate::pattern::{Matcher, Pattern, Rule};
+use crate::schema::{SCHEMA_VERSION, default_schema_version};
 
 /// The name of the machine that the steps make, which no step takes.
 pub(crate) const WHOLE: &str = "check";
@@ -96,30 +97,34 @@ pub enum FieldType {
 /// Runs a discovery command (`run` or `exec`) whose stdout is parsed according
 /// to [`format`](Self::format), then fans out the step's command across every
 /// item in parallel via `machine`'s `for ITEM in LIST`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Each {
     /// Shell command(s) printing the JSON item list to stdout. Mutually
     /// exclusive with `exec`.
-    #[serde(default, deserialize_with = "several")]
+    #[serde(
+        default,
+        deserialize_with = "several",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub run: Vec<String>,
     /// Program and arguments (no shell) printing the JSON item list to stdout.
     /// Mutually exclusive with `run`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec: Vec<String>,
     /// Expected JSON output format (`"json-list"` or `"json-records"`).
     pub format: EachFormat,
     /// Placeholder parameter name for `"json-list"` items (defaults to `"item"`).
     /// Must be `None` when `format` is `"json-records"`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
     /// Declared object fields for `"json-records"`, mapping each field name to
     /// its explicit [`FieldType`] (`"text"` or `"number"`). Required and
     /// non-empty for `"json-records"`; must be empty for `"json-list"`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, FieldType>,
     /// Optional time limit for the discovery command itself (e.g. `"30s"`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
 }
 
@@ -146,25 +151,29 @@ impl Each {
 /// the overall run still passes. Any non-matching non-zero exit code or guard
 /// timeout fails the step (or becomes `allowed-failure` when the step sets
 /// `allow_failure = true`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Guard {
     /// Shell command(s) for the guard, run in one `/bin/sh`. Mutually exclusive
     /// with `exec`.
-    #[serde(default, deserialize_with = "several")]
+    #[serde(
+        default,
+        deserialize_with = "several",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub run: Vec<String>,
     /// Program and arguments for the guard, run with no shell. Mutually
     /// exclusive with `run`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec: Vec<String>,
     /// Optional guarded file triggers. When non-empty, changes matching only
     /// these patterns (and neither `step.files` nor a hard `needs` pull) run
     /// the guard to decide; when empty, the guard runs whenever the step is
     /// selected.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
     /// Optional time limit for the guard command itself (e.g. `"30s"`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
     /// Rules controlling when the guard skips the step:
     /// - `"exit:<n>"` (positive exit status `n >= 1`)
@@ -173,7 +182,7 @@ pub struct Guard {
     ///
     /// When empty, defaults to `["exit:1"]`. When only `output:...` rules are
     /// specified, non-zero exit statuses fail the step instead of skipping.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skip_on: Vec<String>,
 }
 
@@ -579,6 +588,84 @@ pub struct Description {
     pub steps: BTreeMap<String, Step>,
     /// End-of-run steps executed after the main phase, keyed by name (`[finally.<name>]`).
     pub finally: BTreeMap<String, FinallyStep>,
+}
+
+/// Fully resolved concrete definition of one step (with `[defaults]`,
+/// `[template.*]`, `[groups]`, and `matrix` expanded), serializable as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedStep {
+    /// Shell command(s) run in one `/bin/sh` (omitted from JSON when `exec` is used).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    /// Program and arguments run with no shell (omitted from JSON when `run` is used).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exec: Vec<String>,
+    /// Resolved ordered file trigger patterns.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Concrete hard prerequisites (matrix names and `@group` expanded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    /// Concrete soft ordering gates (matrix names and `@group` expanded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    /// Effective working directory relative to the repository root, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Effective environment variables (`[defaults.env]` < templates < step).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Effective attempt timeout, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    /// Effective retry count (`0` when unset; omitted from JSON when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retries: u32,
+    /// Whether failure or timeout is allowed (omitted from JSON when `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_failure: bool,
+    /// Effective opaque metadata (`[defaults.meta]` < templates < step).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
+    /// Effective runtime guard, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<Guard>,
+    /// Effective dynamic fan-out configuration, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub each: Option<Each>,
+    /// End-of-run trigger when declared under `[finally.<name>]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finally_on: Option<FinallyOn>,
+}
+
+/// Complete resolved view of a validated description, returned by
+/// [`Steps::resolved`] and printed by `cimple show`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolved {
+    /// Wire-format schema version ([`SCHEMA_VERSION`]).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    /// Concrete resolved steps keyed by step name.
+    pub steps: BTreeMap<String, ResolvedStep>,
+}
+
+impl Resolved {
+    /// Formats the resolved steps as pretty-printed JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|err| err.to_string())
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Why a change needs a step, returned by [`Steps::needed`].
@@ -1286,6 +1373,88 @@ impl Steps {
     /// Returns each matrix template name mapped to its sorted concrete step names.
     pub fn templates(&self) -> &BTreeMap<String, Vec<String>> {
         &self.templates
+    }
+
+    /// Expands an `only` filter (step names, matrix names, and `@group`
+    /// references) into concrete step names, returning `Ok(None)` when `only`
+    /// is empty or `Err` listing every unknown entry.
+    pub(crate) fn resolve_only<'a>(
+        &self,
+        only: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<BTreeSet<&str>>, Vec<String>> {
+        let mut wrong = Vec::new();
+        let mut has_only = false;
+        let mut filter: BTreeSet<&str> = BTreeSet::new();
+        for name in only {
+            has_only = true;
+            if let Some(group) = name.strip_prefix('@') {
+                if let Some(members) = self.groups.get(group) {
+                    for member in members {
+                        filter.insert(member.as_str());
+                    }
+                } else {
+                    wrong.push(format!(
+                        "`only` names `@{group}`, and no step group has that name"
+                    ));
+                }
+            } else if let Some((known, _)) = self.steps.get_key_value(name) {
+                filter.insert(known.as_str());
+            } else if let Some(instances) = self.templates.get(name) {
+                for instance in instances {
+                    filter.insert(instance.as_str());
+                }
+            } else {
+                wrong.push(format!("`only` names `{name}`, and no step has that name"));
+            }
+        }
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
+        Ok(has_only.then_some(filter))
+    }
+
+    /// Returns a JSON-serializable [`Resolved`] view of every concrete step
+    /// (with `[defaults]`, `[template.*]`, `[groups]`, and `matrix` expanded),
+    /// optionally restricted to `only`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error listing every unknown name in `only`.
+    pub fn resolved<'a>(
+        &self,
+        only: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Resolved, Vec<String>> {
+        let filter = self.resolve_only(only)?;
+        let steps = self
+            .steps
+            .iter()
+            .filter(|(name, _)| filter.as_ref().is_none_or(|f| f.contains(name.as_str())))
+            .map(|(name, step)| {
+                (
+                    name.clone(),
+                    ResolvedStep {
+                        run: step.run.clone(),
+                        exec: step.exec.clone(),
+                        files: step.file_patterns().to_vec(),
+                        needs: step.needs.clone(),
+                        after: step.after.clone(),
+                        dir: step.dir.clone(),
+                        env: step.env.clone(),
+                        timeout: step.timeout.clone(),
+                        retries: step.retries.unwrap_or(0),
+                        allow_failure: step.allows_failure(),
+                        meta: step.meta.clone(),
+                        guard: step.guard.clone(),
+                        each: step.each.clone(),
+                        finally_on: self.finally_on(name),
+                    },
+                )
+            })
+            .collect();
+        Ok(Resolved {
+            schema_version: SCHEMA_VERSION,
+            steps,
+        })
     }
 
     /// Returns the matrix instance binding for `step`, if it came from a template.

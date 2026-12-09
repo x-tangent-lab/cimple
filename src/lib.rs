@@ -9,18 +9,21 @@
 //! 1. **Discover changed files** (optional — callers can supply any path list):
 //!    [`root`] locates the git repository root and [`changed`] lists paths
 //!    differing from the merge-base with a commit.
-//! 2. **Describe and validate steps**:
+//! 2. **Describe, validate, and inspect steps**:
 //!    Build [`Step`] definitions (with optional composable [`Template`]s via
 //!    `use`/`with`, shell `run` or no-shell `exec`, ordered `files` patterns,
 //!    hard `needs`, soft `after`, `dir`, `env`, `timeout`, `retries`,
 //!    `allow_failure`, `meta`, optional runtime [`Guard`], optional dynamic
 //!    [`Each`] fan-out ([`EachFormat`], [`FieldType`]), and optional
 //!    [`Matrix`] / [`MatrixAxis`] parameter matrices), optional end-of-run
-//!    [`FinallyStep`] steps
-//!    ([`FinallyOn`]), shared [`Defaults`], named file sets (`[files]`), and
-//!    named step groups (`[groups]`), and validate them all at once with
-//!    [`Steps::from_description`] (or the shorthands [`Steps::new`] and
-//!    [`Steps::with_files`]).
+//!    [`FinallyStep`] steps ([`FinallyOn`]), shared [`Defaults`], named file
+//!    sets (`[files]`), and named step groups (`[groups]`), and validate them
+//!    all at once with [`Steps::from_description`] (or shorthands [`Steps::new`]
+//!    and [`Steps::with_files`]). Use [`check_description`] ([`CheckReport`])
+//!    to validate both rules and compiled `machine` graphs offline,
+//!    [`Steps::resolved`] ([`Resolved`], [`ResolvedStep`]) to inspect every
+//!    concrete resolved step as JSON, and [`schema`] ([`SchemaTarget`],
+//!    [`SCHEMA_VERSION`]) to emit Draft 2020-12 JSON Schemas.
 //! 3. **Select, subset, and plan**:
 //!    Call [`Steps::needed`] to get the [`Need`] (matching files and pulling
 //!    steps) for each affected step, or [`Steps::plan`] with a [`Selection`]
@@ -49,18 +52,22 @@
 //!   built, depending on `machine` (with `run`), `serde`, and `serde_json`.
 
 mod change;
+mod check;
 mod made;
 mod order;
 mod pattern;
 mod plan;
 mod run;
+mod schema;
 mod steps;
 
 pub use crate::change::{changed, root};
+pub use crate::check::{CheckReport, check_description};
 pub use crate::made::Made;
 pub use crate::plan::{Plan, Selection, StepPlan};
 pub use crate::run::{Cancel, End, Report, RunOptions, StepResult, StepStatus, Stream, Told};
+pub use crate::schema::{SCHEMA_VERSION, SchemaTarget, schema};
 pub use crate::steps::{
     Defaults, Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard, Matrix,
-    MatrixAxis, Need, Step, Steps, Template,
+    MatrixAxis, Need, Resolved, ResolvedStep, Step, Steps, Template,
 };
