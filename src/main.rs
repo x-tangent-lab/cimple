@@ -115,8 +115,11 @@ enum Command {
         #[clic(default)]
         phase: CliMachinePhase,
     },
-    /// Print the execution plan for the change as JSON, without running anything.
-    Plan,
+    /// Print the execution plan for the change as JSON, without running main steps.
+    Plan {
+        /// Evaluate pending Phase 0 conditional `guard [files]` checks before emitting the plan.
+        resolve_guards: bool,
+    },
     /// Validate the description and compiled machines without inspecting git or running commands.
     Check {
         /// Emit validation results as structured JSON.
@@ -319,8 +322,43 @@ fn act(
         (root, selection, Some(found.merge_base))
     };
     let plan = steps.plan(selection, controls.only.iter().map(String::as_str))?;
-    if matches!(command, Command::Plan) {
-        let json = plan.to_json().map_err(one)?;
+    if let Command::Plan { resolve_guards } = command {
+        let final_plan = if resolve_guards && !plan.pending_guards.is_empty() {
+            let cancel = Cancel::new();
+            let guard = signals::Guard::install(cancel.clone());
+            let run_options =
+                build_run_options(&work_dir, controls, merge_base.as_deref(), &cancel);
+            let stream = controls.stream;
+            let mut any_guard_failed = false;
+            let resolved = steps.resolve_plan(&plan, controls.fail_fast, &run_options, |event| {
+                if matches!(
+                    event,
+                    Told::Ended {
+                        end: End::Failed,
+                        ..
+                    }
+                ) {
+                    any_guard_failed = true;
+                }
+                told_guard_stderr(event, stream);
+            });
+            if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
+                return Ok(clic::exit::signaled(sig));
+            }
+            match resolved {
+                Ok(p) => p,
+                Err(msg) if any_guard_failed => {
+                    for line in msg.lines() {
+                        eprintln!("cimple: {line}");
+                    }
+                    return Ok(clic::exit::ERROR);
+                }
+                Err(msg) => return Err(one(msg)),
+            }
+        } else {
+            plan
+        };
+        let json = final_plan.to_json().map_err(one)?;
         say!("{json}");
         return Ok(clic::exit::OK);
     }
@@ -414,19 +452,7 @@ fn act(
     } else {
         let cancel = Cancel::new();
         let guard = signals::Guard::install(cancel.clone());
-        let mut run_options = RunOptions::new()
-            .dir(&work_dir)
-            .stream(controls.stream)
-            .cancel(&cancel);
-        if let Some(jobs) = controls.jobs {
-            run_options = run_options.jobs(jobs);
-        }
-        if let Some(logs) = controls.logs.as_deref() {
-            run_options = run_options.logs(logs);
-        }
-        if let Some(mb) = merge_base.as_deref() {
-            run_options = run_options.merge_base(mb);
-        }
+        let run_options = build_run_options(&work_dir, controls, merge_base.as_deref(), &cancel);
         let stream = controls.stream;
         let ran = steps.run_plan(&plan, controls.fail_fast, &run_options, |event| {
             told(event, stream);
@@ -665,6 +691,68 @@ fn told(told: Told, streamed: bool) {
                 for wrote in [output, errors] {
                     if !wrote.is_empty() {
                         say!("{wrote}");
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Constructs [`RunOptions`] from CLI controls and repository context.
+fn build_run_options<'a>(
+    work_dir: &'a Path,
+    controls: &'a Controls,
+    merge_base: Option<&'a str>,
+    cancel: &'a Cancel,
+) -> RunOptions<'a> {
+    let mut run_options = RunOptions::new()
+        .dir(work_dir)
+        .stream(controls.stream)
+        .cancel(cancel);
+    if let Some(jobs) = controls.jobs {
+        run_options = run_options.jobs(jobs);
+    }
+    if let Some(logs) = controls.logs.as_deref() {
+        run_options = run_options.logs(logs);
+    }
+    if let Some(mb) = merge_base {
+        run_options = run_options.merge_base(mb);
+    }
+    run_options
+}
+
+/// Reports Phase 0 guard events strictly to stderr during `cimple plan --resolve-guards`
+/// so stdout stays clean JSON.
+fn told_guard_stderr(event: Told, streamed: bool) {
+    match event {
+        Told::Line { step, line, .. } => eprintln!("[{step}] {line}"),
+        Told::Ended {
+            step,
+            end: end @ (End::Failed | End::AllowedFailure),
+            timed_out,
+            status,
+            output,
+            errors,
+            duration,
+        } => {
+            let elapsed = format_duration(duration);
+            let allowed = if end == End::AllowedFailure {
+                " [allowed]"
+            } else {
+                ""
+            };
+            match (timed_out, status) {
+                (true, _) => eprintln!("==> {step} guard timed out ({elapsed}){allowed}"),
+                (false, Some(code)) => {
+                    eprintln!("==> {step} guard failed with status {code} ({elapsed}){allowed}")
+                }
+                (false, None) => eprintln!("==> {step} guard failed ({elapsed}){allowed}"),
+            }
+            if !streamed {
+                for wrote in [output, errors] {
+                    if !wrote.is_empty() {
+                        eprintln!("{wrote}");
                     }
                 }
             }
