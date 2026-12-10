@@ -1,6 +1,6 @@
 [package]
 name = "cimple"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 description = "Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs."
@@ -11,7 +11,7 @@ description = "Run the steps that a change needs: a list of steps, each with a c
 # The one place for the version of each dependency.
 [workspace.dependencies]
 clic = { git = "ssh://git@github.com/x-tangent-lab/clic.git", tag = "v2.0.0", default-features = false }
-machine = { git = "ssh://git@github.com/x-tangent-lab/machine.git", tag = "v2.0.0", default-features = false }
+machine = { git = "ssh://git@github.com/x-tangent-lab/machine.git", tag = "v2.0.1", default-features = false }
 serde = "1.0.229"
 serde_json = "1.0.157"
 
@@ -29,6 +29,10 @@ doc = false
 
 [[test]]
 name = "repositories"
+required-features = ["command"]
+
+[[test]]
+name = "ci_scenarios"
 required-features = ["command"]
 
 [dependencies]
