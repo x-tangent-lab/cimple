@@ -971,11 +971,6 @@ impl Parser {
                     }
                     "matrix" => {
                         self.advance();
-                        if kind == DeclKind::Template {
-                            self.error(tok.span, "`matrix` is not allowed inside a `template`");
-                            self.recover_body_item();
-                            continue;
-                        }
                         self.check_dup_key(&mut seen, "matrix", tok.span, "field");
                         if let Some(mb) = self.parse_matrix_block(tok.trivia, tok.span) {
                             items.push(BodyItem::Matrix(mb));

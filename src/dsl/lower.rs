@@ -173,6 +173,7 @@ fn lower_template(decl: &StepDecl, errors: &mut Vec<DslError>) -> Template {
         env: step.env,
         timeout: step.timeout,
         retries: step.retries,
+        matrix: step.matrix,
         allow_failure: step.allow_failure,
         meta: step.meta,
         guard: step.guard,
