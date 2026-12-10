@@ -7,14 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use cimple::{
-    Cancel, CheckReport, Defaults, Description, End, FinallyStep, MachinePhase, Report, RunOptions,
-    SchemaTarget, Selection, Step, StepStatus, Steps, Template, Told, check_description, schema,
+    Cancel, CheckReport, CimpleFormat, Defaults, Description, End, FinallyStep, FormatOptions,
+    MachinePhase, Report, RunOptions, SchemaTarget, Selection, Step, StepStatus, Steps, Template,
+    Told, check_description, format_dsl, schema,
 };
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
@@ -129,6 +130,17 @@ enum Command {
         #[clic(default)]
         target: CliSchemaTarget,
     },
+    /// Format `.cimple` files canonically (or verify formatting with `--check`).
+    Fmt {
+        /// Check formatting without modifying files (exits 1 if any file would change).
+        check: bool,
+        /// Indentation width in spaces (default 2).
+        #[clic(default = 2, min = 1)]
+        indent: usize,
+        /// `.cimple` files to format (`-` for stdin; defaults to `ci.cimple` if omitted).
+        #[clic(positional, default)]
+        paths: Vec<String>,
+    },
 }
 
 /// Prints a line. A reader that has left misses it, and the run goes on.
@@ -152,7 +164,7 @@ fn main() -> ExitCode {
     let parsed = Cli::parse_with(
         env::args_os().skip(1),
         Vec::<(&str, &str)>::new(),
-        ParseOptions::default(),
+        ParseOptions::default().with_format(CimpleFormat),
     );
     match parsed {
         Ok(Outcome::Exit { stdout, code }) => {
@@ -242,6 +254,14 @@ fn act(
         let json = serde_json::to_string_pretty(&doc).map_err(|err| one(err.to_string()))?;
         say!("{json}");
         return Ok(clic::exit::OK);
+    }
+    if let Command::Fmt {
+        check,
+        indent,
+        paths,
+    } = command
+    {
+        return run_fmt(check, indent, paths);
     }
     if let Command::Check { json } = command {
         let report = check_description(description);
@@ -443,6 +463,79 @@ fn act(
         clic::exit::OK
     } else {
         clic::exit::ERROR
+    })
+}
+
+/// Formats `.cimple` files (or stdin via `-`), or checks whether they are
+/// already canonical when `check` is `true`.
+fn run_fmt(check: bool, indent: usize, mut paths: Vec<String>) -> Result<u8, Vec<String>> {
+    if paths.is_empty() {
+        let default = Path::new("ci.cimple");
+        if default.exists() {
+            paths.push("ci.cimple".to_owned());
+        } else {
+            return Err(vec![
+                "no `.cimple` file given and `ci.cimple` does not exist".to_owned(),
+            ]);
+        }
+    }
+    let options = FormatOptions::new().indent(indent);
+    let mut errors = Vec::new();
+    let mut work: Vec<(String, String, String)> = Vec::new();
+
+    for path in paths {
+        let content = if path == "-" {
+            let mut buf = String::new();
+            match io::stdin().read_to_string(&mut buf) {
+                Ok(_) => buf,
+                Err(err) => {
+                    errors.push(format!("could not read stdin: {err}"));
+                    continue;
+                }
+            }
+        } else {
+            match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    errors.push(format!("could not read `{path}`: {err}"));
+                    continue;
+                }
+            }
+        };
+        match format_dsl(&content, &options) {
+            Ok(formatted) => work.push((path, content, formatted)),
+            Err(errs) => {
+                let label = if path == "-" { "<stdin>" } else { &path };
+                for err in errs {
+                    errors.push(format!("{label}:{err}"));
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let mut any_changed = false;
+    for (path, original, formatted) in work {
+        let changed = original != formatted;
+        if check {
+            if changed {
+                let label = if path == "-" { "<stdin>" } else { &path };
+                eprintln!("cimple: `{label}` is not formatted");
+                any_changed = true;
+            }
+        } else if path == "-" {
+            let _ = io::stdout().write_all(formatted.as_bytes());
+        } else if changed && let Err(err) = fs::write(&path, &formatted) {
+            return Err(vec![format!("could not write `{path}`: {err}")]);
+        }
+    }
+
+    Ok(if any_changed {
+        clic::exit::ERROR
+    } else {
+        clic::exit::OK
     })
 }
 
