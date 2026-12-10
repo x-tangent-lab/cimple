@@ -210,7 +210,7 @@ fn the_readme_shows_what_the_command_does() {
     write(
         &folder,
         &[
-            ("check.toml", &block("toml")),
+            ("ci.cimple", &block("cimple")),
             ("notes/index.md", "# Notes\n"),
             ("notes/intro.md", "The first note\n"),
             ("cover.txt", "A small book\n"),
@@ -218,11 +218,11 @@ fn the_readme_shows_what_the_command_does() {
         ],
     );
     commit(&folder);
-    let machine = cimple(&folder, &["machine", "-c", "check.toml", "--everything"]);
+    let machine = cimple(&folder, &["machine", "-c", "ci.cimple", "--everything"]);
     assert_eq!(String::from_utf8_lossy(&machine.stdout), block("machine"));
 
     write(&folder, &[("notes/intro.md", "teh first note\n")]);
-    let run = cimple(&folder, &["run", "-c", "check.toml", "--base", "main"]);
+    let run = cimple(&folder, &["run", "-c", "ci.cimple", "--base", "main"]);
     assert_eq!(run.status.code(), Some(1));
 
     let split_run = |said: &str| {
@@ -2407,7 +2407,7 @@ fn the_examples_end_as_they_say() {
             let chain = expected
                 .chain
                 .unwrap_or_else(|| vec!["--base".to_owned(), base]);
-            let mut asked = vec!["run", "-c", "cimple.toml"];
+            let mut asked = vec!["run", "-c", "ci.cimple"];
             asked.extend(chain.iter().map(String::as_str));
             let run = cimple(&repository, &asked);
             let said = String::from_utf8_lossy(&run.stdout);
@@ -2441,4 +2441,205 @@ fn the_examples_end_as_they_say() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Extracts every fenced `cimple` code block from a markdown document.
+fn cimple_blocks(markdown: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut lines = markdown.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == "```cimple" {
+            let mut body = String::new();
+            for next in lines.by_ref() {
+                if next.trim() == "```" {
+                    break;
+                }
+                body.push_str(next);
+                body.push('\n');
+            }
+            blocks.push(body);
+        }
+    }
+    blocks
+}
+
+/// Verifies multi-format `.cimple` + `.toml` + `.json` chaining via `-c`,
+/// partial `.cimple` list clearing, exact `file:line:col` syntax errors,
+/// `cimple fmt` (`--check`, in-place, `--indent`, stdin `-`, default `ci.cimple`),
+/// and that every `.cimple` snippet in `README.md`, `GUIDE.md`, and `examples/`
+/// parses cleanly and is already canonically formatted.
+#[test]
+fn cli_supports_cimple_dsl_layering_and_fmt() {
+    let folder = repository("cimple-dsl-cli");
+    write(
+        &folder,
+        &[
+            (
+                "ci.cimple",
+                "step build [./src/**]:\n  retries = 2\n  $ echo build\n\nstep test [./tests/**] <(build)>:\n  $ echo test\n",
+            ),
+            (
+                "local.cimple",
+                "fail_fast = true\nstep test <()>:\n  retries = 0\n",
+            ),
+            (
+                "override.toml",
+                "[step.build]\n\
+                 timeout = \"30s\"\n",
+            ),
+            (
+                "patch.json",
+                "{\"step\":{\"build\":{\"meta\":{\"env\":\"local\"}}}}\n",
+            ),
+            ("src/a.txt", "v1\n"),
+            ("tests/t.txt", "v1\n"),
+        ],
+    );
+    commit(&folder);
+
+    // 1. Multi-format chain: `.cimple` + `.cimple` (clears `needs`) + `.toml` + `.json` + CLI override.
+    let shown = cimple(
+        &folder,
+        &[
+            "show",
+            "-c",
+            "ci.cimple",
+            "-c",
+            "local.cimple",
+            "-c",
+            "override.toml",
+            "-c",
+            "patch.json",
+            "--step.build.retries=1",
+        ],
+    );
+    assert_eq!(
+        shown.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let resolved: cimple::Resolved =
+        serde_json::from_slice(&shown.stdout).expect("valid resolved JSON");
+    assert_eq!(resolved.steps["build"].retries, 1);
+    assert_eq!(resolved.steps["build"].timeout.as_deref(), Some("30s"));
+    assert_eq!(resolved.steps["build"].meta["env"], "local");
+    assert!(
+        resolved.steps["test"].needs.is_empty(),
+        "empty `<()>` in local.cimple must clear inherited `needs`"
+    );
+
+    // 2. Syntax error in `.cimple` reports exact `file:line:col` and exits 125.
+    write(
+        &folder,
+        &[("broken.cimple", "step p [./x]:\n  $ [ -f a ]\n")],
+    );
+    let broken = cimple(&folder, &["check", "-c", "broken.cimple"]);
+    assert_eq!(broken.status.code(), Some(125));
+    let err = String::from_utf8_lossy(&broken.stderr);
+    assert!(err.contains("broken.cimple:2:7"), "{err}");
+    assert!(err.contains("no-shell argv list"), "{err}");
+
+    // 3. `cimple fmt --check` exits 1 on unformatted file, `cimple fmt` rewrites it,
+    //    `cimple fmt --check` then exits 0, and `cimple fmt --indent 4` uses 4 spaces.
+    write(
+        &folder,
+        &[(
+            "messy.cimple",
+            "step   a   [./a/**]:\n    run = [\"echo hi\"]\n",
+        )],
+    );
+    let chk1 = cimple(&folder, &["fmt", "--check", "messy.cimple"]);
+    assert_eq!(chk1.status.code(), Some(1));
+
+    let fmt_ok = cimple(&folder, &["fmt", "messy.cimple"]);
+    assert_eq!(fmt_ok.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(folder.join("messy.cimple")).unwrap(),
+        "step a [./a/**]:\n  $ echo hi\n"
+    );
+
+    let chk2 = cimple(&folder, &["fmt", "--check", "messy.cimple"]);
+    assert_eq!(chk2.status.code(), Some(0));
+
+    let fmt4 = cimple(&folder, &["fmt", "--indent", "4", "messy.cimple"]);
+    assert_eq!(fmt4.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(folder.join("messy.cimple")).unwrap(),
+        "step a [./a/**]:\n    $ echo hi\n"
+    );
+
+    // 4. `cimple fmt` with no paths formats `ci.cimple` by default.
+    let fmt_default = cimple(&folder, &["fmt", "--check"]);
+    assert_eq!(fmt_default.status.code(), Some(0));
+
+    // 5. `cimple fmt` refuses broken syntax without modifying the file.
+    let before = fs::read_to_string(folder.join("broken.cimple")).unwrap();
+    let fmt_broken = cimple(&folder, &["fmt", "broken.cimple"]);
+    assert_eq!(fmt_broken.status.code(), Some(125));
+    assert_eq!(
+        fs::read_to_string(folder.join("broken.cimple")).unwrap(),
+        before
+    );
+
+    // 6. `cimple fmt -` formats stdin to stdout.
+    let mut cmd = alone(env!("CARGO_BIN_EXE_cimple"));
+    cmd.current_dir(&folder)
+        .args(["fmt", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawns fmt -");
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"step  x  [./x]:\n    $ echo x\n")
+            .unwrap();
+    }
+    let out = child.wait_with_output().expect("waits fmt -");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "step x [./x]:\n  $ echo x\n"
+    );
+
+    // 7. Every `.cimple` block in `README.md`, `GUIDE.md`, and every `ci.cimple` in `examples/`
+    //    parses cleanly and is already canonically formatted.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for doc in ["README.md", "GUIDE.md"] {
+        let md = fs::read_to_string(manifest_dir.join(doc)).expect("doc exists");
+        let blocks = cimple_blocks(&md);
+        assert!(!blocks.is_empty(), "{doc} must contain cimple examples");
+        for (idx, snippet) in blocks.iter().enumerate() {
+            let formatted = cimple::format_dsl(snippet, &cimple::FormatOptions::default())
+                .unwrap_or_else(|e| panic!("{doc} block #{idx} failed to parse: {e:?}\n{snippet}"));
+            assert_eq!(
+                &formatted, snippet,
+                "{doc} block #{idx} is not canonically formatted"
+            );
+            let desc = cimple::parse_dsl(snippet)
+                .unwrap_or_else(|e| panic!("{doc} block #{idx} failed to lower: {e:?}\n{snippet}"));
+            // Full self-contained recipes (all except override-only Recipe 8) must also validate with Steps!
+            if !snippet.contains("fast.cimple") {
+                cimple::Steps::from_description(desc).unwrap_or_else(|e| {
+                    panic!("{doc} block #{idx} failed Steps validation: {e:?}\n{snippet}")
+                });
+            }
+        }
+    }
+    for rel in [
+        "examples/one-project/repository/ci.cimple",
+        "examples/one-project/changes/description/files/ci.cimple",
+        "examples/monorepo/repository/ci.cimple",
+        "examples/monorepo/changes/journey-beside-the-tests/files/ci.cimple",
+        "examples/adaptive/repository/ci.cimple",
+    ] {
+        let text = fs::read_to_string(manifest_dir.join(rel)).expect("example exists");
+        let formatted = cimple::format_dsl(&text, &cimple::FormatOptions::default())
+            .unwrap_or_else(|e| panic!("{rel} failed to parse: {e:?}"));
+        assert_eq!(formatted, text, "{rel} is not canonically formatted");
+    }
 }

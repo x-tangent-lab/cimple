@@ -1,0 +1,27 @@
+# ci.cimple: the checks of one project.
+#
+# The commands are stand-ins, so that the example needs no tool: each one
+# fails when a file that it reads holds its word.
+
+files:
+  sources = [./src/**, ./tests/**]
+  manifest = [./project.toml, ./project.lock]
+
+step format [sources]:
+  $ ! grep --recursive --line-number 'BADLY FORMATTED' src tests
+
+step lints [sources, manifest]:
+  $ ! grep --recursive --line-number 'LINT' src tests
+
+step tests [sources, manifest, ./README.md] (lints):
+  $ ! grep --recursive --line-number 'FAILS' src tests
+  $ echo 'every test passed'
+
+step docs [./src/**, manifest, ./README.md] (lints):
+  $ ! grep --recursive --line-number 'DEAD LINK' src README.md
+  $ echo 'the documentation is built'
+
+# No file list on a step without invalidators defaults to `[./**]`.
+step package (tests, docs):
+  $ test -s LICENCE
+  $ echo 'the package is made'

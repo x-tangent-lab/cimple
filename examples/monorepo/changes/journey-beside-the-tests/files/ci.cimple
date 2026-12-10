@@ -1,0 +1,31 @@
+# ci.cimple: the checks of a monorepo with two services, `api` and `web`,
+# and a library that both use, `shared`.
+#
+# The commands are stand-ins, so that the example needs no tool: each one
+# fails when a file that it reads holds its word.
+
+step shared-tests [./shared/**]:
+  $ ! grep --recursive --line-number 'FAILS' shared
+  $ echo 'the tests of shared passed'
+
+step api-build [./api/**] <(shared-tests):
+  $ ! grep --recursive --line-number 'DOES NOT BUILD' api shared
+  $ echo 'api is built'
+
+step api-tests <(api-build)>:
+  $ ! grep --recursive --line-number 'FAILS' api
+  $ echo 'the tests of api passed'
+
+step web-build [./web/**] <(shared-tests):
+  $ ! grep --recursive --line-number 'DOES NOT BUILD' web shared
+  $ echo 'web is built'
+
+step web-tests <(web-build)>:
+  $ ! grep --recursive --line-number 'FAILS' web
+  $ echo 'the tests of web passed'
+
+# The one step that spans both services. It requires the build of each and
+# runs beside their tests.
+step end-to-end [./e2e/**] <(api-build, web-build)>:
+  $ ! grep --recursive --line-number 'BREAKS THE JOURNEY' api web e2e
+  $ echo 'api and web work together'
