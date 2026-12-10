@@ -287,3 +287,12 @@ cimple fmt --check ci.cimple      # fail with status 1 if not formatted
 cimple fmt --indent 4 ci.cimple   # customize indentation width
 cimple fmt - < ci.cimple          # format stdin to stdout
 ```
+
+---
+
+### Git history depth tip for large repositories
+
+`cimple` computes changed files with `git merge-base <base> HEAD` and refuses with status `125` if `<base>` is not reachable in the local checkout:
+
+- When `HEAD` is a **merge commit** whose first parent is `<base>` (common for pull-request merge refs), a shallow checkout of **depth `2`** fetches `HEAD` and both parents (`<base>` and the branch tip), so `git merge-base <base> HEAD` resolves cleanly without downloading full repository history.
+- When `HEAD` is an **unmerged branch tip**, fetch enough history to reach the common ancestor with `<base>` (or full history), and use `--everything` on pushes where every step should run regardless of git history.

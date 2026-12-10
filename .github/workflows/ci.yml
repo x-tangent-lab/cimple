@@ -17,7 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CIMPLE_VERSION: v0.2.0
+  CIMPLE_VERSION: v0.3.0
 
 jobs:
   check:
@@ -36,8 +36,9 @@ jobs:
       - name: Fetch the repository
         uses: actions/checkout@v7
         with:
-          # Full history is needed so `git merge-base <base> HEAD` succeeds.
-          fetch-depth: 0
+          # Depth 2 fetches a pull request merge commit and both parents (`HEAD^1` is `base.sha`),
+          # so `git merge-base <base.sha> HEAD` succeeds without fetching full repository history.
+          fetch-depth: 2
           # The machine outlives the run, so no access to GitHub stays on it.
           persist-credentials: false
 
