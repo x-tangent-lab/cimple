@@ -282,13 +282,13 @@ cimple knows no host. What a repository would write in the host's own file, for 
 
 - Start for every change. The host's own filter on paths is not used: cimple decides what is needed, and a run that the host skipped would report nothing.
 - Fetch enough git history for `git merge-base <base> HEAD` to succeed. On a synthetic pull-request merge ref whose first parent is `<base>`, a shallow depth of `2` suffices (avoiding full-history fetches on large repositories); on an unmerged branch tip, fetch full history (`0`) or enough depth to reach the branch point.
-- Get the command from a pinned release tag (e.g. `v0.3.0`).
+- Get the command from a pinned release tag (e.g. `v1.0.0`).
 - Give the commit that the change is based on, as `base`.
 - Run `cimple run`. Its exit status is the check, under one name that never changes.
 
 Left to the host's file, and not specified: folding the log, rendering a host-specific summary (which can read the JSON written by `--results`), and distributing work across multiple machines (which can drive a matrix from `cimple plan` and run each slice with `--only`).
 
-This repository checks itself with `cimple` on GitHub Actions (`.github/workflows/ci.yml` and `ci.cimple`): the workflow fetches with `fetch-depth: 2`, installs and caches the pinned `v0.3.0` binary outside the checkout (`_work/cimple/cimple-bin/v0.3.0`), and runs `cimple run -c ci.cimple --base <pull_request.base.sha>` on pull requests and `cimple run -c ci.cimple --everything` on pushes to `main`.
+This repository checks itself with `cimple` on GitHub Actions (`.github/workflows/ci.yml` and `ci.cimple`): the workflow fetches with `fetch-depth: 2`, installs and caches the pinned `v1.0.0` binary outside the checkout (`_work/cimple/cimple-bin/v1.0.0`), and runs `cimple run -c ci.cimple --base <pull_request.base.sha>` on pull requests and `cimple run -c ci.cimple --everything` on pushes to `main`.
 
 One rule keeps self-checking and checking upstream dependencies safe: the `cimple` that checks a change always comes from a pinned release tag, never from the files under test. Otherwise a fault in the change could keep its own check from seeing it.
 
@@ -380,7 +380,7 @@ Relevant `machine v2.0.0` contracts that `cimple` relies on:
 - `examples/monorepo`: two services, a library that both use, and a step that spans both services, with six changes.
 - `examples/adaptive`: a repository using step metadata (`meta`), coupled `matrix.rows`, guarded lockfile triggers (`guard`), pull-only edges (`pulls`), and dynamic parallel fan-out (`foreach`), with five changes.
 - `examples/platform`: a multi-team repository combining defaults, templates, coupled `matrix.rows` with exclusions, step groups, all four dependency edges, conditional and unconditional guards, dynamic `foreach` fan-out, advisory `allow_failure`, and `finally` teardown, with six changes.
-- `.github/workflows/ci.yml`: checks every pull request, and `main` after every merge, by running `ci.cimple` with a pinned `cimple` release (`v0.3.0`).
+- `.github/workflows/ci.yml`: checks every pull request, and `main` after every merge, by running `ci.cimple` with a pinned `cimple` release (`v1.0.0`).
 - `.github/runner.md`: the machine that CI runs on, and what this repository needs of it.
 
 ## Tests
@@ -414,7 +414,7 @@ The tests check these properties:
 - **Comprehensive end-to-end CI scenarios (`tests/ci_scenarios.rs`).** Sixteen real-repository scenarios stress-testing simple/no-op/manual workflows, diverged git branches, deletions, renames, spaces/Unicode paths, shallow/orphan/unknown-ref strict refusals, 4-edge monorepo diamonds with real wall-clock concurrency and `--jobs` slot caps, distributed `plan`/`--only` worker partitioning and `--only` guard bypass, Phase 0 conditional guard Traces D/E/F + `CIMPLE_*` env vars + Phase 0 failures/`--fail-fast`, multi-hop & multi-gate mixed hard/soft unconditional guards, `matrix` × `foreach` × conditional `guard` × `dir` × `env` + coupled `matrix.rows` + `allow_failure` + `retries`, diamond templates + 4-format config chaining, process-group timeout cleanup, retry-after-timeout recovery/exhaustion, keyword step names, subdirectory execution, live schema conformance, self-dogfooding validation/selectivity of repository-root `ci.cimple`, and monorepo template-inherited matrices with conditional lockfile guards and per-runner sharding.
 - **The examples end as they say.** Each of the twenty-four changes across the four mock repositories runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
-CI runs `ci.cimple` via pinned `cimple v0.3.0` to check Rust and `.cimple` formatting, clippy across default and `--no-default-features` (denying warnings), unit, doc, repository, and scenario tests across feature sets, documentation (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), and prints what the command says for each change of the examples.
+CI runs `ci.cimple` via pinned `cimple v1.0.0` to check Rust and `.cimple` formatting, clippy across default and `--no-default-features` (denying warnings), unit, doc, repository, and scenario tests across feature sets, documentation (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), and prints what the command says for each change of the examples.
 
 No test covers a reader that has left (tried by hand).
 
@@ -485,5 +485,5 @@ Left for later, each with why it waits:
 
 ## Open
 
-- **Not tried:** cimple checking a separate repository whose crate it depends on (self-checking of `cimple` itself now runs live on GitHub Actions from pinned tag `v0.3.0`).
+- **Not tried:** cimple checking a separate repository whose crate it depends on (self-checking of `cimple` itself now runs live on GitHub Actions from pinned tag `v1.0.0`).
 - **The machine of a list is hard to read** when its commands hold quotes, since each `'` becomes `'\''`. It is exact, and no other way of writing it was looked for.
