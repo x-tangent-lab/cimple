@@ -34,7 +34,8 @@
 //!    a [`Selection`] and optional `only` subset to build a JSON-serializable
 //!    [`Plan`] (undecided conditional guards, topological `order`, parallel
 //!    `waves`, and per-step [`StepPlan`] details, formatted with
-//!    [`Plan::to_json`]).
+//!    [`Plan::to_json`]), optionally resolving Phase 0 conditional guards into
+//!    a final plan via [`Steps::resolve_plan`].
 //! 4. **Compile to a `machine`**:
 //!    Call [`Steps::machine`], [`Steps::machine_with`] (with `fail_fast`),
 //!    [`Steps::machine_for_plan`], or [`Steps::machine_for_phase`]

@@ -131,7 +131,7 @@ step full-audit []:
 
 ### Recipe 4 — Conditional guard (`guard [./...]:`) vs. unconditional guard (`guard:`)
 
-Use `guard [./...]:` with `CIMPLE_MERGE_BASE` to inspect diffs of coarse files in Phase 0 **before** any upstream build runs. Use `guard:` without files for runtime preconditions (runs inline after predecessors).
+Use `guard [./...]:` with `CIMPLE_MERGE_BASE` to inspect diffs of coarse files in Phase 0 **before** any upstream build runs (and pass `cimple plan --resolve-guards` on multi-runner planners to evaluate Phase 0 guards once before provisioning worker machines). Use `guard:` without files for runtime preconditions (runs inline after predecessors).
 
 ```cimple
 step build [./core/**]:

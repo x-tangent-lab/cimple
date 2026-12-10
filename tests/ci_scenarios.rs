@@ -2278,10 +2278,50 @@ step sim use dual-pkg with { name = \"sim\", mode = \"{{mode}}\" } <(net):
     );
     assert_eq!(rep.steps["sim-gpu"].status, cimple::StepStatus::NotNeeded);
 
-    // 3. Edit ONLY `deps.lock` changing `net=2`: conditional guard runs ONLY `net` -> invalidates `sim`,
-    //    leaving `core-linux` and `core-macos` skipped!
+    // 3. Edit ONLY `deps.lock` changing `net=2`:
+    //    - Offline `cimple plan` reports pending guards for all 7 steps.
+    //    - `cimple plan --resolve-guards` evaluates Phase 0 guards once and emits pure JSON on
+    //      stdout with `pending_guards == []` and ONLY `net-*` + `sim-*` (zero `core-*`), even
+    //      under `--stream` (guard output goes to stderr).
     git(&r, &["checkout", "--", "pkgs/core/lib.txt"]);
     write(&r, &[("deps.lock", "core=1\nnet=2\nsim=1\n")]);
+    let offline_plan = run_plan(&r, &["-c", "ci.cimple", "--base", "main"]);
+    assert_eq!(offline_plan.pending_guards.len(), 7);
+
+    let out = cimple(
+        &r,
+        &[
+            "plan",
+            "--resolve-guards",
+            "--stream",
+            "-c",
+            "ci.cimple",
+            "--base",
+            "main",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "plan --resolve-guards failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resolved_plan: cimple::Plan =
+        serde_json::from_slice(&out.stdout).expect("stdout must remain pure Plan JSON");
+    assert!(resolved_plan.pending_guards.is_empty());
+    let resolved_set: BTreeSet<String> = resolved_plan.order.iter().cloned().collect();
+    let expected_net_sim: BTreeSet<String> = [
+        "net-linux",
+        "net-macos",
+        "sim-linux",
+        "sim-macos",
+        "sim-gpu",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(resolved_set, expected_net_sim);
+
+    // 4. Full `cimple run` on the same `deps.lock` diff matches `plan --resolve-guards` exactly!
     let (code, _, _, rep) = run_report(&r, &["-c", "ci.cimple", "--base", "main"]);
     assert_eq!(code, 0);
     assert_eq!(rep.steps["core-linux"].status, cimple::StepStatus::Skipped);
@@ -2291,4 +2331,48 @@ step sim use dual-pkg with { name = \"sim\", mode = \"{{mode}}\" } <(net):
     assert_eq!(rep.steps["sim-linux"].status, cimple::StepStatus::Passed);
     assert_eq!(rep.steps["sim-macos"].status, cimple::StepStatus::Passed);
     assert_eq!(rep.steps["sim-gpu"].status, cimple::StepStatus::Passed);
+
+    // 5. A failing (non-skip) conditional guard makes `plan --resolve-guards` exit 1 with empty
+    //    stdout and diagnostics on stderr (so multi-runner planners fail loudly rather than
+    //    silently skipping steps).
+    let rf = repo("plan-resolve-guards-fail");
+    write(
+        &rf,
+        &[
+            (
+                "ci.cimple",
+                "\
+step verify [./src/**]:
+  guard [./deps.lock]:
+    skip_on = [exit 1]
+    $ echo 'lockfile corrupt' >&2; exit 2
+  $ echo ran
+",
+            ),
+            ("deps.lock", "v1\n"),
+            ("src/a.txt", "v1\n"),
+        ],
+    );
+    commit(&rf);
+    write(&rf, &[("deps.lock", "v2\n")]);
+    let fail_out = cimple(
+        &rf,
+        &[
+            "plan",
+            "--resolve-guards",
+            "-c",
+            "ci.cimple",
+            "--base",
+            "main",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert_eq!(fail_out.status.code(), Some(1), "stderr:\n{stderr}");
+    assert!(
+        fail_out.stdout.is_empty(),
+        "stdout must stay empty on guard failure: {}",
+        String::from_utf8_lossy(&fail_out.stdout)
+    );
+    assert!(stderr.contains("lockfile corrupt"), "{stderr}");
+    assert!(stderr.contains("failed with status 2"), "{stderr}");
 }
