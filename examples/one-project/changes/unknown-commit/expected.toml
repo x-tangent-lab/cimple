@@ -1,10 +1,4 @@
-about = "The commit to compare with is one that git does not know, as on the first push of a branch: every step is needed."
+about = "The commit to compare with is one that git does not know: cimple refuses instead of guessing, pointing to `--base` or `--everything`."
 chain = ["base=0000000000000000000000000000000000000000"]
-status = 0
-
-[ends]
-docs = "passed"
-format = "passed"
-lints = "passed"
-package = "passed"
-tests = "passed"
+status = 125
+refusal = "git cannot find a merge-base between `0000000000000000000000000000000000000000` and `HEAD`"

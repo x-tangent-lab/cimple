@@ -69,20 +69,20 @@ impl Matrix {
     }
 }
 
-/// Expected JSON output format of a step's dynamic [`Each`] discovery command.
+/// Expected JSON output format of a step's dynamic [`Foreach`] discovery command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
-pub enum EachFormat {
+pub enum ForeachFormat {
     /// A JSON array of strings (for example `["pkg-a", "pkg-b"]`), bound to
-    /// [`Each::item`] (default `"item"`).
+    /// [`Foreach::item`] (default `"item"`).
     JsonList,
     /// A JSON array of objects (for example `[{"path": "a", "workers": 4}]`)
-    /// whose keys and types match [`Each::fields`].
+    /// whose keys and types match [`Foreach::fields`].
     JsonRecords,
 }
 
-/// Type of a field inside an [`EachFormat::JsonRecords`] JSON object.
+/// Type of a field inside a [`ForeachFormat::JsonRecords`] JSON object.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -95,14 +95,14 @@ pub enum FieldType {
 }
 
 /// Dynamic runtime fan-out configuration on a [`Step`] or [`FinallyStep`]
-/// (`[step.<name>.each]` / `[finally.<name>.each]`).
+/// (`[step.<name>.foreach]` / `[finally.<name>.foreach]`).
 ///
 /// Runs a discovery command (`run` or `exec`) whose stdout is parsed according
 /// to [`format`](Self::format), then fans out the step's command across every
 /// item in parallel via `machine`'s `for ITEM in LIST`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Each {
+pub struct Foreach {
     /// Shell command(s) printing the JSON item list to stdout. Mutually
     /// exclusive with `exec`.
     #[serde(
@@ -116,7 +116,7 @@ pub struct Each {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec: Vec<String>,
     /// Expected JSON output format (`"json-list"` or `"json-records"`).
-    pub format: EachFormat,
+    pub format: ForeachFormat,
     /// Placeholder parameter name for `"json-list"` items (defaults to `"item"`).
     /// Must be `None` when `format` is `"json-records"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,17 +131,17 @@ pub struct Each {
     pub timeout: Option<String>,
 }
 
-impl Each {
+impl Foreach {
     /// Returns the placeholder parameter name bound by a `json-list` fan-out.
     pub fn item_name(&self) -> &str {
         self.item.as_deref().unwrap_or("item")
     }
 
-    /// Returns every placeholder parameter name declared by this `each` block.
+    /// Returns every placeholder parameter name declared by this `foreach` block.
     pub(crate) fn param_names(&self) -> Vec<&str> {
         match self.format {
-            EachFormat::JsonList => vec![self.item_name()],
-            EachFormat::JsonRecords => self.fields.keys().map(String::as_str).collect(),
+            ForeachFormat::JsonList => vec![self.item_name()],
+            ForeachFormat::JsonRecords => self.fields.keys().map(String::as_str).collect(),
         }
     }
 }
@@ -245,18 +245,19 @@ fn parse_skip_on(owner: &str, raw: &[String], wrong: &mut Vec<String>) -> SkipOn
 /// A reusable, composable step template declared under `[template.<name>]`.
 ///
 /// Templates hold any subset of step fields (`run`, `exec`, `files`, `needs`,
-/// `after`, `dir`, `env`, `timeout`, `retries`, `allow_failure`, `meta`,
-/// `guard`, `each`), declare explicit required [`params`](Self::params) and
-/// optional defaulted [`with`](Self::with) parameters, and can inherit other
-/// templates via [`use_templates`](Self::use_templates) (`use` in TOML/JSON).
+/// `follows`, `pulls`, `after`, `dir`, `env`, `timeout`, `retries`,
+/// `allow_failure`, `meta`, `guard`, `foreach`), declare explicit required
+/// [`params`](Self::params) and optional defaulted [`with`](Self::with)
+/// parameters, and can inherit other templates via
+/// [`use_templates`](Self::use_templates) (`use` in TOML/JSON).
 ///
 /// Steps and `finally` steps opt into one or more templates via `use` (applied
 /// left-to-right, with deduplicated ancestor-first linearization for shared
 /// parent templates):
-/// - **Scalars** (`dir`, `timeout`, `retries`, `allow_failure`, `guard`, `each`,
-///   and `run`/`exec` replacement) override earlier layers.
+/// - **Scalars** (`dir`, `timeout`, `retries`, `allow_failure`, `guard`,
+///   `foreach`, and `run`/`exec` replacement) override earlier layers.
 /// - **Maps** (`env`, `meta`, `with`) merge by key, with later layers winning.
-/// - **Lists** (`files`, `needs`, `after`) append/union in order.
+/// - **Lists** (`files`, `needs`, `follows`, `pulls`, `after`) append in order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
@@ -264,12 +265,12 @@ pub struct Template {
     /// this template's own fields. Accepts one name or a list in TOML/JSON.
     #[serde(default, rename = "use", deserialize_with = "several")]
     pub use_templates: Vec<String>,
-    /// Required parameter names that callers must provide via `with` (or via a
-    /// step's `matrix` axes/rows) when using this template.
+    /// Required parameter names that callers must provide explicitly via `with`
+    /// when using this template.
     #[serde(default)]
     pub params: Vec<String>,
-    /// Optional parameters with default values, overridable by child templates,
-    /// steps (`with`), or a step's `matrix`.
+    /// Optional parameters with default values, overridable by child templates
+    /// or steps via `with`.
     #[serde(default)]
     pub with: BTreeMap<String, String>,
     /// Shell command(s). Mutually exclusive with `exec` within one template.
@@ -281,10 +282,16 @@ pub struct Template {
     /// File patterns contributed by this template (appended when composed).
     #[serde(default)]
     pub files: Option<Vec<String>>,
-    /// Hard prerequisites contributed by this template (appended when composed).
+    /// Bidirectional prerequisites (`<(u)>`: wait, invalidated by, and pulls).
     #[serde(default, deserialize_with = "several")]
     pub needs: Vec<String>,
-    /// Soft ordering gates contributed by this template (appended when composed).
+    /// Soft invalidation predecessors (`<(u)`: wait and invalidated by, no pull).
+    #[serde(default, deserialize_with = "several")]
+    pub follows: Vec<String>,
+    /// Pull-only prerequisites (`(u)>`: wait and pulls, no invalidation).
+    #[serde(default, deserialize_with = "several")]
+    pub pulls: Vec<String>,
+    /// Soft ordering gates (`(u)`: wait only, neither invalidates nor pulls).
     #[serde(default, deserialize_with = "several")]
     pub after: Vec<String>,
     /// Optional working directory relative to the repository root.
@@ -308,9 +315,9 @@ pub struct Template {
     /// Optional runtime [`Guard`] evaluated before the step runs.
     #[serde(default)]
     pub guard: Option<Guard>,
-    /// Optional dynamic fan-out ([`Each`]).
+    /// Optional dynamic fan-out ([`Foreach`]).
     #[serde(default)]
-    pub each: Option<Each>,
+    pub foreach: Option<Foreach>,
 }
 
 /// One step of a description, before validation by [`Steps::from_description`],
@@ -319,10 +326,12 @@ pub struct Template {
 /// # Templates
 ///
 /// A step may opt into one or more [`Template`]s via [`use_templates`](Self::use_templates)
-/// (`use` in TOML/JSON) and supply parameter values via [`with`](Self::with)
-/// and/or [`matrix`](Self::matrix). Precedence is `[defaults]` < templates (in
+/// (`use` in TOML/JSON) and supply parameter values explicitly via
+/// [`with`](Self::with) (which may pass through `matrix` parameters such as
+/// `with = { svc = "{{svc}}" }`). Precedence is `[defaults]` < templates (in
 /// `use` order) < step, with scalars overriding, maps (`env`, `meta`, `with`)
-/// merging by key, and lists (`files`, `needs`, `after`) appending in order.
+/// merging by key, and lists (`files`, `needs`, `follows`, `pulls`, `after`)
+/// appending in order.
 ///
 /// # Execution mode
 ///
@@ -330,8 +339,8 @@ pub struct Template {
 /// [`run`](Self::run) (one or more shell commands run sequentially in a single
 /// `/bin/sh`, stopping at the first failure) or [`exec`](Self::exec) (a program
 /// and its arguments run directly without a shell). When deserialized with
-/// `serde`, `use`, `run`, `needs`, and `after` accept either a single string or
-/// a list of strings.
+/// `serde`, `use`, `run`, `needs`, `follows`, `pulls`, and `after` accept
+/// either a single string or a list of strings.
 ///
 /// # File matching rules
 ///
@@ -343,24 +352,30 @@ pub struct Template {
 /// - `!pattern` excludes matching paths (later positive entries can re-include).
 /// - `@group` unions a named file set from `[files]`; `!@group` subtracts it.
 ///
-/// # Ordering and prerequisites
+/// When `files` is `None` (and not supplied by a template), it defaults to `[]`
+/// if the step has a conditional `guard.files` or an invalidating dependency
+/// (`needs` / `follows`), and to `["**"]` otherwise.
 ///
-/// - [`needs`](Self::needs): hard prerequisites. Whenever this step is needed,
-///   every step in `needs` (transitively) is pulled into the run and must pass
-///   before this step starts.
-/// - [`after`](Self::after): soft ordering gates. If a step in `after` is also
-///   needed, it must pass before this step starts; if it is not needed, it is
-///   skipped without blocking anything, while preserving transitive order
-///   through it.
+/// # Ordering and dependencies
+///
+/// All four dependency fields establish execution order when both steps run:
+/// - [`needs`](Self::needs) (`<(u)>`): upstream invalidates this step (Pass 1)
+///   **and** this step pulls upstream in (Pass 2, cascading `skipped`).
+/// - [`follows`](Self::follows) (`<(u)`): upstream invalidates this step
+///   (Pass 1) without pulling upstream in or cascading `skipped`.
+/// - [`pulls`](Self::pulls) (`(u)>`): this step pulls upstream in (Pass 2,
+///   cascading `skipped`) without upstream invalidating this step.
+/// - [`after`](Self::after) (`(u)`): wait only when both run; neither pulls
+///   nor invalidates nor cascades `skipped`.
 ///
 /// # Matrix expansion
 ///
 /// When [`matrix`](Self::matrix) is non-empty, the step acts as a template
 /// expanded across the Cartesian product of its axes (ordered alphabetically
 /// by parameter name). Each instance is named `<step>-<label1>-<label2>...`,
-/// and `{{param}}` placeholders in `run`, `exec`, `files`, `needs`, `after`,
-/// `dir`, `env`, `meta`, `guard`, and `each` values are substituted with that
-/// instance's values. Use `{{{{` to write a literal `{{`.
+/// and `{{param}}` placeholders in `run`, `exec`, `files`, `needs`, `follows`,
+/// `pulls`, `after`, `dir`, `env`, `meta`, `guard`, and `foreach` values are
+/// substituted with that instance's values. Use `{{{{` to write a literal `{{`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -368,7 +383,7 @@ pub struct Step {
     /// own fields (`use` in TOML/JSON). Accepts one name or a list.
     #[serde(default, rename = "use", deserialize_with = "several")]
     pub use_templates: Vec<String>,
-    /// Parameter values supplied to used templates.
+    /// Parameter values supplied explicitly to used templates.
     #[serde(default)]
     pub with: BTreeMap<String, String>,
     /// Its shell commands: one, or a list run in order in one shell, ending
@@ -382,16 +397,25 @@ pub struct Step {
     /// The patterns of the files that it reads, each from the root of the
     /// repository, evaluated in order. `**` says every file, `!` excludes
     /// matching paths, and `@name` (or `!@name`) references a named file set.
-    /// May be `None` when inherited from a template or when `guard.files` is
-    /// non-empty; `Some(vec![])` explicitly matches no file directly.
+    /// When `None` (and not supplied by a template), defaults to `[]` if a
+    /// conditional `guard.files`, `needs`, or `follows` is present, and to
+    /// `["**"]` otherwise. `Some(vec![])` explicitly matches no file directly.
     #[serde(default)]
     pub files: Option<Vec<String>>,
-    /// Hard prerequisites: if this step is needed, these steps are pulled
-    /// into the run too and must pass before it starts.
+    /// Bidirectional hard prerequisites (`<(u)>`): upstream invalidates this
+    /// step and this step pulls upstream in (cascading `skipped`).
     #[serde(default, deserialize_with = "several")]
     pub needs: Vec<String>,
-    /// Soft ordering gates: if these steps are also needed, they must pass
-    /// before this step starts; otherwise they are skipped and block nothing.
+    /// Soft invalidating predecessors (`<(u)`): upstream invalidates this step
+    /// and runs before it, without pulling upstream in or cascading `skipped`.
+    #[serde(default, deserialize_with = "several")]
+    pub follows: Vec<String>,
+    /// Pull-only hard prerequisites (`(u)>`): this step pulls upstream in and
+    /// cascades `skipped`, without upstream invalidating this step.
+    #[serde(default, deserialize_with = "several")]
+    pub pulls: Vec<String>,
+    /// Soft ordering gates (`(u)`): if these steps are also scheduled, they
+    /// run before this step; neither pulls nor invalidates nor cascades `skipped`.
     #[serde(default, deserialize_with = "several")]
     pub after: Vec<String>,
     /// Optional working directory relative to the repository root.
@@ -427,10 +451,10 @@ pub struct Step {
     /// Optional runtime [`Guard`] evaluated before this step's command runs.
     #[serde(default)]
     pub guard: Option<Guard>,
-    /// Optional dynamic fan-out ([`Each`]) discovering items at runtime and
+    /// Optional dynamic fan-out ([`Foreach`]) discovering items at runtime and
     /// running this step's command in parallel for each item.
     #[serde(default)]
-    pub each: Option<Each>,
+    pub foreach: Option<Foreach>,
 }
 
 impl Step {
@@ -509,10 +533,16 @@ pub struct FinallyStep {
     /// template or when `guard.files` is non-empty.
     #[serde(default)]
     pub files: Option<Vec<String>>,
-    /// Hard prerequisites among other `[finally.<name>]` steps.
+    /// Bidirectional hard prerequisites (`<(u)>`) among other `[finally.<name>]` steps.
     #[serde(default, deserialize_with = "several")]
     pub needs: Vec<String>,
-    /// Soft ordering gates among other `[finally.<name>]` steps.
+    /// Soft invalidating predecessors (`<(u)`) among other `[finally.<name>]` steps.
+    #[serde(default, deserialize_with = "several")]
+    pub follows: Vec<String>,
+    /// Pull-only hard prerequisites (`(u)>`) among other `[finally.<name>]` steps.
+    #[serde(default, deserialize_with = "several")]
+    pub pulls: Vec<String>,
+    /// Soft ordering gates (`(u)`) among other `[finally.<name>]` steps.
     #[serde(default, deserialize_with = "several")]
     pub after: Vec<String>,
     /// Optional working directory relative to the repository root.
@@ -543,10 +573,10 @@ pub struct FinallyStep {
     /// Optional runtime [`Guard`] evaluated before this step's command runs.
     #[serde(default)]
     pub guard: Option<Guard>,
-    /// Optional dynamic fan-out ([`Each`]) discovering items at runtime and
+    /// Optional dynamic fan-out ([`Foreach`]) discovering items at runtime and
     /// running this step's command in parallel for each item.
     #[serde(default)]
-    pub each: Option<Each>,
+    pub foreach: Option<Foreach>,
 }
 
 impl FinallyStep {
@@ -561,6 +591,8 @@ impl FinallyStep {
                 exec: self.exec,
                 files: self.files,
                 needs: self.needs,
+                follows: self.follows,
+                pulls: self.pulls,
                 after: self.after,
                 dir: self.dir,
                 env: self.env,
@@ -570,7 +602,7 @@ impl FinallyStep {
                 allow_failure: self.allow_failure,
                 meta: self.meta,
                 guard: self.guard,
-                each: self.each,
+                foreach: self.foreach,
             },
         )
     }
@@ -608,10 +640,16 @@ pub struct ResolvedStep {
     /// Resolved ordered file trigger patterns.
     #[serde(default)]
     pub files: Vec<String>,
-    /// Concrete hard prerequisites (matrix names and `@group` expanded).
+    /// Concrete bidirectional prerequisites (`needs`, matrix names and `@group` expanded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
-    /// Concrete soft ordering gates (matrix names and `@group` expanded).
+    /// Concrete soft invalidating predecessors (`follows`, matrix names and `@group` expanded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follows: Vec<String>,
+    /// Concrete pull-only prerequisites (`pulls`, matrix names and `@group` expanded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<String>,
+    /// Concrete soft ordering gates (`after`, matrix names and `@group` expanded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// Effective working directory relative to the repository root, if set.
@@ -637,7 +675,7 @@ pub struct ResolvedStep {
     pub guard: Option<Guard>,
     /// Effective dynamic fan-out configuration, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub each: Option<Each>,
+    pub foreach: Option<Foreach>,
     /// End-of-run trigger when declared under `[finally.<name>]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finally_on: Option<FinallyOn>,
@@ -682,11 +720,32 @@ pub struct Need<'a> {
     pub files: Vec<&'a str>,
     /// Changed files that directly matched the step's `guard.files` rules, in input order.
     pub guard_files: Vec<&'a str>,
-    /// Needed steps that directly pulled this step in through hard `needs`,
-    /// sorted by step name.
+    /// Affected upstream steps that directly invalidated this step through
+    /// `needs` or `follows`, sorted by step name.
+    pub invalidated_by: Vec<&'a str>,
+    /// Required downstream steps that directly pulled this step in through
+    /// `needs` or `pulls`, sorted by step name.
     pub steps: Vec<&'a str>,
-    /// Whether this step's runtime `guard` will execute before its command.
+    /// Whether this step has an unconditional runtime `guard` (no `guard.files`)
+    /// that will execute inline before its command.
     pub guarded: bool,
+    /// Whether this step has an undecided conditional `guard` (`guard.files`
+    /// matched and cannot be bypassed statically).
+    pub guard_pending: bool,
+    /// Whether this step is required only if pending conditional guard(s)
+    /// return `run` (not yet statically required under $R_0$).
+    pub conditional: bool,
+}
+
+/// Complete offline or post-guard selection evaluation returned internally by
+/// [`Steps::evaluate_selection`].
+pub(crate) struct Evaluated<'a> {
+    /// Selected steps (optimistic bound $R_{\max}$ when offline, or exact $R$
+    /// once conditional guards are resolved).
+    pub(crate) needed: BTreeMap<&'a str, Need<'a>>,
+    /// Sorted names of steps in the exact undecided conditional guard set $U$
+    /// (empty once conditional guards are resolved).
+    pub(crate) pending_guards: Vec<&'a str>,
 }
 
 /// Reads one text, or a list of texts.
@@ -858,6 +917,7 @@ pub(crate) struct InstanceBinding {
 pub struct Steps {
     steps: BTreeMap<String, Step>,
     finally_on: BTreeMap<String, FinallyOn>,
+    implicit_star: BTreeSet<String>,
     files: BTreeMap<String, Vec<String>>,
     groups: BTreeMap<String, Vec<String>>,
     defaults: Defaults,
@@ -869,8 +929,10 @@ pub struct Steps {
     timeouts: BTreeMap<String, Duration>,
     guard_timeouts: BTreeMap<String, Duration>,
     guard_skips: BTreeMap<String, SkipOn>,
-    each_timeouts: BTreeMap<String, Duration>,
+    foreach_timeouts: BTreeMap<String, Duration>,
     waits: Waits,
+    inv_closure: Waits,
+    pull_closure: Waits,
 }
 
 impl Steps {
@@ -976,13 +1038,16 @@ impl Steps {
         }
 
         // Phase 0: validate `[template.<name>]` definitions, check inheritance
-        // cycles and parameter usage, and resolve templates onto raw steps.
-        let skip_step_checks = resolve_templates(&raw_templates, &mut raw_entries, &mut wrong);
+        // cycles and parameter usage, resolve templates onto raw steps, and
+        // apply the implicit `files` rule.
+        let (skip_step_checks, raw_implicit_star) =
+            resolve_templates(&raw_templates, &mut raw_entries, &mut wrong);
 
         // Phase 1: validate raw step names and matrix definitions, and expand
         // matrix templates into concrete steps.
         let mut expanded: BTreeMap<String, Step> = BTreeMap::new();
         let mut finally_on: BTreeMap<String, FinallyOn> = BTreeMap::new();
+        let mut implicit_star: BTreeSet<String> = BTreeSet::new();
         let mut matrix_templates: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut template_specs: BTreeMap<String, TemplateSpec> = BTreeMap::new();
         let mut bindings: BTreeMap<String, InstanceBinding> = BTreeMap::new();
@@ -1004,11 +1069,15 @@ impl Steps {
             if skip_step_checks.contains(name) {
                 continue;
             }
+            let is_implicit_star = raw_implicit_star.contains(name);
             if step.matrix.is_empty() {
                 if !owners.contains_key(name) {
                     owners.insert(name.clone(), name.clone());
                     if let Some(on) = *phase {
                         finally_on.insert(name.clone(), on);
+                    }
+                    if is_implicit_star {
+                        implicit_star.insert(name.clone());
                     }
                     expanded.insert(name.clone(), step.clone());
                 }
@@ -1072,6 +1141,9 @@ impl Steps {
                 instances.push(concrete_name.clone());
                 if let Some(on) = *phase {
                     finally_on.insert(concrete_name.clone(), on);
+                }
+                if is_implicit_star {
+                    implicit_star.insert(concrete_name.clone());
                 }
                 bindings.insert(
                     concrete_name.clone(),
@@ -1179,7 +1251,12 @@ impl Steps {
                 skip_cmd,
             ));
             let my_phase = finally_on.get(name).copied();
-            for (verb, list) in [("needs", &step.needs), ("comes after", &step.after)] {
+            for (verb, list) in [
+                ("needs", &step.needs),
+                ("follows", &step.follows),
+                ("pulls", &step.pulls),
+                ("comes after", &step.after),
+            ] {
                 let mut checked = BTreeSet::new();
                 for raw_dep in list {
                     let concrete_deps: Vec<&str> = if let Some(group) = raw_dep.strip_prefix('@') {
@@ -1221,9 +1298,11 @@ impl Steps {
             return Err(wrong);
         }
 
-        // Expand `@group` and template names inside `needs` and `after`.
+        // Expand `@group` and template names inside all 4 dependency lists.
         for step in expanded.values_mut() {
             step.needs = expand_refs(&step.needs, &matrix_templates, &expanded_groups);
+            step.follows = expand_refs(&step.follows, &matrix_templates, &expanded_groups);
+            step.pulls = expand_refs(&step.pulls, &matrix_templates, &expanded_groups);
             step.after = expand_refs(&step.after, &matrix_templates, &expanded_groups);
         }
 
@@ -1254,16 +1333,38 @@ impl Steps {
             .iter()
             .map(|(name, step)| {
                 let mut edges = step.needs.clone();
+                edges.extend(step.follows.iter().cloned());
+                edges.extend(step.pulls.iter().cloned());
                 edges.extend(step.after.iter().cloned());
                 (name.clone(), edges)
             })
             .collect();
         let waits = order::waits(&combined).map_err(|loops| vec![loops])?;
+        let inv_edges: BTreeMap<String, Vec<String>> = expanded
+            .iter()
+            .map(|(name, step)| {
+                let mut edges = step.needs.clone();
+                edges.extend(step.follows.iter().cloned());
+                (name.clone(), edges)
+            })
+            .collect();
+        let inv_closure = order::closure(&inv_edges, "follows", "a step follows itself")
+            .map_err(|loops| vec![loops])?;
+        let pull_edges: BTreeMap<String, Vec<String>> = expanded
+            .iter()
+            .map(|(name, step)| {
+                let mut edges = step.needs.clone();
+                edges.extend(step.pulls.iter().cloned());
+                (name.clone(), edges)
+            })
+            .collect();
+        let pull_closure = order::closure(&pull_edges, "pulls", "a step pulls itself")
+            .map_err(|loops| vec![loops])?;
 
         let mut timeouts = BTreeMap::new();
         let mut guard_timeouts = BTreeMap::new();
         let mut guard_skips = BTreeMap::new();
-        let mut each_timeouts = BTreeMap::new();
+        let mut foreach_timeouts = BTreeMap::new();
         for (name, step) in &mut expanded {
             if step.dir.is_none() {
                 step.dir = defaults.dir.clone();
@@ -1301,11 +1402,11 @@ impl Steps {
                     parse_skip_on(name, &guard.skip_on, &mut unused),
                 );
             }
-            if let Some(each) = &step.each
-                && let Some(raw) = &each.timeout
+            if let Some(foreach) = &step.foreach
+                && let Some(raw) = &foreach.timeout
                 && let Some(duration) = parse_duration(raw)
             {
-                each_timeouts.insert(name.clone(), duration);
+                foreach_timeouts.insert(name.clone(), duration);
             }
         }
 
@@ -1333,6 +1434,7 @@ impl Steps {
         Ok(Steps {
             steps: expanded,
             finally_on,
+            implicit_star,
             files,
             groups: expanded_groups,
             defaults,
@@ -1344,8 +1446,10 @@ impl Steps {
             timeouts,
             guard_timeouts,
             guard_skips,
-            each_timeouts,
+            foreach_timeouts,
             waits,
+            inv_closure,
+            pull_closure,
         })
     }
 
@@ -1444,6 +1548,8 @@ impl Steps {
                         exec: step.exec.clone(),
                         files: step.file_patterns().to_vec(),
                         needs: step.needs.clone(),
+                        follows: step.follows.clone(),
+                        pulls: step.pulls.clone(),
                         after: step.after.clone(),
                         dir: step.dir.clone(),
                         env: step.env.clone(),
@@ -1452,7 +1558,7 @@ impl Steps {
                         allow_failure: step.allows_failure(),
                         meta: step.meta.clone(),
                         guard: step.guard.clone(),
-                        each: step.each.clone(),
+                        foreach: step.foreach.clone(),
                         finally_on: self.finally_on(name),
                     },
                 )
@@ -1489,9 +1595,9 @@ impl Steps {
         self.guard_skips.get(name)
     }
 
-    /// Parsed timeout duration for a step's `each` discovery command, if set.
-    pub(crate) fn each_timeout(&self, name: &str) -> Option<Duration> {
-        self.each_timeouts.get(name).copied()
+    /// Parsed timeout duration for a step's `foreach` discovery command, if set.
+    pub(crate) fn foreach_timeout(&self, name: &str) -> Option<Duration> {
+        self.foreach_timeouts.get(name).copied()
     }
 
     /// Whether `name` declares an unconditional guard (a `guard` with empty `guard.files`).
@@ -1502,22 +1608,32 @@ impl Steps {
             .is_some_and(|guard| guard.files.is_empty())
     }
 
-    /// Every step that each step waits for: those it needs or comes after,
-    /// and those they wait for.
+    /// Every step that each step waits for across all four dependency edges
+    /// (`needs`, `follows`, `pulls`, `after`), transitively.
     pub(crate) fn waits(&self) -> &Waits {
         &self.waits
     }
 
-    /// Determines which steps a change needs from repository-relative file
-    /// paths (`/`-separated).
-    ///
-    /// A step is included if at least one path in `changed` matches its `files`
-    /// rules, or if another needed step pulls it in transitively through hard
-    /// `needs`. Steps referenced only via soft `after` are not pulled in.
-    ///
-    /// For full topological ordering, parallel waves, and `only` subsetting,
-    /// see [`Steps::plan`].
-    pub fn needed<'a>(&'a self, changed: &'a [String]) -> BTreeMap<&'a str, Need<'a>> {
+    /// Every step that each step pulls transitively through `needs` and `pulls`.
+    pub(crate) fn pulls_closure(&self) -> &Waits {
+        &self.pull_closure
+    }
+
+    /// Evaluates the pure boolean two-pass selection equations (`L`, Pass 1 `D`
+    /// along `needs`/`follows`, Pass 2 `R` along `needs`/`pulls`), computing
+    /// either:
+    /// - Offline (`guard_results = None`): the static lower bound `R_0`, the
+    ///   exact undecided conditional guard set `U` (filtered by `only`
+    ///   reachability), and the optimistic bound `R_max` assuming `U` triggers.
+    /// - Post-guard (`guard_results = Some(resolved)`): the exact final set `R`
+    ///   using the resolved conditional guard outcomes (`pending_guards` empty).
+    pub(crate) fn evaluate_selection<'a>(
+        &'a self,
+        changed: &'a [String],
+        only: Option<&BTreeSet<&'a str>>,
+        guard_results: Option<&BTreeMap<String, bool>>,
+        prior_main_activity: bool,
+    ) -> Evaluated<'a> {
         let paths: Vec<(&str, Vec<char>)> = changed
             .iter()
             .map(|file| (file.as_str(), file.chars().collect()))
@@ -1544,50 +1660,225 @@ impl Steps {
             }
         }
 
-        let mut selected: BTreeSet<&'a str> = matched
-            .keys()
-            .chain(guard_matched.keys())
-            .copied()
-            .collect();
-        let mut queue: Vec<&'a str> = selected.iter().copied().collect();
+        let two_pass = |local_dirty: &BTreeSet<&'a str>, force_main_active: bool| {
+            // Main phase: Pass 1 (downstream along I = needs U follows),
+            // then Pass 2 (upstream pull along P = needs U pulls).
+            let mut affected: BTreeSet<&'a str> = BTreeSet::new();
+            let mut required: BTreeSet<&'a str> = BTreeSet::new();
+
+            let mut main_affected: BTreeSet<&'a str> = BTreeSet::new();
+            for name in self.steps.keys() {
+                let s = name.as_str();
+                if self.finally_on.contains_key(s) {
+                    continue;
+                }
+                if local_dirty.contains(s)
+                    || self.inv_closure[s]
+                        .iter()
+                        .any(|u| local_dirty.contains(u.as_str()))
+                {
+                    main_affected.insert(s);
+                }
+            }
+            let mut main_required: BTreeSet<&'a str> = main_affected.clone();
+            for &d in &main_affected {
+                for u in &self.pull_closure[d] {
+                    if let Some((key, _)) = self.steps.get_key_value(u.as_str()) {
+                        main_required.insert(key.as_str());
+                    }
+                }
+            }
+            affected.extend(&main_affected);
+            required.extend(&main_required);
+
+            // Finally phase: suppress implicit `["**"]` when zero main steps
+            // actually ran (or failed).
+            let main_active = force_main_active || !main_required.is_empty();
+            let mut fin_local: BTreeSet<&'a str> = BTreeSet::new();
+            for name in self.steps.keys() {
+                let s = name.as_str();
+                if !self.finally_on.contains_key(s) {
+                    continue;
+                }
+                if local_dirty.contains(s) && (main_active || !self.implicit_star.contains(s)) {
+                    fin_local.insert(s);
+                }
+            }
+            let mut fin_affected: BTreeSet<&'a str> = BTreeSet::new();
+            for name in self.steps.keys() {
+                let s = name.as_str();
+                if !self.finally_on.contains_key(s) {
+                    continue;
+                }
+                if fin_local.contains(s)
+                    || self.inv_closure[s]
+                        .iter()
+                        .any(|u| fin_local.contains(u.as_str()))
+                {
+                    fin_affected.insert(s);
+                }
+            }
+            let mut fin_required: BTreeSet<&'a str> = fin_affected.clone();
+            for &d in &fin_affected {
+                for u in &self.pull_closure[d] {
+                    if let Some((key, _)) = self.steps.get_key_value(u.as_str()) {
+                        fin_required.insert(key.as_str());
+                    }
+                }
+            }
+            affected.extend(&fin_affected);
+            required.extend(&fin_required);
+            (affected, required)
+        };
+
+        let (affected_final, required_final, required_static, pending_set) = if let Some(resolved) =
+            guard_results
+        {
+            let mut local: BTreeSet<&'a str> = matched.keys().copied().collect();
+            for (name, &passed) in resolved {
+                if passed
+                    && let Some((key, _)) = self.steps.get_key_value(name.as_str())
+                    && guard_matched.contains_key(key.as_str())
+                {
+                    local.insert(key.as_str());
+                }
+            }
+            let (aff, req) = two_pass(&local, prior_main_activity);
+            (aff, req.clone(), req, BTreeSet::new())
+        } else {
+            let local_0: BTreeSet<&'a str> = matched.keys().copied().collect();
+            let (_aff_0, req_0) = two_pass(&local_0, prior_main_activity);
+            let main_0_empty =
+                !prior_main_activity && !req_0.iter().any(|s| !self.finally_on.contains_key(*s));
+            let has_unreq_implicit_finally_in_scope = main_0_empty
+                && self.implicit_star.iter().any(|f| {
+                    let fs = f.as_str();
+                    self.finally_on.contains_key(fs)
+                        && matched.contains_key(fs)
+                        && !req_0.contains(fs)
+                        && only.is_none_or(|o| {
+                            o.iter().any(|&x| {
+                                !req_0.contains(x)
+                                    && (x == fs
+                                        || self.inv_closure.iter().any(|(d, ancs)| {
+                                            (d.as_str() == fs || ancs.contains(fs))
+                                                && (d.as_str() == x
+                                                    || self.pull_closure[d.as_str()].contains(x))
+                                        }))
+                            })
+                        })
+                });
+
+            // Exact bypass theorem (MODEL.md §3):
+            // s in U iff G(s) != {} && m_G(s) == 1 && exists d >=_I s with R_0(d) == 0
+            // (with --only: exists x in only with x <=_P d && R_0(x) == 0,
+            //  or s is a main step unlocking an implicit `finally` step in scope).
+            let mut undecided: BTreeSet<&'a str> = BTreeSet::new();
+            for &s in guard_matched.keys() {
+                let unlocks_implicit_finally =
+                    !self.finally_on.contains_key(s) && has_unreq_implicit_finally_in_scope;
+                let can_change_required = unlocks_implicit_finally
+                    || self.steps.keys().any(|d_key| {
+                        let d = d_key.as_str();
+                        let s_le_i_d = d == s || self.inv_closure[d].contains(s);
+                        if !s_le_i_d {
+                            return false;
+                        }
+                        match only {
+                            None => !req_0.contains(d),
+                            Some(only_set) => only_set.iter().any(|&x| {
+                                !req_0.contains(x) && (x == d || self.pull_closure[d].contains(x))
+                            }),
+                        }
+                    });
+                if can_change_required {
+                    undecided.insert(s);
+                }
+            }
+
+            let mut local_max = local_0;
+            local_max.extend(&undecided);
+            let (aff_max, req_max) = two_pass(&local_max, prior_main_activity);
+            (aff_max, req_max, req_0, undecided)
+        };
+
+        // Compute direct invalidators (Pass 1) and direct pullers (Pass 2) for explanations.
+        let mut invalidated_by: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
         let mut pulled_by: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
-        while let Some(step) = queue.pop() {
-            for needed in &self.steps[step].needs {
-                let req = self
+        for &s in &required_final {
+            let step = &self.steps[s];
+            for u_name in step.needs.iter().chain(&step.follows) {
+                let u = self
                     .steps
-                    .get_key_value(needed)
+                    .get_key_value(u_name.as_str())
                     .expect("validated")
                     .0
                     .as_str();
-                pulled_by.entry(req).or_default().insert(step);
-                if selected.insert(req) {
-                    queue.push(req);
+                if affected_final.contains(u) {
+                    invalidated_by.entry(s).or_default().insert(u);
+                }
+            }
+            for u_name in step.needs.iter().chain(&step.pulls) {
+                let u = self
+                    .steps
+                    .get_key_value(u_name.as_str())
+                    .expect("validated")
+                    .0
+                    .as_str();
+                if required_final.contains(u) && !affected_final.contains(u) {
+                    pulled_by.entry(u).or_default().insert(s);
                 }
             }
         }
 
-        selected
+        let needed = required_final
             .into_iter()
             .map(|name| {
-                let files = matched.remove(name).unwrap_or_default();
-                let guard_files = guard_matched.remove(name).unwrap_or_default();
+                let files = matched.get(name).cloned().unwrap_or_default();
+                let guard_files = guard_matched.get(name).cloned().unwrap_or_default();
+                let inv: Vec<&'a str> = invalidated_by
+                    .remove(name)
+                    .map(|set| set.into_iter().collect())
+                    .unwrap_or_default();
                 let steps: Vec<&'a str> = pulled_by
                     .remove(name)
                     .map(|set| set.into_iter().collect())
                     .unwrap_or_default();
-                let guarded = self.has_unconditional_guard(name)
-                    || (!guard_files.is_empty() && files.is_empty() && steps.is_empty());
+                let guarded = self.has_unconditional_guard(name);
+                let guard_pending = pending_set.contains(name);
+                let conditional = !required_static.contains(name);
                 (
                     name,
                     Need {
                         files,
                         guard_files,
+                        invalidated_by: inv,
                         steps,
                         guarded,
+                        guard_pending,
+                        conditional,
                     },
                 )
             })
-            .collect()
+            .collect();
+        let pending_guards = pending_set.into_iter().collect();
+        Evaluated {
+            needed,
+            pending_guards,
+        }
+    }
+
+    /// Determines which steps a change needs from repository-relative file
+    /// paths (`/`-separated) using the two-pass selection equations:
+    /// - Pass 1 propagates local file (and pending conditional guard) matches
+    ///   downstream along `needs` and `follows`.
+    /// - Pass 2 pulls prerequisites upstream along `needs` and `pulls` without
+    ///   re-triggering Pass 1.
+    ///
+    /// For full topological ordering, parallel waves, undecided conditional
+    /// guard tracking, and `only` subsetting, see [`Steps::plan`].
+    pub fn needed<'a>(&'a self, changed: &'a [String]) -> BTreeMap<&'a str, Need<'a>> {
+        self.evaluate_selection(changed, None, None, false).needed
     }
 }
 
@@ -1819,18 +2110,18 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         }
     }
 
-    // Dynamic `each` parameters cannot collide with static `matrix` parameters,
-    // and are allowed inside `step.run` / `step.exec` when `each` is set.
-    let mut each_params: BTreeSet<&str> = BTreeSet::new();
-    if let Some(each) = &step.each {
-        for param in each.param_names() {
+    // Dynamic `foreach` parameters cannot collide with static `matrix` parameters,
+    // and are allowed inside `step.run` / `step.exec` when `foreach` is set.
+    let mut foreach_params: BTreeSet<&str> = BTreeSet::new();
+    if let Some(foreach) = &step.foreach {
+        for param in foreach.param_names() {
             if known_params.contains(param) {
                 wrong.push(format!(
-                    "`{name}` uses `{param}` in both `matrix` and `each`"
+                    "`{name}` uses `{param}` in both `matrix` and `foreach`"
                 ));
                 ok = false;
             } else {
-                each_params.insert(param);
+                foreach_params.insert(param);
             }
         }
     }
@@ -1841,7 +2132,7 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         for seg in parse_template(text) {
             if let Segment::Param(p) = seg
                 && !known_params.contains(p)
-                && !each_params.contains(p)
+                && !foreach_params.contains(p)
                 && bad_params.insert(p)
             {
                 wrong.push(format!(
@@ -1918,8 +2209,9 @@ fn expand_matrix(checked: &CheckedMatrix) -> Vec<MatrixCombo> {
 }
 
 /// Iterates over every non-command string field on `step` that supports
-/// `{{param}}` substitution (`files`, `needs`, `after`, `dir`, `env` values,
-/// `meta` values, `guard` strings, and `each` discovery commands).
+/// `{{param}}` substitution (`files`, `needs`, `follows`, `pulls`, `after`,
+/// `dir`, `env` values, `meta` values, `guard` strings, and `foreach`
+/// discovery commands).
 fn step_non_cmd_texts(step: &Step) -> impl Iterator<Item = &str> {
     let guard_texts = step.guard.iter().flat_map(|g| {
         g.run
@@ -1928,16 +2220,21 @@ fn step_non_cmd_texts(step: &Step) -> impl Iterator<Item = &str> {
             .chain(&g.files)
             .chain(&g.skip_on)
     });
-    let each_texts = step.each.iter().flat_map(|e| e.run.iter().chain(&e.exec));
+    let foreach_texts = step
+        .foreach
+        .iter()
+        .flat_map(|e| e.run.iter().chain(&e.exec));
     step.file_patterns()
         .iter()
         .chain(&step.needs)
+        .chain(&step.follows)
+        .chain(&step.pulls)
         .chain(&step.after)
         .chain(step.dir.iter())
         .chain(step.env.values())
         .chain(step.meta.values())
         .chain(guard_texts)
-        .chain(each_texts)
+        .chain(foreach_texts)
         .map(String::as_str)
 }
 
@@ -1956,6 +2253,8 @@ struct Layer<'a> {
     exec: &'a [String],
     files: Option<&'a [String]>,
     needs: &'a [String],
+    follows: &'a [String],
+    pulls: &'a [String],
     after: &'a [String],
     dir: Option<&'a str>,
     env: &'a BTreeMap<String, String>,
@@ -1964,14 +2263,14 @@ struct Layer<'a> {
     allow_failure: Option<bool>,
     meta: &'a BTreeMap<String, String>,
     guard: Option<&'a Guard>,
-    each: Option<&'a Each>,
+    foreach: Option<&'a Foreach>,
 }
 
 /// Merges one template or step layer onto `acc`:
-/// - scalars (`dir`, `timeout`, `retries`, `allow_failure`, `guard`, `each`,
+/// - scalars (`dir`, `timeout`, `retries`, `allow_failure`, `guard`, `foreach`,
 ///   and `run`/`exec` replacement) override;
 /// - maps (`env`, `meta`) merge by key;
-/// - lists (`files`, `needs`, `after`) append in order.
+/// - lists (`files`, `needs`, `follows`, `pulls`, `after`) append in order.
 fn merge_layer(acc: &mut Step, layer: Layer<'_>) {
     match (!layer.run.is_empty(), !layer.exec.is_empty()) {
         (true, true) => {
@@ -1994,6 +2293,8 @@ fn merge_layer(acc: &mut Step, layer: Layer<'_>) {
             .extend(files.iter().cloned());
     }
     extend_unique(&mut acc.needs, layer.needs);
+    extend_unique(&mut acc.follows, layer.follows);
+    extend_unique(&mut acc.pulls, layer.pulls);
     extend_unique(&mut acc.after, layer.after);
     if let Some(dir) = layer.dir {
         acc.dir = Some(dir.to_owned());
@@ -2014,8 +2315,8 @@ fn merge_layer(acc: &mut Step, layer: Layer<'_>) {
     if let Some(guard) = layer.guard {
         acc.guard = Some(guard.clone());
     }
-    if let Some(each) = layer.each {
-        acc.each = Some(each.clone());
+    if let Some(foreach) = layer.foreach {
+        acc.foreach = Some(foreach.clone());
     }
 }
 
@@ -2078,6 +2379,8 @@ fn merge_template_chain(
                 exec: &tmpl.exec,
                 files: tmpl.files.as_deref(),
                 needs: &tmpl.needs,
+                follows: &tmpl.follows,
+                pulls: &tmpl.pulls,
                 after: &tmpl.after,
                 dir: tmpl.dir.as_deref(),
                 env: &tmpl.env,
@@ -2086,7 +2389,7 @@ fn merge_template_chain(
                 allow_failure: tmpl.allow_failure,
                 meta: &tmpl.meta,
                 guard: tmpl.guard.as_ref(),
-                each: tmpl.each.as_ref(),
+                foreach: tmpl.foreach.as_ref(),
             },
         );
     }
@@ -2146,14 +2449,35 @@ fn resolve_with_bindings(
     Some(resolved)
 }
 
-/// Validates all `[template.<name>]` definitions and resolves templates onto
-/// raw steps before matrix expansion. Returns raw step names whose further
-/// checks should be skipped due to missing/cyclic template references.
+/// Applies the implicit `files` rule when `step.files` is `None`:
+/// - If a conditional `guard.files` or an invalidating edge (`needs` or
+///   `follows`) is present, `files` defaults to `[]` (triggered by guard /
+///   invalidators only).
+/// - Otherwise, `files` defaults to `["**"]` (matches any change), returning
+///   `true` so `finally` steps know their `["**"]` was implicit.
+fn apply_implicit_files(step: &mut Step) -> bool {
+    if step.files.is_some() {
+        return false;
+    }
+    let has_cond_guard = step.guard.as_ref().is_some_and(|g| !g.files.is_empty());
+    let has_invalidator = !step.needs.is_empty() || !step.follows.is_empty();
+    if has_cond_guard || has_invalidator {
+        step.files = Some(Vec::new());
+        false
+    } else {
+        step.files = Some(vec!["**".to_owned()]);
+        true
+    }
+}
+
+/// Validates all `[template.<name>]` definitions, resolves templates onto
+/// raw steps before matrix expansion, and applies the implicit `files` rule.
+/// Returns `(skip_step_checks, implicit_star_names)`.
 fn resolve_templates(
     templates: &BTreeMap<String, Template>,
     raw_entries: &mut [(String, Option<FinallyOn>, Step)],
     wrong: &mut Vec<String>,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut template_graph_ok = true;
     for (tname, tmpl) in templates {
         if !valid_name(tname) {
@@ -2236,15 +2560,15 @@ fn resolve_templates(
             let (merged, required, defaults) = merge_template_chain(&chain, templates);
             let declared: BTreeSet<String> =
                 required.iter().chain(defaults.keys()).cloned().collect();
-            let mut each_params: BTreeSet<String> = BTreeSet::new();
-            if let Some(each) = &merged.each {
-                for p in each.param_names() {
+            let mut foreach_params: BTreeSet<String> = BTreeSet::new();
+            if let Some(foreach) = &merged.foreach {
+                for p in foreach.param_names() {
                     if declared.contains(p) {
                         wrong.push(format!(
-                            "template `{tname}` uses `{p}` in both template parameters and `each`"
+                            "template `{tname}` uses `{p}` in both template parameters and `foreach`"
                         ));
                     } else {
-                        each_params.insert(p.to_owned());
+                        foreach_params.insert(p.to_owned());
                     }
                 }
             }
@@ -2255,7 +2579,7 @@ fn resolve_templates(
                     if let Segment::Param(p) = seg {
                         if declared.contains(p) {
                             field_refs.insert(p.to_owned());
-                        } else if !each_params.contains(p) && bad.insert(p) {
+                        } else if !foreach_params.contains(p) && bad.insert(p) {
                             wrong.push(format!(
                                 "template `{tname}` references `{{{{{p}}}}}`, which is not \
                                  declared in its `params` or `with`"
@@ -2314,8 +2638,9 @@ fn resolve_templates(
         }
     }
 
-    // Apply templates onto every raw step and enforce `files` presence.
+    // Apply templates onto every raw step and apply the implicit `files` rule.
     let mut skip_steps = BTreeSet::new();
+    let mut implicit_star = BTreeSet::new();
     for (name, _, step) in raw_entries.iter_mut() {
         if step.use_templates.is_empty() {
             for k in step.with.keys() {
@@ -2323,13 +2648,8 @@ fn resolve_templates(
                     "`{name}` sets `with.{k}`, but does not `use` any template"
                 ));
             }
-            if step.files.is_none() && !step.guard.as_ref().is_some_and(|g| !g.files.is_empty()) {
-                wrong.push(format!(
-                    "`{name}` has no `files`: give `files` or set `guard.files`"
-                ));
-            }
-            if step.files.is_none() {
-                step.files = Some(Vec::new());
+            if apply_implicit_files(step) {
+                implicit_star.insert(name.clone());
             }
             continue;
         }
@@ -2349,140 +2669,190 @@ fn resolve_templates(
         }
 
         let chain = linearize_templates(&step.use_templates, templates);
-        let (mut acc, required, defaults) = merge_template_chain(&chain, templates);
+        let (tmpl_acc, required, defaults) = merge_template_chain(&chain, templates);
         let declared: BTreeSet<String> = required.iter().chain(defaults.keys()).cloned().collect();
-        merge_layer(
-            &mut acc,
-            Layer {
-                run: &step.run,
-                exec: &step.exec,
-                files: step.files.as_deref(),
-                needs: &step.needs,
-                after: &step.after,
-                dir: step.dir.as_deref(),
-                env: &step.env,
-                timeout: step.timeout.as_deref(),
-                retries: step.retries,
-                allow_failure: step.allow_failure,
-                meta: &step.meta,
-                guard: step.guard.as_ref(),
-                each: step.each.as_ref(),
-            },
-        );
-        acc.matrix = step.matrix.clone();
 
-        let mut matrix_params: BTreeSet<String> = acc.matrix.axes.keys().cloned().collect();
-        for row in acc.matrix.rows.values() {
+        let mut matrix_params: BTreeSet<String> = step.matrix.axes.keys().cloned().collect();
+        for row in step.matrix.rows.values() {
             matrix_params.extend(row.keys().cloned());
         }
 
-        let mut each_params: BTreeSet<String> = BTreeSet::new();
-        if let Some(each) = &acc.each {
-            for p in each.param_names() {
+        // Check `foreach` parameter collisions against template parameters.
+        let effective_foreach = step.foreach.as_ref().or(tmpl_acc.foreach.as_ref());
+        let mut foreach_params: BTreeSet<String> = BTreeSet::new();
+        if let Some(foreach) = effective_foreach {
+            for p in foreach.param_names() {
                 if declared.contains(p) {
                     wrong.push(format!(
-                        "`{name}` uses `{p}` in both template parameters and `each`"
+                        "`{name}` uses `{p}` in both template parameters and `foreach`"
                     ));
                 } else {
-                    each_params.insert(p.to_owned());
+                    foreach_params.insert(p.to_owned());
                 }
             }
         }
 
-        for k in step.with.keys() {
+        // Validate explicit `step.with` bindings:
+        // - Every key must be a declared template parameter.
+        // - Values evaluate in the step's outer scope (`matrix_params`),
+        //   allowing explicit matrix passthrough like `with = { svc = "{{svc}}" }`.
+        let mut step_with_ok = true;
+        let mut bad_with_refs = BTreeSet::new();
+        for (k, v) in &step.with {
             if !declared.contains(k) {
                 wrong.push(format!(
                     "`{name}` passes `with.{k}`, which is not a parameter of its template(s)"
                 ));
+                step_with_ok = false;
+                continue;
             }
-            if matrix_params.contains(k) {
-                wrong.push(format!(
-                    "`{name}` provides `{k}` in both `with` and `matrix`"
-                ));
+            for seg in parse_template(v) {
+                if let Segment::Param(p) = seg
+                    && !matrix_params.contains(p)
+                    && bad_with_refs.insert(p)
+                {
+                    wrong.push(format!(
+                        "`{name}` references `{{{{{p}}}}}` in `with.{k}`, which is not a \
+                         declared matrix parameter"
+                    ));
+                    step_with_ok = false;
+                }
             }
         }
 
-        let mut bindings = defaults;
-        for mp in &matrix_params {
-            bindings.remove(mp);
-        }
-        for (k, v) in &step.with {
-            if declared.contains(k) && !matrix_params.contains(k) {
-                bindings.insert(k.clone(), v.clone());
-            }
-        }
-
+        // Every required template parameter MUST be bound explicitly in `step.with`
+        // (no implicit capture from `matrix`).
         for req in &required {
-            if !bindings.contains_key(req) && !matrix_params.contains(req) {
+            if !step.with.contains_key(req) {
                 wrong.push(format!(
                     "`{name}` is missing required template parameter `{req}`"
                 ));
             }
         }
 
-        if acc.files.is_none() && !acc.guard.as_ref().is_some_and(|g| !g.files.is_empty()) {
-            wrong.push(format!(
-                "`{name}` has no `files`: give `files`, inherit them from a template, or set \
-                 `guard.files`"
-            ));
-        }
-        if acc.files.is_none() {
-            acc.files = Some(Vec::new());
-        }
+        let has_matrix = !step.matrix.is_empty();
+        let has_foreach = effective_foreach.is_some();
 
-        let has_matrix = !acc.matrix.is_empty();
-        let has_each = acc.each.is_some();
-        let resolved_bindings = resolve_with_bindings(
-            &format!("`{name}`"),
-            &bindings,
-            &matrix_params,
-            has_matrix,
-            wrong,
-        )
-        .unwrap_or_default();
-
-        // Check step-level overrides for undeclared placeholders when no matrix
-        // will run its own placeholder check next.
-        if !has_matrix {
-            let mut bad = BTreeSet::new();
-            for text in acc.run.iter().chain(&acc.exec) {
-                for seg in parse_template(text) {
-                    if let Segment::Param(p) = seg
-                        && !declared.contains(p)
-                        && !each_params.contains(p)
-                        && bad.insert(p)
-                    {
-                        wrong.push(format!(
-                            "`{name}` references `{{{{{p}}}}}`, which is not a declared template \
-                             parameter"
-                        ));
-                    }
-                }
+        // Resolve template defaults (those not overridden by `step.with`) using
+        // `step.with` as external inputs so `with = { svc = "{{svc}}" }` never
+        // self-cycles and propagates cleanly into dependent defaults like
+        // `pkg = "svc-{{svc}}"`.
+        let remaining_defaults: BTreeMap<String, String> = defaults
+            .into_iter()
+            .filter(|(k, _)| !step.with.contains_key(k))
+            .collect();
+        let mut ext_for_defaults: BTreeSet<String> = step.with.keys().cloned().collect();
+        ext_for_defaults.extend(required.iter().cloned());
+        let resolved_defaults = if step_with_ok {
+            let mut base = resolve_with_bindings(
+                &format!("`{name}`"),
+                &remaining_defaults,
+                &ext_for_defaults,
+                true,
+                wrong,
+            )
+            .unwrap_or_default();
+            for val in base.values_mut() {
+                *val = substitute_template(val, &step.with, has_matrix);
             }
-            for text in step_non_cmd_texts(&acc) {
-                for seg in parse_template(text) {
-                    if let Segment::Param(p) = seg
-                        && !declared.contains(p)
-                        && bad.insert(p)
-                    {
-                        wrong.push(format!(
-                            "`{name}` references `{{{{{p}}}}}`, which is not a declared template \
-                             parameter"
-                        ));
-                    }
-                }
+            base
+        } else {
+            BTreeMap::new()
+        };
+        let mut all_bindings = resolved_defaults;
+        for (k, v) in &step.with {
+            if declared.contains(k) {
+                all_bindings.insert(k.clone(), v.clone());
             }
         }
 
-        *step = substitute_step(
-            &acc,
-            &resolved_bindings,
-            has_matrix || has_each,
+        // Substitute template parameters into template fields FIRST, then
+        // substitute non-matrix template parameters into the step's own fields
+        // before merging — so a step with `matrix.axes.svc` and
+        // `with = { svc = "prefix-{{svc}}" }` keeps `{{svc}}` in the step's
+        // own body bound to the matrix axis while still letting the step
+        // reference template parameters that don't clash with matrix axes.
+        let mut acc = substitute_step(
+            &tmpl_acc,
+            &all_bindings,
+            has_matrix || has_foreach,
             has_matrix,
             false,
         );
+        let step_only_bindings: BTreeMap<String, String> = all_bindings
+            .iter()
+            .filter(|(k, _)| !matrix_params.contains(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        // Check step's own overrides for undeclared placeholders when no matrix
+        // will run its own placeholder check next.
+        if !has_matrix {
+            let mut bad = BTreeSet::new();
+            for text in step.run.iter().chain(&step.exec) {
+                for seg in parse_template(text) {
+                    if let Segment::Param(p) = seg
+                        && !declared.contains(p)
+                        && !foreach_params.contains(p)
+                        && bad.insert(p)
+                    {
+                        wrong.push(format!(
+                            "`{name}` references `{{{{{p}}}}}`, which is not a declared template \
+                             parameter"
+                        ));
+                    }
+                }
+            }
+            for text in step_non_cmd_texts(step) {
+                for seg in parse_template(text) {
+                    if let Segment::Param(p) = seg
+                        && !declared.contains(p)
+                        && bad.insert(p)
+                    {
+                        wrong.push(format!(
+                            "`{name}` references `{{{{{p}}}}}`, which is not a declared template \
+                             parameter"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let step_sub = substitute_step(
+            step,
+            &step_only_bindings,
+            has_matrix || has_foreach,
+            has_matrix,
+            false,
+        );
+        merge_layer(
+            &mut acc,
+            Layer {
+                run: &step_sub.run,
+                exec: &step_sub.exec,
+                files: step_sub.files.as_deref(),
+                needs: &step_sub.needs,
+                follows: &step_sub.follows,
+                pulls: &step_sub.pulls,
+                after: &step_sub.after,
+                dir: step_sub.dir.as_deref(),
+                env: &step_sub.env,
+                timeout: step_sub.timeout.as_deref(),
+                retries: step_sub.retries,
+                allow_failure: step_sub.allow_failure,
+                meta: &step_sub.meta,
+                guard: step_sub.guard.as_ref(),
+                foreach: step_sub.foreach.as_ref(),
+            },
+        );
+        acc.matrix = step.matrix.clone();
+
+        if apply_implicit_files(&mut acc) {
+            implicit_star.insert(name.clone());
+        }
+        *step = acc;
     }
-    skip_steps
+    (skip_steps, implicit_star)
 }
 
 /// Substitutes `args` across every templated field of `step`.
@@ -2502,6 +2872,8 @@ fn substitute_step(
         exec: step.exec.iter().map(sub_cmd).collect(),
         files: step.files.as_ref().map(|fs| fs.iter().map(sub).collect()),
         needs: step.needs.iter().map(sub).collect(),
+        follows: step.follows.iter().map(sub).collect(),
+        pulls: step.pulls.iter().map(sub).collect(),
         after: step.after.iter().map(sub).collect(),
         dir: step.dir.as_ref().map(sub),
         env: step.env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
@@ -2521,7 +2893,7 @@ fn substitute_step(
             timeout: g.timeout.clone(),
             skip_on: g.skip_on.iter().map(sub).collect(),
         }),
-        each: step.each.as_ref().map(|e| Each {
+        foreach: step.foreach.as_ref().map(|e| Foreach {
             run: e.run.iter().map(sub).collect(),
             exec: e.exec.iter().map(sub).collect(),
             format: e.format,
@@ -2534,7 +2906,7 @@ fn substitute_step(
 
 /// Instantiates one concrete [`Step`] from a matrix template and parameter values.
 fn instantiate_step(template: &Step, args: &BTreeMap<String, String>) -> Step {
-    substitute_step(template, args, template.each.is_some(), false, true)
+    substitute_step(template, args, template.foreach.is_some(), false, true)
 }
 
 /// Expands `@group` and matrix template references inside `refs` into concrete step names.
@@ -2752,51 +3124,52 @@ fn refused_concrete(
         }
         let _ = parse_skip_on(name, &guard.skip_on, &mut wrong);
     }
-    if let Some(each) = &step.each {
-        match (each.run.is_empty(), each.exec.is_empty()) {
+    if let Some(foreach) = &step.foreach {
+        match (foreach.run.is_empty(), foreach.exec.is_empty()) {
             (true, true) => {
                 wrong.push(format!(
-                    "`{name}` `each` has no command: give `run` or `exec`"
+                    "`{name}` `foreach` has no command: give `run` or `exec`"
                 ));
             }
             (false, false) => {
                 wrong.push(format!(
-                    "`{name}` `each` gives both `run` and `exec`: give one only"
+                    "`{name}` `foreach` gives both `run` and `exec`: give one only"
                 ));
             }
             (false, true) => {
-                if each.run.iter().any(|command| command.trim().is_empty()) {
-                    wrong.push(format!("`{name}` `each` has an empty command"));
+                if foreach.run.iter().any(|command| command.trim().is_empty()) {
+                    wrong.push(format!("`{name}` `foreach` has an empty command"));
                 }
             }
             (true, false) => {
-                if each.exec[0].trim().is_empty() {
-                    wrong.push(format!("`{name}` `each` has an empty program in `exec`"));
+                if foreach.exec[0].trim().is_empty() {
+                    wrong.push(format!("`{name}` `foreach` has an empty program in `exec`"));
                 }
             }
         }
-        if let Some(raw) = &each.timeout
+        if let Some(raw) = &foreach.timeout
             && parse_duration(raw).is_none()
         {
             wrong.push(format!(
-                "`{name}` `each` has `timeout = \"{raw}\"`: expected a positive duration such as \
-                 `30s`, `10m`, or `1h30m`"
+                "`{name}` `foreach` has `timeout = \"{raw}\"`: expected a positive duration such \
+                 as `30s`, `10m`, or `1h30m`"
             ));
         }
         let mut declared: BTreeSet<&str> = BTreeSet::new();
         let mut schema_ok = true;
-        match each.format {
-            EachFormat::JsonList => {
-                if !each.fields.is_empty() {
+        match foreach.format {
+            ForeachFormat::JsonList => {
+                if !foreach.fields.is_empty() {
                     wrong.push(format!(
-                        "`{name}` `each` with `format = \"json-list\"` cannot also declare `fields`"
+                        "`{name}` `foreach` with `format = \"json-list\"` cannot also declare \
+                         `fields`"
                     ));
                     schema_ok = false;
                 }
-                let item = each.item_name();
+                let item = foreach.item_name();
                 if !valid_name(item) {
                     wrong.push(format!(
-                        "`{name}` `each` item name `{item}` is not valid: a lowercase letter, \
+                        "`{name}` `foreach` item name `{item}` is not valid: a lowercase letter, \
                          then lowercase letters, digits and `-`"
                     ));
                     schema_ok = false;
@@ -2804,26 +3177,26 @@ fn refused_concrete(
                     declared.insert(item);
                 }
             }
-            EachFormat::JsonRecords => {
-                if each.item.is_some() {
+            ForeachFormat::JsonRecords => {
+                if foreach.item.is_some() {
                     wrong.push(format!(
-                        "`{name}` `each` with `format = \"json-records\"` cannot also set `item`"
+                        "`{name}` `foreach` with `format = \"json-records\"` cannot also set `item`"
                     ));
                     schema_ok = false;
                 }
-                if each.fields.is_empty() {
+                if foreach.fields.is_empty() {
                     wrong.push(format!(
-                        "`{name}` `each` with `format = \"json-records\"` must declare at least \
+                        "`{name}` `foreach` with `format = \"json-records\"` must declare at least \
                          one field in `fields`"
                     ));
                     schema_ok = false;
                 }
-                for field in each.fields.keys() {
+                for field in foreach.fields.keys() {
                     if !valid_record_field(field) {
                         wrong.push(format!(
-                            "`{name}` `each` field `{field}` is invalid: record fields must start \
-                             with a lowercase letter, contain only lowercase letters and digits, \
-                             and not be `use`, `as`, or `type`"
+                            "`{name}` `foreach` field `{field}` is invalid: record fields must \
+                             start with a lowercase letter, contain only lowercase letters and \
+                             digits, and not be `use`, `as`, or `type`"
                         ));
                         schema_ok = false;
                     } else {
@@ -2842,7 +3215,8 @@ fn refused_concrete(
                             used_any = true;
                         } else if bad_params.insert(p) {
                             wrong.push(format!(
-                                "`{name}` references `{{{{{p}}}}}`, which is not declared in `each`"
+                                "`{name}` references `{{{{{p}}}}}`, which is not declared in \
+                                 `foreach`"
                             ));
                         }
                     }
@@ -2850,12 +3224,18 @@ fn refused_concrete(
             }
             if !used_any && (!step.run.is_empty() || !step.exec.is_empty()) {
                 wrong.push(format!(
-                    "`{name}` declares `each` but its command never references its item parameter"
+                    "`{name}` declares `foreach` but its command never references its item \
+                     parameter"
                 ));
             }
         }
     }
-    for (verb, list) in [("needs", &step.needs), ("comes after", &step.after)] {
+    for (verb, list) in [
+        ("needs", &step.needs),
+        ("follows", &step.follows),
+        ("pulls", &step.pulls),
+        ("comes after", &step.after),
+    ] {
         for dep in list {
             if let Some(group) = dep.strip_prefix('@') {
                 if group.is_empty() || !groups.contains_key(group) {
@@ -2879,8 +3259,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Defaults, Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard, KEPT,
-        Matrix, MatrixAxis, Need, Step, Steps, Template, WHOLE, parse_duration,
+        Defaults, Description, FieldType, FinallyOn, FinallyStep, Foreach, ForeachFormat, Guard,
+        KEPT, Matrix, MatrixAxis, Need, Step, Steps, Template, WHOLE, parse_duration,
     };
 
     fn step(run: &[&str], files: &[&str], needs: &[&str], after: &[&str]) -> Step {
@@ -3075,8 +3455,11 @@ mod tests {
                     Need {
                         files: vec![],
                         guard_files: vec![],
+                        invalidated_by: vec![],
                         steps: vec!["e2e"],
                         guarded: false,
+                        guard_pending: false,
+                        conditional: false,
                     },
                 ),
                 (
@@ -3084,8 +3467,11 @@ mod tests {
                     Need {
                         files: vec!["e2e/flow.txt"],
                         guard_files: vec![],
+                        invalidated_by: vec![],
                         steps: vec![],
                         guarded: false,
+                        guard_pending: false,
+                        conditional: false,
                     },
                 ),
             ])
@@ -3278,11 +3664,24 @@ mod tests {
             ]
         );
 
-        // Changing `pkg/auth/lib.txt` selects only auth steps, not web steps.
+        // Changing `pkg/auth/lib.txt` selects `build-auth`, `test-*-auth`, AND
+        // invalidates `package` (which has bidirectional `needs = ["test"]`),
+        // pulling in `test-*-web` and `build-web` via Pass 2.
         let changed = ["pkg/auth/lib.txt".to_owned()];
         let needed = steps.needed(&changed);
         let keys: Vec<&str> = needed.keys().copied().collect();
-        assert_eq!(keys, ["build-auth", "test-fast-auth", "test-full-auth"]);
+        assert_eq!(
+            keys,
+            [
+                "build-auth",
+                "build-web",
+                "package",
+                "test-fast-auth",
+                "test-fast-web",
+                "test-full-auth",
+                "test-full-web",
+            ]
+        );
 
         // Changing `release/notes.txt` matches `package`, pulling in all `test-*` and `build-*`.
         let release = ["release/notes.txt".to_owned()];
@@ -3876,29 +4275,37 @@ mod tests {
         ]))
         .expect("sound");
 
-        // 1. Only `deps.lock` changed -> `vision` is selected and guarded.
+        // 1. Only `deps.lock` changed -> `vision` is selected with conditional guard pending
+        //    (and `e2e` is conditionally invalidated by `vision` via `needs`).
         let lock_only = vec!["deps.lock".to_owned()];
         let needed = steps.needed(&lock_only);
-        assert!(needed["vision"].guarded);
+        assert!(needed["vision"].guard_pending);
+        assert!(needed["vision"].conditional);
+        assert!(!needed["vision"].guarded);
         assert_eq!(needed["vision"].guard_files, ["deps.lock"]);
         assert!(needed["vision"].files.is_empty());
+        assert!(needed["e2e"].conditional);
+        assert_eq!(needed["e2e"].invalidated_by, ["vision"]);
 
-        // 2. Both `vision/a.txt` and `deps.lock` changed -> `vision` runs unguarded.
+        // 2. Both `vision/a.txt` and `deps.lock` changed -> `vision` runs without guard.
         let both = vec!["vision/a.txt".to_owned(), "deps.lock".to_owned()];
         let needed = steps.needed(&both);
-        assert!(!needed["vision"].guarded);
+        assert!(!needed["vision"].guard_pending);
+        assert!(!needed["vision"].conditional);
         assert_eq!(needed["vision"].files, ["vision/a.txt"]);
 
-        // 3. `e2e/t.txt` + `deps.lock` -> `e2e` pulls `vision` unconditionally (unguarded).
+        // 3. `e2e/t.txt` + `deps.lock` -> `e2e` pulls `vision` unconditionally (guard bypassed).
         let pulled = vec!["e2e/t.txt".to_owned(), "deps.lock".to_owned()];
         let needed = steps.needed(&pulled);
-        assert!(!needed["vision"].guarded);
+        assert!(!needed["vision"].guard_pending);
+        assert!(!needed["vision"].conditional);
         assert_eq!(needed["vision"].steps, ["e2e"]);
 
-        // 4. `gpu/a.txt` -> unconditional guard always runs (`guarded: true`).
+        // 4. `gpu/a.txt` -> unconditional guard always runs inline (`guarded: true`).
         let gpu_only = vec!["gpu/a.txt".to_owned()];
         let needed = steps.needed(&gpu_only);
         assert!(needed["gpu"].guarded);
+        assert!(!needed["gpu"].guard_pending);
         assert!(needed["gpu"].guard_files.is_empty());
 
         // 5. `--everything` bypasses `guard.files` guards, but keeps unconditional guards.
@@ -3911,6 +4318,7 @@ mod tests {
             )
             .expect("planned");
         assert!(!plan.steps["vision"].guarded);
+        assert!(!plan.steps["vision"].guard_pending);
         assert!(plan.steps["gpu"].guarded);
     }
 
@@ -3918,28 +4326,28 @@ mod tests {
     fn each_validates_format_fields_placeholders_and_matrix_combination() {
         // Invalid `each` definitions are all collected cleanly.
         let mut no_cmd = step(&["echo '{{item}}'"], &["**"], &[], &[]);
-        no_cmd.each = Some(Each {
+        no_cmd.foreach = Some(Foreach {
             run: Vec::new(),
             exec: Vec::new(),
-            format: EachFormat::JsonList,
+            format: ForeachFormat::JsonList,
             item: Some("BadName".to_owned()),
             fields: BTreeMap::from([("x".to_owned(), FieldType::Text)]),
             timeout: Some("0s".to_owned()),
         });
         let mut bad_records = step(&["echo '{{nope}}'"], &["**"], &[], &[]);
-        bad_records.each = Some(Each {
+        bad_records.foreach = Some(Foreach {
             run: vec!["echo '[]'".to_owned()],
             exec: vec!["true".to_owned()],
-            format: EachFormat::JsonRecords,
+            format: ForeachFormat::JsonRecords,
             item: Some("x".to_owned()),
             fields: BTreeMap::new(),
             timeout: None,
         });
         let mut bad_field = step(&["echo hi"], &["**"], &[], &[]);
-        bad_field.each = Some(Each {
+        bad_field.foreach = Some(Foreach {
             run: vec!["echo '[]'".to_owned()],
             exec: Vec::new(),
-            format: EachFormat::JsonRecords,
+            format: ForeachFormat::JsonRecords,
             item: None,
             fields: BTreeMap::from([
                 ("bad-hyphen".to_owned(), FieldType::Text),
@@ -3948,19 +4356,19 @@ mod tests {
             timeout: None,
         });
         let mut unused_item = step(&["echo plain"], &["**"], &[], &[]);
-        unused_item.each = Some(Each {
+        unused_item.foreach = Some(Foreach {
             run: vec!["echo '[]'".to_owned()],
             exec: Vec::new(),
-            format: EachFormat::JsonList,
+            format: ForeachFormat::JsonList,
             item: None,
             fields: BTreeMap::new(),
             timeout: None,
         });
         let mut unknown_param = step(&["echo '{{item}}' '{{ghost}}'"], &["**"], &[], &[]);
-        unknown_param.each = Some(Each {
+        unknown_param.foreach = Some(Foreach {
             run: vec!["echo '[]'".to_owned()],
             exec: Vec::new(),
-            format: EachFormat::JsonList,
+            format: ForeachFormat::JsonList,
             item: None,
             fields: BTreeMap::new(),
             timeout: None,
@@ -3968,10 +4376,10 @@ mod tests {
         let mut mat_collide = step(&["echo '{{pkg}}'"], &["**"], &[], &[]);
         mat_collide.matrix.axes =
             BTreeMap::from([("pkg".to_owned(), MatrixAxis::Values(vec!["a".to_owned()]))]);
-        mat_collide.each = Some(Each {
+        mat_collide.foreach = Some(Foreach {
             run: vec!["echo '[]'".to_owned()],
             exec: Vec::new(),
-            format: EachFormat::JsonList,
+            format: ForeachFormat::JsonList,
             item: Some("pkg".to_owned()),
             fields: BTreeMap::new(),
             timeout: None,
@@ -3988,11 +4396,11 @@ mod tests {
         .expect_err("must refuse invalid each definitions");
         assert!(
             err.iter()
-                .any(|m| m.contains("`no-cmd` `each` has no command"))
+                .any(|m| m.contains("`no-cmd` `foreach` has no command"))
         );
         assert!(
             err.iter()
-                .any(|m| m.contains("`no-cmd` `each` has `timeout"))
+                .any(|m| m.contains("`no-cmd` `foreach` has `timeout"))
         );
         assert!(
             err.iter()
@@ -4001,7 +4409,7 @@ mod tests {
         assert!(err.iter().any(|m| m.contains("item name `BadName`")));
         assert!(
             err.iter()
-                .any(|m| m.contains("`bad-rec` `each` gives both"))
+                .any(|m| m.contains("`bad-rec` `foreach` gives both"))
         );
         assert!(err.iter().any(|m| m.contains("cannot also set `item`")));
         assert!(
@@ -4019,11 +4427,11 @@ mod tests {
         );
         assert!(
             err.iter()
-                .any(|m| m.contains("`{{ghost}}`, which is not declared in `each`"))
+                .any(|m| m.contains("`{{ghost}}`, which is not declared in `foreach`"))
         );
         assert!(
             err.iter()
-                .any(|m| m.contains("uses `pkg` in both `matrix` and `each`"))
+                .any(|m| m.contains("uses `pkg` in both `matrix` and `foreach`"))
         );
 
         // Valid static matrix + dynamic `each` preserves `{{shard}}` while substituting `{{os}}`.
@@ -4032,10 +4440,10 @@ mod tests {
             "os".to_owned(),
             MatrixAxis::Values(vec!["linux".to_owned(), "mac".to_owned()]),
         )]);
-        combined.each = Some(Each {
+        combined.foreach = Some(Foreach {
             run: vec!["echo '[\"{{os}}-1\"]'".to_owned()],
             exec: Vec::new(),
-            format: EachFormat::JsonList,
+            format: ForeachFormat::JsonList,
             item: Some("shard".to_owned()),
             fields: BTreeMap::new(),
             timeout: Some("10s".to_owned()),
@@ -4043,7 +4451,7 @@ mod tests {
         let ok = Steps::new(BTreeMap::from([("run".to_owned(), combined)])).expect("sound");
         assert_eq!(ok.all()["run-linux"].run, ["echo 'linux:{{shard}}'"]);
         assert_eq!(
-            ok.all()["run-linux"].each.as_ref().unwrap().run,
+            ok.all()["run-linux"].foreach.as_ref().unwrap().run,
             ["echo '[\"linux-1\"]'"]
         );
         let plan = ok
@@ -4100,42 +4508,44 @@ mod tests {
         .expect_err("string-list matrix.exclude must fail");
         assert!(err.to_string().contains("invalid type"), "{err}");
 
-        // Old untyped list form of `each.fields` is refused; typed map succeeds.
+        // Old untyped list form of `foreach.fields` is refused; typed map succeeds.
         let err = serde_json::from_str::<Step>(
             r#"{
                 "run": "echo {{path}}",
                 "files": ["**"],
-                "each": {
+                "foreach": {
                     "run": "echo []",
                     "format": "json-records",
                     "fields": ["path"]
                 }
             }"#,
         )
-        .expect_err("untyped list each.fields must fail");
+        .expect_err("untyped list foreach.fields must fail");
         assert!(err.to_string().contains("invalid type"), "{err}");
 
         let ok_each: Step = serde_json::from_str(
             r#"{
                 "run": "echo {{path}} {{n}}",
                 "files": ["**"],
-                "each": {
+                "foreach": {
                     "run": "echo []",
                     "format": "json-records",
                     "fields": { "path": "text", "n": "number" }
                 }
             }"#,
         )
-        .expect("typed map each.fields parses");
+        .expect("typed map foreach.fields parses");
         assert_eq!(
-            ok_each.each.unwrap().fields,
+            ok_each.foreach.unwrap().fields,
             BTreeMap::from([
                 ("n".to_owned(), FieldType::Number),
                 ("path".to_owned(), FieldType::Text),
             ])
         );
 
-        // Omitting `files` succeeds when `guard.files` is non-empty, on both Step and FinallyStep.
+        // Implicit `files` rule:
+        // - Conditional guard or invalidating edge (`needs`/`follows`) defaults `files` to `[]`.
+        // - Standalone step or `finally` omitting `files` defaults to `["**"]`.
         let guarded_step: Step = serde_json::from_str(
             r#"{
                 "run": "true",
@@ -4143,49 +4553,49 @@ mod tests {
             }"#,
         )
         .expect("files may be omitted when guard.files is set");
-        assert!(guarded_step.files.is_none());
+        let standalone_step: Step = serde_json::from_str(r#"{ "run": "true" }"#).expect("parses");
+        let standalone_finally: FinallyStep =
+            serde_json::from_str(r#"{ "run": "true" }"#).expect("parses");
+        let consumer_step: Step =
+            serde_json::from_str(r#"{ "run": "true", "needs": ["g"] }"#).expect("parses");
 
-        let guarded_finally: FinallyStep = serde_json::from_str(
-            r#"{
-                "run": "true",
-                "guard": { "run": "true", "files": ["deps.lock"] }
-            }"#,
-        )
-        .expect("finally files may be omitted when guard.files is set");
-        assert!(guarded_finally.files.is_none());
-
-        // Validation accepts guard-only steps omitting `files`, and refuses omitting
-        // `files` when neither a template nor `guard.files` supplies them.
-        Steps::from_description(Description {
-            steps: BTreeMap::from([("g".to_owned(), guarded_step)]),
-            finally: BTreeMap::from([("gf".to_owned(), guarded_finally)]),
+        let validated = Steps::from_description(Description {
+            steps: BTreeMap::from([
+                ("g".to_owned(), guarded_step),
+                ("s".to_owned(), standalone_step),
+                ("c".to_owned(), consumer_step),
+            ]),
+            finally: BTreeMap::from([("f".to_owned(), standalone_finally)]),
             ..Description::default()
         })
-        .expect("guard-only steps omitting files validate");
-
-        for bad in [
-            r#"{ "run": "true" }"#,
-            r#"{ "run": "true", "guard": { "run": "true" } }"#,
-        ] {
-            let s: Step = serde_json::from_str(bad).expect("parses");
-            let err = Steps::new(BTreeMap::from([("s".to_owned(), s)]))
-                .expect_err("missing files must fail validation");
-            assert!(
-                err.iter().any(|m| m.contains("`s` has no `files`")),
-                "{err:?}"
-            );
-
-            let f: FinallyStep = serde_json::from_str(bad).expect("parses");
-            let err = Steps::from_description(Description {
-                finally: BTreeMap::from([("f".to_owned(), f)]),
-                ..Description::default()
-            })
-            .expect_err("missing finally files must fail validation");
-            assert!(
-                err.iter().any(|m| m.contains("`f` has no `files`")),
-                "{err:?}"
-            );
-        }
+        .expect("implicit files validate cleanly");
+        assert!(validated.all()["g"].file_patterns().is_empty());
+        assert!(validated.all()["c"].file_patterns().is_empty());
+        assert_eq!(validated.all()["s"].file_patterns(), ["**"]);
+        assert_eq!(validated.all()["f"].file_patterns(), ["**"]);
+        // Implicit `["**"]` on `finally` stays `not-needed` when zero main steps match.
+        let fin_only = Steps::from_description(Description {
+            steps: BTreeMap::from([("src".to_owned(), step(&["true"], &["src/**"], &[], &[]))]),
+            finally: BTreeMap::from([(
+                "cleanup".to_owned(),
+                FinallyStep {
+                    run: vec!["true".to_owned()],
+                    ..FinallyStep::default()
+                },
+            )]),
+            ..Description::default()
+        })
+        .expect("sound");
+        assert!(
+            fin_only.needed(&["docs/typo.md".to_owned()]).is_empty(),
+            "implicit finally must stay not-needed when zero main steps run"
+        );
+        assert!(
+            fin_only
+                .needed(&["src/lib.txt".to_owned()])
+                .contains_key("cleanup"),
+            "implicit finally runs once a main step runs"
+        );
     }
 
     #[test]
@@ -4253,10 +4663,9 @@ mod tests {
                     },
                 ),
                 (
-                    "with-and-mat".to_owned(),
+                    "implicit-mat".to_owned(),
                     Step {
                         use_templates: vec!["no-files".to_owned()],
-                        with: BTreeMap::from([("pkg".to_owned(), "a".to_owned())]),
                         files: Some(vec!["**".to_owned()]),
                         matrix: Matrix {
                             axes: BTreeMap::from([(
@@ -4286,8 +4695,7 @@ mod tests {
             "`missing-tmpl` uses template `ghost`",
             "`bad-use` passes `with.typo`",
             "`bad-use` is missing required template parameter `pkg`",
-            "`bad-use` has no `files`",
-            "`with-and-mat` provides `pkg` in both `with` and `matrix`",
+            "`implicit-mat` is missing required template parameter `pkg`",
         ] {
             assert!(
                 err.iter().any(|m| m.contains(expected)),
@@ -4396,10 +4804,10 @@ mod tests {
                         params: vec!["suite".to_owned()],
                         run: vec!["run {{suite}} {{shard}} '{{{{lit}}'".to_owned()],
                         files: Some(vec!["suites/{{suite}}/**".to_owned()]),
-                        each: Some(Each {
+                        foreach: Some(Foreach {
                             run: vec!["echo '[\"{{suite}}-1\"]'".to_owned()],
                             exec: Vec::new(),
-                            format: EachFormat::JsonList,
+                            format: ForeachFormat::JsonList,
                             item: Some("shard".to_owned()),
                             fields: BTreeMap::new(),
                             timeout: None,
@@ -4446,10 +4854,14 @@ mod tests {
                     },
                 ),
                 (
-                    // Matrix supplies required template param `pkg` AND overrides default `flags`.
+                    // Matrix explicitly passes `pkg` and `flags` via `with`.
                     "pkg-matrix".to_owned(),
                     Step {
                         use_templates: vec!["pkg-check".to_owned()],
+                        with: BTreeMap::from([
+                            ("pkg".to_owned(), "{{pkg}}".to_owned()),
+                            ("flags".to_owned(), "{{flags}}".to_owned()),
+                        ]),
                         matrix: Matrix {
                             axes: BTreeMap::from([
                                 (
@@ -4520,7 +4932,7 @@ mod tests {
 
         let s = &steps.all()["sharded-unit"];
         assert_eq!(s.run, ["run unit {{shard}} '{{{{lit}}'"]);
-        assert_eq!(s.each.as_ref().unwrap().run, ["echo '[\"unit-1\"]'"]);
+        assert_eq!(s.foreach.as_ref().unwrap().run, ["echo '[\"unit-1\"]'"]);
         assert_eq!(s.file_patterns(), ["suites/unit/**"]);
 
         let c = &steps.all()["cleanup"];

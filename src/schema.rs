@@ -79,8 +79,8 @@ fn guard_def(string_or_list_run: bool) -> Value {
     })
 }
 
-/// Shared `$defs` fragment for `each` used in both `config` and `show`.
-fn each_def(string_or_list_run: bool) -> Value {
+/// Shared `$defs` fragment for `foreach` used in both `config` and `show`.
+fn foreach_def(string_or_list_run: bool) -> Value {
     let run_schema = if string_or_list_run {
         json!({ "$ref": "#/$defs/stringOrList" })
     } else {
@@ -99,7 +99,7 @@ fn each_def(string_or_list_run: bool) -> Value {
                 "description": "Program and arguments printing the JSON item list. Mutually exclusive with `run`."
             },
             "format": {
-                "$ref": "#/$defs/eachFormat",
+                "$ref": "#/$defs/foreachFormat",
                 "description": "Expected JSON array format (`json-list` or `json-records`)."
             },
             "item": {
@@ -194,6 +194,14 @@ fn step_like_properties(include_params: bool, include_matrix: bool, include_on: 
         json!({ "$ref": "#/$defs/stringOrList" }),
     );
     map.insert(
+        "follows".to_owned(),
+        json!({ "$ref": "#/$defs/stringOrList" }),
+    );
+    map.insert(
+        "pulls".to_owned(),
+        json!({ "$ref": "#/$defs/stringOrList" }),
+    );
+    map.insert(
         "after".to_owned(),
         json!({ "$ref": "#/$defs/stringOrList" }),
     );
@@ -213,7 +221,7 @@ fn step_like_properties(include_params: bool, include_matrix: bool, include_on: 
     map.insert("allow_failure".to_owned(), json!({ "type": "boolean" }));
     map.insert("meta".to_owned(), json!({ "$ref": "#/$defs/stringMap" }));
     map.insert("guard".to_owned(), json!({ "$ref": "#/$defs/guard" }));
-    map.insert("each".to_owned(), json!({ "$ref": "#/$defs/each" }));
+    map.insert("foreach".to_owned(), json!({ "$ref": "#/$defs/foreach" }));
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -277,7 +285,7 @@ fn config_schema() -> Value {
             ]
         },
         "matrix": matrix_def(),
-        "eachFormat": {
+        "foreachFormat": {
             "type": "string",
             "enum": ["json-list", "json-records"]
         },
@@ -286,7 +294,7 @@ fn config_schema() -> Value {
             "enum": ["text", "number"]
         },
         "guard": guard_def(true),
-        "each": each_def(true),
+        "foreach": foreach_def(true),
         "finallyOn": {
             "type": "string",
             "enum": ["always", "failure"]
@@ -399,6 +407,10 @@ fn plan_schema() -> Value {
                 "type": "array",
                 "items": { "type": "string" }
             },
+            "pending_guards": {
+                "type": "array",
+                "items": { "type": "string" }
+            },
             "order": {
                 "type": "array",
                 "items": { "type": "string" }
@@ -452,7 +464,10 @@ fn plan_schema() -> Value {
                     "files": { "type": "array", "items": { "type": "string" } },
                     "guard_files": { "type": "array", "items": { "type": "string" } },
                     "guarded": { "type": "boolean" },
+                    "guard_pending": { "type": "boolean" },
+                    "conditional": { "type": "boolean" },
                     "dynamic": { "type": "boolean" },
+                    "invalidated_by": { "type": "array", "items": { "type": "string" } },
                     "pulled_by": { "type": "array", "items": { "type": "string" } },
                     "waits_for": { "type": "array", "items": { "type": "string" } },
                     "wave": { "type": "integer", "minimum": 0 },
@@ -547,7 +562,7 @@ fn show_schema() -> Value {
                 "type": "string",
                 "pattern": "^([0-9]+(d|h|m|s|ms|us|ns))+$"
             },
-            "eachFormat": {
+            "foreachFormat": {
                 "type": "string",
                 "enum": ["json-list", "json-records"]
             },
@@ -560,7 +575,7 @@ fn show_schema() -> Value {
                 "enum": ["always", "failure"]
             },
             "guard": guard_def(false),
-            "each": each_def(false),
+            "foreach": foreach_def(false),
             "resolvedStep": {
                 "type": "object",
                 "additionalProperties": false,
@@ -570,6 +585,8 @@ fn show_schema() -> Value {
                     "exec": { "type": "array", "items": { "type": "string" } },
                     "files": { "type": "array", "items": { "type": "string" } },
                     "needs": { "type": "array", "items": { "type": "string" } },
+                    "follows": { "type": "array", "items": { "type": "string" } },
+                    "pulls": { "type": "array", "items": { "type": "string" } },
                     "after": { "type": "array", "items": { "type": "string" } },
                     "dir": { "type": "string", "minLength": 1 },
                     "env": {
@@ -584,7 +601,7 @@ fn show_schema() -> Value {
                         "additionalProperties": { "type": "string" }
                     },
                     "guard": { "$ref": "#/$defs/guard" },
-                    "each": { "$ref": "#/$defs/each" },
+                    "foreach": { "$ref": "#/$defs/foreach" },
                     "finally_on": { "$ref": "#/$defs/finallyOn" }
                 }
             }
@@ -603,7 +620,7 @@ mod tests {
     use crate::plan::Selection;
     use crate::run::Report;
     use crate::steps::{
-        Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard, Step, Steps,
+        Description, FieldType, FinallyOn, FinallyStep, Foreach, ForeachFormat, Guard, Step, Steps,
     };
 
     /// Walks a JSON Schema object and verifies every `$ref` points to a real `$defs` entry.
@@ -738,10 +755,10 @@ mod tests {
                         skip_on: vec!["exit:1".to_owned()],
                         ..Guard::default()
                     }),
-                    each: Some(Each {
+                    foreach: Some(Foreach {
                         run: vec!["echo '[]'".to_owned()],
                         exec: Vec::new(),
-                        format: EachFormat::JsonRecords,
+                        format: ForeachFormat::JsonRecords,
                         item: None,
                         fields: BTreeMap::from([
                             ("path".to_owned(), FieldType::Text),

@@ -35,12 +35,12 @@ marker = "heavy"
 workers = "1"
 pool = "large"
 
-# Depends on `suite-heavy`: edits to `pack/**` pull `suite-heavy` in
-# unconditionally (bypassing `guard.files`).
+# Pulls `suite-heavy` on edits to `pack/**` unconditionally (bypassing
+# `guard.files`), without `core/**` edits triggering a packaging run.
 [step.package]
 run = "echo 'package built'"
 files = ["pack/**"]
-needs = ["suite-heavy"]
+pulls = ["suite-heavy"]
 
 # Dynamic fan-out: reads shards from `shards.json` at runtime and runs every
 # shard in parallel once `build` passes.
@@ -49,10 +49,10 @@ run = "echo 'shard {{path}} ran with {{workers}} workers'"
 files = ["core/**", "shards.json"]
 needs = ["build"]
 
-[step.shards.each]
+[step.shards.foreach]
 run = "cat shards.json"
 format = "json-records"
 
-[step.shards.each.fields]
+[step.shards.foreach.fields]
 path = "text"
 workers = "number"

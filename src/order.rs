@@ -1,15 +1,15 @@
 //! The order between steps: cycle detection, transitive closure, and a
-//! topological order with minimal direct dependencies for any subset of
-//! steps.
+//! topological order with minimal direct dependencies (preserving both full
+//! wait order and hard pulling reachability) for any subset of steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 /// For each node, every node that it transitively reaches.
 pub(crate) type Waits = BTreeMap<String, BTreeSet<String>>;
 
-/// What each step waits for, from what each one needs or comes after. A step
-/// that waits for itself, directly or through others, is an error that names
-/// the loop.
+/// What each step waits for, from all dependency edges (`needs`, `follows`,
+/// `pulls`, `after`). A step that waits for itself, directly or through
+/// others, is an error that names the loop.
 pub(crate) fn waits(edges: &BTreeMap<String, Vec<String>>) -> Result<Waits, String> {
     closure(edges, "waits for", "a step waits for itself")
 }
@@ -63,20 +63,32 @@ fn visit<'a>(
 }
 
 /// One scheduled step in a DAG: its name, its 0-based execution wave, and
-/// its minimal direct predecessors among the scheduled steps.
+/// its minimal direct predecessors among the scheduled steps (split into
+/// pulling `hard` edges and non-pulling `soft` edges, plus their sorted union
+/// `after`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Scheduled<'a> {
     pub(crate) step: &'a str,
     pub(crate) wave: usize,
+    pub(crate) hard: Vec<&'a str>,
+    pub(crate) soft: Vec<&'a str>,
     pub(crate) after: Vec<&'a str>,
 }
 
-/// Orders `steps` by wave (longest dependency chain from a root, then name)
-/// so every predecessor appears earlier, paired with its wave index and its
-/// minimal direct predecessors among `steps` (the transitive reduction of
-/// `waits` restricted to `steps`).
-pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<Scheduled<'a>> {
-    let ancestors: BTreeMap<&str, BTreeSet<&str>> = steps
+/// Orders `steps` by wave (longest wait chain from a root, then name) so every
+/// predecessor appears earlier, paired with its wave index and minimal direct
+/// predecessors among `steps`:
+/// - `hard` is the transitive reduction of `pulls` restricted to `steps` (so a
+///   pulling edge is never dropped through a soft-only path),
+/// - `soft` holds the remaining wait-reduced predecessors not already in
+///   `pulls` restricted to `steps`,
+/// - `after` is the sorted union of `hard` and `soft`.
+pub(crate) fn dag<'a>(
+    steps: &BTreeSet<&'a str>,
+    waits: &Waits,
+    pulls: &Waits,
+) -> Vec<Scheduled<'a>> {
+    let wait_anc: BTreeMap<&str, BTreeSet<&str>> = steps
         .iter()
         .map(|&step| {
             let kept = waits
@@ -88,27 +100,62 @@ pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<Scheduled
             (step, kept)
         })
         .collect();
+    let pull_anc: BTreeMap<&str, BTreeSet<&str>> = steps
+        .iter()
+        .map(|&step| {
+            let kept = pulls
+                .get(step)
+                .into_iter()
+                .flatten()
+                .filter_map(|other| steps.get(other.as_str()).copied())
+                .collect();
+            (step, kept)
+        })
+        .collect();
 
-    let mut direct: BTreeMap<&str, Vec<&str>> = ancestors
+    let wait_direct: BTreeMap<&str, Vec<&str>> = wait_anc
         .iter()
         .map(|(&step, ancs)| {
             let reduced = ancs
                 .iter()
                 .copied()
-                .filter(|&cand| !ancs.iter().any(|&mid| ancestors[mid].contains(cand)))
+                .filter(|&cand| !ancs.iter().any(|&mid| wait_anc[mid].contains(cand)))
                 .collect();
             (step, reduced)
         })
         .collect();
+    let mut hard_direct: BTreeMap<&str, Vec<&str>> = pull_anc
+        .iter()
+        .map(|(&step, ancs)| {
+            let reduced = ancs
+                .iter()
+                .copied()
+                .filter(|&cand| !ancs.iter().any(|&mid| pull_anc[mid].contains(cand)))
+                .collect();
+            (step, reduced)
+        })
+        .collect();
+    let mut soft_direct: BTreeMap<&str, Vec<&str>> = wait_direct
+        .iter()
+        .map(|(&step, direct)| {
+            let pulls_of_step = &pull_anc[step];
+            let soft = direct
+                .iter()
+                .copied()
+                .filter(|&cand| !pulls_of_step.contains(cand))
+                .collect();
+            (step, soft)
+        })
+        .collect();
 
-    // Increasing ancestor count is already a topological order of a DAG, so
-    // each predecessor's wave depth is known before its dependents.
+    // Increasing wait-ancestor count is already a topological order of a DAG,
+    // so each predecessor's wave depth is known before its dependents.
     let mut by_ancestors: Vec<&str> = steps.iter().copied().collect();
-    by_ancestors.sort_by_key(|step| ancestors[step].len());
+    by_ancestors.sort_by_key(|step| wait_anc[step].len());
 
     let mut depth: BTreeMap<&str, usize> = BTreeMap::new();
     for step in by_ancestors {
-        let wave = direct[step]
+        let wave = wait_direct[step]
             .iter()
             .map(|pred| depth[pred] + 1)
             .max()
@@ -120,10 +167,20 @@ pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<Scheduled
     ordered.sort_by_key(|&step| (depth[step], step));
     ordered
         .into_iter()
-        .map(|step| Scheduled {
-            step,
-            wave: depth[step],
-            after: direct.remove(step).unwrap_or_default(),
+        .map(|step| {
+            let hard = hard_direct.remove(step).unwrap_or_default();
+            let soft = soft_direct.remove(step).unwrap_or_default();
+            let mut after = Vec::with_capacity(hard.len() + soft.len());
+            after.extend(hard.iter().copied());
+            after.extend(soft.iter().copied());
+            after.sort_unstable();
+            Scheduled {
+                step,
+                wave: depth[step],
+                hard,
+                soft,
+                after,
+            }
         })
         .collect()
 }
@@ -132,9 +189,9 @@ pub(crate) fn dag<'a>(steps: &BTreeSet<&'a str>, waits: &Waits) -> Vec<Scheduled
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{dag, waits};
+    use super::{closure, dag, waits};
 
-    fn needs(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+    fn graph(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
         entries
             .iter()
             .map(|(name, deps)| {
@@ -148,17 +205,17 @@ mod tests {
 
     #[test]
     fn detects_direct_and_indirect_cycles_without_prefix_noise() {
-        let self_loop = waits(&needs(&[("a", &["a"])])).unwrap_err();
+        let self_loop = waits(&graph(&[("a", &["a"])])).unwrap_err();
         assert_eq!(self_loop, "`a` waits for `a`: a step waits for itself");
 
-        let two = waits(&needs(&[("a", &["b"]), ("b", &["a"])])).unwrap_err();
+        let two = waits(&graph(&[("a", &["b"]), ("b", &["a"])])).unwrap_err();
         assert_eq!(
             two,
             "`a` waits for `b` waits for `a`: a step waits for itself"
         );
 
         // `a` leads into the cycle `b -> c -> d -> b` and must not appear in the message.
-        let prefixed = waits(&needs(&[
+        let prefixed = waits(&graph(&[
             ("a", &["b"]),
             ("b", &["c"]),
             ("c", &["d"]),
@@ -171,32 +228,47 @@ mod tests {
         );
     }
 
-    /// For every 4-step acyclic graph and non-empty subset, `dag` is in strict
-    /// topological order, is transitively reduced (no redundant edges), and
-    /// has the exact same reachability as `waits` restricted to the subset.
+    /// For every 4-step acyclic graph with mixed `{none, soft, hard}` edges
+    /// (3^6 = 729 graphs) and every non-empty subset (15 subsets), `dag` is in
+    /// strict topological order, preserves BOTH wait reachability and hard-pull
+    /// reachability exactly, keeps `hard` and `soft` disjoint, and emits no
+    /// redundant hard or soft edges.
     #[test]
-    fn dag_is_topological_and_transitively_reduced_for_all_four_step_graphs() {
+    fn dag_preserves_mixed_hard_and_soft_reachability_without_redundancy() {
         let names = ["a", "b", "c", "d"];
         let pairs: Vec<(usize, usize)> = (0..4)
             .flat_map(|later| (0..later).map(move |earlier| (later, earlier)))
             .collect();
-        for mask in 0..1u32 << pairs.len() {
-            let mut map: BTreeMap<String, Vec<String>> =
+        let total = 3usize.pow(pairs.len() as u32);
+        for mut code in 0..total {
+            let mut wait_map: BTreeMap<String, Vec<String>> =
                 names.iter().map(|&n| (n.to_owned(), Vec::new())).collect();
-            for (bit, &(later, earlier)) in pairs.iter().enumerate() {
-                if mask >> bit & 1 == 1 {
-                    map.get_mut(names[later])
+            let mut pull_map: BTreeMap<String, Vec<String>> =
+                names.iter().map(|&n| (n.to_owned(), Vec::new())).collect();
+            for &(later, earlier) in &pairs {
+                let kind = code % 3;
+                code /= 3;
+                if kind >= 1 {
+                    wait_map
+                        .get_mut(names[later])
+                        .unwrap()
+                        .push(names[earlier].to_owned());
+                }
+                if kind == 2 {
+                    pull_map
+                        .get_mut(names[later])
                         .unwrap()
                         .push(names[earlier].to_owned());
                 }
             }
-            let closure = waits(&map).expect("acyclic");
+            let wait_closure = waits(&wait_map).expect("acyclic");
+            let pull_closure = closure(&pull_map, "pulls", "a step pulls itself").expect("acyclic");
             for sub in 1..1u32 << 4 {
                 let subset: BTreeSet<&str> = (0..4)
                     .filter(|i| sub >> i & 1 == 1)
                     .map(|i| names[i])
                     .collect();
-                let ordered = dag(&subset, &closure);
+                let ordered = dag(&subset, &wait_closure, &pull_closure);
                 assert_eq!(ordered.len(), subset.len());
 
                 let pos: BTreeMap<&str, usize> = ordered
@@ -204,49 +276,69 @@ mod tests {
                     .enumerate()
                     .map(|(idx, item)| (item.step, idx))
                     .collect();
-                let edges: BTreeMap<&str, BTreeSet<&str>> = ordered
-                    .iter()
-                    .map(|item| (item.step, item.after.iter().copied().collect()))
-                    .collect();
 
-                // Topological order: every direct predecessor appears strictly earlier.
+                let mut wait_reach: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+                let mut pull_reach: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
                 for item in &ordered {
                     for dep in &item.after {
-                        assert!(
-                            pos[dep] < pos[item.step],
-                            "{dep} must precede {}",
-                            item.step
-                        );
+                        assert!(pos[dep] < pos[item.step]);
                     }
-                }
+                    // `hard` and `soft` are disjoint and partition `after`.
+                    for dep in &item.hard {
+                        assert!(!item.soft.contains(dep));
+                    }
+                    assert_eq!(item.hard.len() + item.soft.len(), item.after.len());
 
-                // Compute reachability of `dag` and verify exact equality with restricted `waits`.
-                let mut reach: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-                for item in &ordered {
-                    let mut all = BTreeSet::new();
+                    // Exact wait reachability.
+                    let mut all_w = BTreeSet::new();
                     for dep in &item.after {
-                        all.insert(*dep);
-                        all.extend(reach[dep].iter().copied());
+                        all_w.insert(*dep);
+                        all_w.extend(wait_reach[dep].iter().copied());
                     }
-                    let expected: BTreeSet<&str> = closure[item.step]
+                    let exp_w: BTreeSet<&str> = wait_closure[item.step]
                         .iter()
                         .filter_map(|other| subset.get(other.as_str()).copied())
                         .collect();
-                    assert_eq!(all, expected);
-                    // Minimal (transitively reduced): no direct edge is reachable via another edge.
-                    for dep in &item.after {
+                    assert_eq!(all_w, exp_w);
+
+                    // Exact pull reachability via `hard` edges alone.
+                    let mut all_p = BTreeSet::new();
+                    for dep in &item.hard {
+                        all_p.insert(*dep);
+                        all_p.extend(pull_reach[dep].iter().copied());
+                    }
+                    let exp_p: BTreeSet<&str> = pull_closure[item.step]
+                        .iter()
+                        .filter_map(|other| subset.get(other.as_str()).copied())
+                        .collect();
+                    assert_eq!(all_p, exp_p);
+
+                    // No redundant hard edge via another hard edge.
+                    for dep in &item.hard {
+                        assert!(
+                            !item
+                                .hard
+                                .iter()
+                                .any(|other| other != dep && pull_reach[other].contains(dep)),
+                            "redundant hard edge {} -> {dep}",
+                            item.step
+                        );
+                    }
+                    // No redundant soft edge via any wait edge.
+                    for dep in &item.soft {
                         assert!(
                             !item
                                 .after
                                 .iter()
-                                .any(|other| other != dep && reach[other].contains(dep)),
-                            "redundant edge {} < {dep} in {ordered:?}",
+                                .any(|other| other != dep && wait_reach[other].contains(dep)),
+                            "redundant soft edge {} -> {dep}",
                             item.step
                         );
                     }
-                    reach.insert(item.step, all);
+
+                    wait_reach.insert(item.step, all_w);
+                    pull_reach.insert(item.step, all_p);
                 }
-                assert_eq!(edges.len(), subset.len());
             }
         }
     }

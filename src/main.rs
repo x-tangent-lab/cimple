@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cimple::{
-    Cancel, CheckReport, Defaults, Description, End, FinallyStep, Report, RunOptions, SchemaTarget,
-    Selection, Step, StepStatus, Steps, Template, Told, check_description, schema,
+    Cancel, CheckReport, Defaults, Description, End, FinallyStep, MachinePhase, Report, RunOptions,
+    SchemaTarget, Selection, Step, StepStatus, Steps, Template, Told, check_description, schema,
 };
 use clic::{Clic, Outcome, ParseOptions, Serde};
 
@@ -86,12 +86,34 @@ impl From<CliSchemaTarget> for SchemaTarget {
     }
 }
 
+#[derive(Default, Clic)]
+enum CliMachinePhase {
+    /// Main and `finally` step DAG (default).
+    #[default]
+    Main,
+    /// Pre-execution conditional `guard.files` evaluation machine.
+    Guard,
+}
+
+impl From<CliMachinePhase> for MachinePhase {
+    fn from(phase: CliMachinePhase) -> Self {
+        match phase {
+            CliMachinePhase::Main => MachinePhase::Main,
+            CliMachinePhase::Guard => MachinePhase::Guard,
+        }
+    }
+}
+
 #[derive(Clic)]
 enum Command {
     /// Say what changed and which steps are needed, run them, and say how each ended.
     Run,
     /// Print the machine that a run would run.
-    Machine,
+    Machine {
+        /// Which phase to print (`main` or `guard`).
+        #[clic(default)]
+        phase: CliMachinePhase,
+    },
     /// Print the execution plan for the change as JSON, without running anything.
     Plan,
     /// Validate the description and compiled machines without inspecting git or running commands.
@@ -245,13 +267,14 @@ fn act(
         say!("{json}");
         return Ok(clic::exit::OK);
     }
-    let (work_dir, selection) = if everything {
+    let (work_dir, selection, merge_base) = if everything {
         let dir = cimple::root(Path::new(".")).unwrap_or_else(|_| PathBuf::from("."));
         (
             dir,
             Selection::Everything {
                 reason: "`everything` is set".to_owned(),
             },
+            None,
         )
     } else {
         let base = base.ok_or_else(|| {
@@ -259,21 +282,21 @@ fn act(
         })?;
         let root = cimple::root(Path::new(".")).map_err(one)?;
         let files = config_paths(&root, config_files);
-        let selection = match cimple::changed(&root, &base).map_err(one)? {
-            None => Selection::Everything {
-                reason: format!("git cannot say what changed since `{base}`"),
+        let found = cimple::diff(&root, &base).map_err(one)?;
+        let selection = match found
+            .files
+            .iter()
+            .find(|file| files.contains(file.as_str()))
+        {
+            Some(file) => Selection::Everything {
+                reason: format!("`{file}` of the description changed"),
             },
-            Some(changed) => match changed.iter().find(|file| files.contains(file.as_str())) {
-                Some(file) => Selection::Everything {
-                    reason: format!("`{file}` of the description changed"),
-                },
-                None => Selection::Changed {
-                    base,
-                    files: changed,
-                },
+            None => Selection::Changed {
+                base,
+                files: found.files,
             },
         };
-        (root, selection)
+        (root, selection, Some(found.merge_base))
     };
     let plan = steps.plan(selection, controls.only.iter().map(String::as_str))?;
     if matches!(command, Command::Plan) {
@@ -282,13 +305,28 @@ fn act(
         return Ok(clic::exit::OK);
     }
 
-    let made = steps.machine_for_plan(&plan, controls.fail_fast)?;
-    if matches!(command, Command::Machine) {
-        match &made {
+    if let Command::Machine { phase } = command {
+        let phase: MachinePhase = phase.into();
+        if phase == MachinePhase::Main && !plan.pending_guards.is_empty() {
+            eprintln!(
+                "cimple: conditional guards pending ({}); printing main machine assuming they \
+                 trigger (use `--phase guard` for the guard machine)",
+                plan.pending_guards.join(", ")
+            );
+        }
+        match steps.machine_for_phase(&plan, phase, controls.fail_fast)? {
             Some(made) => {
                 let _ = write!(io::stdout(), "{}", made.text);
             }
-            None => eprintln!("cimple: no step is needed, so there is no machine"),
+            None => match phase {
+                MachinePhase::Main => {
+                    eprintln!("cimple: no step is needed, so there is no machine")
+                }
+                MachinePhase::Guard => {
+                    eprintln!("cimple: no conditional guard is pending, so there is no machine")
+                }
+                _ => eprintln!("cimple: nothing to compile, so there is no machine"),
+            },
         }
         return Ok(clic::exit::OK);
     }
@@ -313,58 +351,70 @@ fn act(
                 say!("==> restricted to: {}", plan.only.join(", "));
             }
             for (name, step) in &plan.steps {
-                if !step.needed {
+                if !step.needed && !step.guard_pending {
                     say!("==> {name} is not needed");
                 } else {
                     match (
                         step.files.as_slice(),
+                        step.guard_pending,
+                        step.invalidated_by.as_slice(),
                         step.pulled_by.as_slice(),
                         step.guard_files.as_slice(),
                     ) {
-                        ([file], _, _) => say!("==> {name} is needed by {file}"),
-                        ([file, more @ ..], _, _) => {
+                        ([file], _, _, _, _) => say!("==> {name} is needed by {file}"),
+                        ([file, more @ ..], _, _, _, _) => {
                             say!("==> {name} is needed by {file} and {} more", more.len());
                         }
-                        ([], [other], _) => say!("==> {name} is needed for {other}"),
-                        ([], [other, more @ ..], _) => {
-                            say!("==> {name} is needed for {other} and {} more", more.len());
-                        }
-                        ([], [], [file]) => say!("==> {name} is guarded by {file}"),
-                        ([], [], [file, more @ ..]) => {
+                        ([], true, _, _, [file]) => say!("==> {name} is guarded by {file}"),
+                        ([], true, _, _, [file, more @ ..]) => {
                             say!("==> {name} is guarded by {file} and {} more", more.len());
                         }
-                        ([], [], []) => say!("==> {name} is not needed"),
+                        ([], _, [other], _, _) => say!("==> {name} is triggered by {other}"),
+                        ([], _, [other, more @ ..], _, _) => {
+                            say!("==> {name} is triggered by {other} and {} more", more.len());
+                        }
+                        ([], _, [], [other], _) => say!("==> {name} is needed for {other}"),
+                        ([], _, [], [other, more @ ..], _) => {
+                            say!("==> {name} is needed for {other} and {} more", more.len());
+                        }
+                        ([], _, [], [], [file]) => say!("==> {name} is guarded by {file}"),
+                        ([], _, [], [], [file, more @ ..]) => {
+                            say!("==> {name} is guarded by {file} and {} more", more.len());
+                        }
+                        ([], _, [], [], []) => say!("==> {name} is not needed"),
                     }
                 }
             }
         }
         _ => {}
     }
-    let report = match &made {
-        Some(made) => {
-            let cancel = Cancel::new();
-            let guard = signals::Guard::install(cancel.clone());
-            let mut run_options = RunOptions::new()
-                .dir(&work_dir)
-                .stream(controls.stream)
-                .cancel(&cancel);
-            if let Some(jobs) = controls.jobs {
-                run_options = run_options.jobs(jobs);
-            }
-            if let Some(logs) = controls.logs.as_deref() {
-                run_options = run_options.logs(logs);
-            }
-            let stream = controls.stream;
-            let ran = made.run_report(&steps, &run_options, |event| told(event, stream));
-            if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
-                return Ok(clic::exit::signaled(sig));
-            }
-            ran.map_err(one)?
+    let report = if plan.order.is_empty() && plan.pending_guards.is_empty() {
+        say!("==> no step is needed: nothing is to run");
+        Report::not_needed(&steps, Duration::ZERO)
+    } else {
+        let cancel = Cancel::new();
+        let guard = signals::Guard::install(cancel.clone());
+        let mut run_options = RunOptions::new()
+            .dir(&work_dir)
+            .stream(controls.stream)
+            .cancel(&cancel);
+        if let Some(jobs) = controls.jobs {
+            run_options = run_options.jobs(jobs);
         }
-        None => {
-            say!("==> no step is needed: nothing is to run");
-            Report::not_needed(&steps, Duration::ZERO)
+        if let Some(logs) = controls.logs.as_deref() {
+            run_options = run_options.logs(logs);
         }
+        if let Some(mb) = merge_base.as_deref() {
+            run_options = run_options.merge_base(mb);
+        }
+        let stream = controls.stream;
+        let ran = steps.run_plan(&plan, controls.fail_fast, &run_options, |event| {
+            told(event, stream);
+        });
+        if let Some(sig) = guard.as_ref().and_then(signals::Guard::caught) {
+            return Ok(clic::exit::signaled(sig));
+        }
+        ran.map_err(one)?
     };
     let elapsed = format_duration(Duration::from_millis(report.duration_ms));
     say!("==> how each step ended ({elapsed}):");
