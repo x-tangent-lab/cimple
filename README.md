@@ -16,7 +16,7 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 ## The command
 
 - `cimple run` says what changed and which steps are needed, resolves any undecided conditional guards first, runs the main and `finally` phases, and says how each step ended: passed, failed, failed (allowed), skipped, blocked, or not needed.
-- `cimple plan` prints the execution plan (selection, pending conditional guards, topological order, parallel waves, match/invalidation/pull reasons, and direct wait edges) as versioned JSON (`schema_version = 1`), without running anything.
+- `cimple plan [--resolve-guards]` prints the execution plan (selection, pending conditional guards, topological order, parallel waves, match/invalidation/pull reasons, and direct wait edges) as versioned JSON (`schema_version = 1`), offline by default or resolving Phase 0 conditional guards first when `--resolve-guards` is passed.
 - `cimple machine [--phase main|guard]` prints the machine that a run would run (either the main phase or the Phase 0 conditional guard phase).
 - `cimple check [--json]` validates the description and compiled machines offline (no git repository or `--base` required, no commands executed), printing diagnostics to stderr or structured JSON with `--json`.
 - `cimple show [--only <step|@group>]` prints every fully resolved concrete step (with defaults, templates, groups, and matrices expanded) as versioned JSON without inspecting git or running commands.

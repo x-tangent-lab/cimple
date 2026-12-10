@@ -338,7 +338,7 @@ It ends with one of four classes of codes:
 - `machine` is fetched from `x-tangent-lab/machine.git` at tag `v2.0.2` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v2.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
 - CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
-- Latest tagged release: `v0.3.0` (pre-`1.0.0` release adding `matrix` in `[template.*]` and used for live CI dogfooding).
+- Latest tagged release: `v1.0.0` (first stable release).
 
 Relevant `machine v2.0.0` contracts that `cimple` relies on:
 
@@ -357,6 +357,7 @@ Relevant `machine v2.0.0` contracts that `cimple` relies on:
 - `MODEL.md`: mathematical formalism of the four-edge two-pass selection model, conditional/unconditional guards, exact bypass theorem, runtime outcomes, and worked traces.
 - `GUIDE.md`: engineer's cookbook and decision guide for writing idiomatic `.cimple` descriptions.
 - `README.md`: the scope, and the examples that the tests run. It is the documentation of the library.
+- `CHANGELOG.md`: version history and release notes.
 - `AGENTS.md`: the owner's rules for anyone working in the repository.
 - `Cargo.toml`: the crate, alone in its repository, and the one place for the version of each dependency.
 - `ci.cimple`: this repository's own CI description, run by a pinned release of `cimple` on pull requests and pushes to `main`.
@@ -445,6 +446,7 @@ The owner's, of 5 December 2026 unless a date is given:
 - **Add comprehensive CI tests, cut `v0.2.0`, and dogfood `cimple` as its own CI.** On 9 December 2026: owner requested extensive end-to-end CI tests across simple and complex workflows and running `cimple` as its own CI, cutting `v0.2.0` first so CI always runs from a pinned release tag before deciding on `v1.0.0`.
 - **Allow `matrix` inside `[template.*]` (`v0.3.0`).** On 9 December 2026: owner approved adding `matrix` to templates so templates cover every step field (whole-field override, template `{{param}}` substitution inside `matrix` values, and explicit `with = { p = "{{p}}" }` passthrough for child templates that define a matrix).
 - **Add `cimple plan --resolve-guards` (`Steps::resolve_plan`).** On 9 December 2026: owner approved adding `--resolve-guards` to `cimple plan` so multi-runner planners can resolve Phase 0 conditional `guard [files]` checks once before provisioning worker runners.
+- **Release `v1.0.0`.** On 10 December 2026: owner approved cutting the first stable release `v1.0.0` after verifying matrix templates, `plan --resolve-guards`, `machine v2.0.2` large-DAG compilation speed, and full-scale monorepo parity.
 
 Not confirmed by the owner. Each is settled from how the common tools work, and says what it follows. Where one goes apart from GitHub Actions, it says so, and why:
 

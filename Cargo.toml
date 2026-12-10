@@ -1,6 +1,6 @@
 [package]
 name = "cimple"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
 publish = false
 description = "Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs."
