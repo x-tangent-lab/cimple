@@ -178,16 +178,16 @@ template service params svc with { level = "1" } [./services/{{svc}}/**, ./share
   dir = ./services/{{svc}}
   env = { SERVICE = "{{svc}}", LEVEL = "{{level}}" }
 
-# Inherits `service` and supplies the command.
-template service-check use service:
-  $ ./scripts/check.sh
-
-# Static matrix using the template with explicit `with` passthrough:
-# expands to `lint-api` and `lint-web`.
-step lint use service-check with { svc = "{{svc}}", level = "2" }:
+# Inherits `service` and supplies the command plus a reusable matrix.
+template service-check use service with { svc = "{{svc}}" }:
   matrix:
     axes:
       svc = [api, web]
+  $ ./scripts/check.sh
+
+# Bodyless step inherits `service-check`'s matrix directly:
+# expands to `lint-api` and `lint-web`.
+step lint use service-check with { level = "2" }
 
 # Coupled matrix rows + axis + named exclusion:
 # expands to `suite-alpha-fast`, `suite-alpha-heavy`, `suite-beta-fast`.
