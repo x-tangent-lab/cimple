@@ -7,11 +7,11 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 - Read main steps (`[step.<name>]`), optional end-of-run teardown steps (`[finally.<name>]`, running after the main DAG passes or fails via `on = "always"` or `on = "failure"`), optional composable step templates (`[template.<name>]`, applied via `use` and `with`), optional named file sets (`[files]`), optional named step groups (`[groups]`, referenced as `@group` in dependency fields and `--only`), and optional shared defaults (`[defaults]` for `dir`, `env`, `timeout`, `retries`, and `meta`). Each step has a name, a shell command (`run`, one or a list) or no-shell argument list (`exec`), ordered include/exclude file patterns (`!pattern` and `@group`; optional with an implicit default — `[]` when a conditional `guard.files` or invalidating edge `needs`/`follows` is set, `["**"]` otherwise), four dependency edges (`needs`, `follows`, `pulls`, `after`), optional per-step `dir`, `env`, `timeout`, `retries`, `allow_failure`, opaque `meta` key-value labels (forwarded to `plan` and `results` JSON), optional runtime `guard` checks (`[step.<name>.guard]`: two-phase conditional `guard.files` checks with `CIMPLE_BASE`/`CIMPLE_MERGE_BASE`/`CIMPLE_MATCHED_FILES`, or unconditional inline guards cascading `skipped` through pulling edges `needs`/`pulls` without skipping `follows`/`after`), optional dynamic `foreach` fan-out (`[step.<name>.foreach]` discovering JSON lists or explicitly typed records at runtime), and optional `matrix` (`axes`, coupled `rows`, and named `exclude` tables, with `{{param}}` substitution and explicit `with` passthrough to templates).
 - Run the commands of a `run` list in order, in one shell, and end the step at the first that fails.
 - Ask git which files changed since the work of a repository left a commit (`git merge-base <base> HEAD`).
-- Say which steps a change needs using the pure boolean two-pass model (detailed in [MODEL.md](MODEL.md)): Pass 1 invalidates downstream along `needs` and `follows`, and Pass 2 pulls upstream prerequisites along `needs` and `pulls` without re-triggering Pass 1, optionally sliced to a subset with `only` and inspectable as a JSON execution plan (`plan`).
+- Say which steps a change needs using the pure boolean two-pass model (formally defined in [MODEL.md](MODEL.md), with recipes in [GUIDE.md](GUIDE.md)): Pass 1 invalidates downstream along `needs` and `follows`, and Pass 2 pulls upstream prerequisites along `needs` and `pulls` without re-triggering Pass 1, optionally sliced to a subset with `only` and inspectable as a JSON execution plan (`plan`).
 - Write the needed steps as one machine of the `machine` library: a static dependency graph where steps with no order between them run side by side, and every step waits for its predecessors while distinguishing pulling edges from non-pulling edges on `skipped`.
 - Run that machine with optional concurrency cap (`jobs`), `fail_fast`, live prefixed `stream` output, per-step `logs` files, and a JSON run report (`results`).
 - Tell when each step starts, retries, and ends with its elapsed time and output.
-- The command `cimple` does all this from configuration files (`-c` / `--config`, TOML or JSON) and CLI options or `key=value` overrides, which the `clic` library reads.
+- The command `cimple` does all this from configuration files (`-c` / `--config`, `.cimple`, `.toml`, or `.json`, chained in order) and CLI options or `key=value` overrides, which the `clic` library reads, plus canonical formatting with `cimple fmt`.
 
 ## The command
 
@@ -21,7 +21,8 @@ Run the steps that a change needs: a list of steps, each with a command, the fil
 - `cimple check [--json]` validates the description and compiled machines offline (no git repository or `--base` required, no commands executed), printing diagnostics to stderr or structured JSON with `--json`.
 - `cimple show [--only <step|@group>]` prints every fully resolved concrete step (with defaults, templates, groups, and matrices expanded) as versioned JSON without inspecting git or running commands.
 - `cimple schema [--target config|plan|report|show]` prints the canonical Draft 2020-12 JSON Schema for configuration files or JSON outputs without needing a configuration file.
-- `-c` / `--config` loads one or more TOML or JSON files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed (and runs from the current folder if not inside a git repository).
+- `cimple fmt [--check] [--indent <n>] [files...]` formats `.cimple` files canonically (default 2-space indent, `-` for stdin, defaults to `ci.cimple`), preserving comments and command text byte-for-byte.
+- `-c` / `--config` loads one or more `.cimple`, `.toml`, or `.json` files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed (and runs from the current folder if not inside a git repository).
 - Optional controls: `--only <step|@group>` (repeatable; restrict to a subset of steps, matrix templates, or `@group` step groups intersected with needed steps without re-pulling excluded prerequisites), `--jobs <n>` (max concurrent steps), `--fail-fast` (cancel remaining steps on first failure), `--stream` (stream `[<step>]` prefixed lines live instead of buffering), `--logs <dir>` (keep per-step stdout/stderr files), and `--results <file>` (write a JSON summary of every step's outcome, exit status, attempts, and duration).
 - Every step is needed when `--everything` is set or when a configuration file of the description changed. When git cannot resolve `--base` or compute a merge-base/diff, `cimple` refuses with status 125 instead of guessing.
 - Patterns and commands start at the root of the repository that holds the folder of the command (or the current folder with `--everything` outside a repository), unless a step sets `dir`.
@@ -46,45 +47,38 @@ A Unix system, with `git` and `/bin/sh`.
 
 `cargo test` runs these examples.
 
-The steps of a small book, in a file:
+The steps of a small book, in `ci.cimple`:
 
-```toml
-# check.toml
+```cimple
+# ci.cimple
 
-[files]
-# A named reusable file set; `!` excludes matching paths in order.
-notes = ["notes/**", "!notes/drafts/**"]
+files:
+  # A named reusable file set; `not` excludes matching paths in order.
+  notes = [./notes/**, not ./notes/drafts/**]
 
-[step.spelling]
-# A command line, which the shell runs.
-run = "! grep --line-number 'teh' notes/*.md"
 # `*` is any characters but `/`.
-files = ["notes/*.md"]
+step spelling [./notes/*.md]:
+  # A command line, which the shell runs.
+  $ ! grep --line-number 'teh' notes/*.md
 
-[step.links]
-# Several commands, in one shell: the folder of the first holds for the
-# second, and the first that fails ends the step.
-run = [
-    "cd notes",
-    "test -e index.md",
-]
-# `@notes` references the named file set above (`**` matches across folders).
-files = ["@notes"]
+# `notes` references the named file set above (`**` matches across folders).
+step links [notes]:
+  # Several commands, in one shell: the folder of the first holds for the
+  # second, and the first that fails ends the step.
+  $ cd notes
+  $ test -e index.md
 
-[step.book]
-run = "cat notes/*.md | wc -l"
-files = ["@notes", "cover.txt"]
-# `needs` invalidates downstream and pulls prerequisites; `after` orders only when both run.
-needs = "links"
-after = "spelling"
+# `<(links)>` (`needs`) invalidates downstream and pulls prerequisites;
+# `(spelling)` (`after`) orders only when both run.
+step book [notes, ./cover.txt] <(links)> (spelling):
+  $ cat notes/*.md | wc -l
 
-[step.licence]
-# A program and its arguments, run with no shell.
-exec = ["test", "-s", "LICENCE"]
-files = ["LICENCE"]
+step licence [./LICENCE]:
+  # A program and its arguments, run with no shell.
+  $ ["test", "-s", "LICENCE"]
 ```
 
-`cimple machine -c check.toml --everything` prints the machine of every step. `licence`, `links` and `spelling` run at the same time, and `book` starts once `links` and `spelling` pass. The two commands of `links` are one command line, where the shell reads each one whole and goes on while they pass:
+`cimple machine -c ci.cimple --everything` prints the machine of every step. `licence`, `links` and `spelling` run at the same time, and `book` starts once `links` and `spelling` pass. The two commands of `links` are one command line, where the shell reads each one whole and goes on while they pass:
 
 ```machine
 use std: all
@@ -96,7 +90,7 @@ spelling = $ ! grep --line-number 'teh' notes/*.md
 check = all(licence & links & spelling & book < (links, spelling))
 ```
 
-After a change to one note that misspells a word, `cimple run -c check.toml --base main` runs three of the four steps and ends with 1. The two steps that run at the same time may tell in another order:
+After a change to one note that misspells a word, `cimple run -c ci.cimple --base main` runs three of the four steps and ends with 1. The two steps that run at the same time may tell in another order:
 
 ```text
 ==> 1 file changed since `main`:

@@ -1,0 +1,38 @@
+# ci.cimple: a repository using step metadata, coupled matrix rows,
+# guarded lockfile triggers, pull-only edges, and dynamic parallel fan-out.
+#
+# The commands are stand-ins, so that the example needs no tool.
+
+defaults:
+  meta = { pool = "standard" }
+
+step build [./core/**]:
+  $ echo 'core is built'
+
+# Coupled matrix variants: each row pairs its marker, worker count, and pool.
+# Edits to `./core/**` run every variant directly; edits to `./deps.lock` alone
+# invoke the guard, which skips variants whose marker is absent from `deps.lock`.
+step suite [./core/**]:
+  meta = { pool = "{{pool}}" }
+  matrix:
+    rows:
+      fast = { marker = "fast", workers = "4", pool = "standard" }
+      heavy = { marker = "heavy", workers = "1", pool = "large" }
+  guard [./deps.lock]:
+    skip_on = [exit 1]
+    $ grep -q '{{marker}}' deps.lock
+  $ echo 'suite {{marker}} ran with {{workers}} workers'
+
+# Pulls `suite-heavy` on edits to `./pack/**` unconditionally (bypassing
+# `guard`), without `./core/**` edits triggering a packaging run.
+step package [./pack/**] (suite-heavy)>:
+  $ echo 'package built'
+
+# Dynamic fan-out: reads shards from `shards.json` at runtime and runs every
+# shard in parallel once `build` passes.
+step shards [./core/**, ./shards.json] <(build)>:
+  foreach:
+    format = json-records
+    fields = { path = text, workers = number }
+    $ cat shards.json
+  $ echo 'shard {{path}} ran with {{workers}} workers'

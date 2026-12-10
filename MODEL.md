@@ -1,6 +1,6 @@
 # `cimple` Step Execution Model
 
-This document defines the mathematical semantics of step selection, the four-edge dependency model, conditional and unconditional guards, and runtime outcomes in `cimple`.
+This document defines the mathematical semantics of step selection, the four-edge dependency model, conditional and unconditional guards, and runtime outcomes in `cimple`. For practical `.cimple` recipes and when to choose each construct, see [GUIDE.md](GUIDE.md).
 
 ---
 
@@ -8,28 +8,35 @@ This document defines the mathematical semantics of step selection, the four-edg
 
 After templates, defaults, step groups, and matrices are expanded, a description defines a finite set of concrete steps $S$. Every concrete step $s \in S$ has:
 
-| Symbol | Field | Meaning |
+| Symbol | `.cimple` / Config field | Meaning |
 | --- | --- | --- |
-| $F(s)$ | `files` | Direct file-trigger rules (ordered includes, `!` excludes, and `@set` references). |
-| $G(s)$ | `guard.files` | Optional coarse file-trigger rules for a **conditional guard** (empty if unguarded, or if the guard is unconditional). |
-| $P_F(s)$ | Conditional `guard` (`guard.files` non-empty) | File-change predicate evaluated in the guard phase (`1` = input changed / run, `0` = matched `skip_on` / clean, or failure/timeout). Present iff $G(s) \neq \emptyset$. |
-| $P_R(s)$ | Unconditional `guard` (`guard.files` empty) | Runtime precondition checked inline right before $s$'s command (`run`, `skip`, or failure/timeout). Present iff $s$ declares a guard with $G(s) = \emptyset$. |
-| $W(s) \subseteq S$ | `after` $\cup$ `pulls` $\cup$ `follows` $\cup$ `needs` | Execution-order predecessors: if both $u \in W(s)$ and $s$ run, $s$ waits for $u$. The directed graph $(S, W)$ is acyclic. |
-| $I(s) \subseteq W(s)$ | `follows` $\cup$ `needs` | Downstream invalidation predecessors (Pass 1). Write $a \le_I b$ when $a = b$ or $b$ is transitively invalidated by $a$. |
-| $P(s) \subseteq W(s)$ | `pulls` $\cup$ `needs` | Hard upstream pull predecessors (Pass 2). Write $a \le_P b$ when $a = b$ or $b$ transitively pulls $a$. |
+| $F(s)$ | `[./...]` / `files` | Direct file-trigger rules (ordered includes, `not` / `!` excludes, and file-set references). |
+| $G(s)$ | `guard [./...]:` / `guard.files` | Optional coarse file-trigger rules for a **conditional guard** (empty if unguarded, or if the guard is unconditional). |
+| $P_F(s)$ | Conditional `guard [./...]:` | File-change predicate evaluated in the guard phase (`1` = input changed / run, `0` = matched `skip_on` / clean, or failure/timeout). Present iff $G(s) \neq \emptyset$. |
+| $P_R(s)$ | Unconditional `guard:` (no files) | Runtime precondition checked inline right before $s$'s command (`run`, `skip`, or failure/timeout). Present iff $s$ declares a guard with $G(s) = \emptyset$. |
+| $W(s) \subseteq S$ | `(u)`, `(u)>`, `<(u)`, `<(u)>` (`after` $\cup$ `pulls` $\cup$ `follows` $\cup$ `needs`) | Execution-order predecessors: if both $u \in W(s)$ and $s$ run, $s$ waits for $u$. The directed graph $(S, W)$ is acyclic. |
+| $I(s) \subseteq W(s)$ | `<(u)`, `<(u)>` (`follows` $\cup$ `needs`) | Downstream invalidation predecessors (Pass 1). Write $a \le_I b$ when $a = b$ or $b$ is transitively invalidated by $a$. |
+| $P(s) \subseteq W(s)$ | `(u)>`, `<(u)>` (`pulls` $\cup$ `needs`) | Hard upstream pull predecessors (Pass 2). Write $a \le_P b$ when $a = b$ or $b$ transitively pulls $a$. |
 | $\text{allow}(s)$ | `allow_failure` | Whether failure or timeout becomes `allowed-failure` instead of `failed`. |
-| $\text{phase}(s)$ | `step` vs `finally` (`on = "always" \| "failure"`) | Main phase, `finally (always)`, or `finally (failure)`. |
+| $\text{phase}(s)$ | `step` vs `finally on always\|failure` | Main phase, `finally (always)`, or `finally (failure)`. |
 
 ### The 2×2 Dependency Matrix (declared on downstream step $s$)
 
-Every dependency edge places $u \in W(s)$ (if both $u$ and $s$ run, $s$ waits for $u$). Two orthogonal booleans partition the four edge types:
+Every dependency edge wraps upstream step names in `(...)` and places $u \in W(s)$ (if both $u$ and $s$ run, $s$ waits for $u$). Two orthogonal arrows sit directly around `(...)`:
 
-| Edge field on step $s$ | Waits for $u$ ($W$) | $u$ invalidates $s$ (Pass 1, $I$) | $s$ pulls $u$ (Pass 2, $P$) | On $u$ `skipped` | Typical role |
-| --- | --- | --- | --- | --- | --- |
-| `after` | Yes | No | No | $s$ still runs | **Wait only:** fail fast on cheap checks without pulling or invalidating. |
-| `pulls` | Yes | No | **Yes** | $s$ skips | **Pull only:** materialize $u$ whenever $s$ runs, without $u$ triggering $s$ (e.g. a slow benchmark pulling a build). |
-| `follows` | Yes | **Yes** | No | $s$ still runs | **Invalidate only:** $u$ triggers $s$ (and $s$ waits for $u$), without $s$ pulling $u$ on $s$-only edits (e.g. a service build invalidated by shared library tests). |
-| `needs` | Yes | **Yes** | **Yes** | $s$ skips | **Bidirectional:** full artifact chain — $u$ invalidates $s$ and $s$ pulls $u$ (e.g. tests or packaging bound to a build). |
+```text
+  step s  ...  [ < ] (u) [ > ]
+                 │         │
+                 │         └──  `>` on the right: s PULLS u (Pass 2, hard — cascades `skipped`)
+                 └────────────  `<` on the left:  u INVALIDATES s (Pass 1 — arrow points into s)
+```
+
+| `.cimple` syntax | Field on step $s$ | Waits for $u$ ($W$) | $u$ invalidates $s$ (Pass 1, $I$) | $s$ pulls $u$ (Pass 2, $P$) | On $u$ `skipped` | Typical role |
+| --- | --- | --- | --- | --- | --- | --- |
+| `(u)` | `after` | Yes | No | No | $s$ still runs | **Wait only:** fail fast on cheap checks without pulling or invalidating. |
+| `(u)>` | `pulls` | Yes | No | **Yes** | $s$ skips | **Pull only:** materialize $u$ whenever $s$ runs, without $u$ triggering $s$ (e.g. a slow benchmark pulling a build). |
+| `<(u)` | `follows` | Yes | **Yes** | No | $s$ still runs | **Invalidate only:** $u$ triggers $s$ (and $s$ waits for $u$), without $s$ pulling $u$ on $s$-only edits (e.g. a service build invalidated by shared library tests). |
+| `<(u)>` | `needs` | Yes | **Yes** | **Yes** | $s$ skips | **Bidirectional:** full artifact chain — $u$ invalidates $s$ and $s$ pulls $u$ (e.g. tests or packaging bound to a build). |
 
 ### Conditional vs. Unconditional Guards
 
@@ -174,14 +181,13 @@ Within each phase (main steps first, then `finally` steps after main completes):
 ### Trace A — Monorepo Using All Four Edge Types
 
 ```text
-shared-tests   files = ["shared/**"]
-api-build      files = ["api/**"]      follows = ["shared-tests"]
-web-build      files = ["web/**"]      follows = ["shared-tests"]
-api-tests      (files omitted -> [])   needs   = ["api-build"]
-web-tests      (files omitted -> [])   needs   = ["web-build"]
-slow-bench     files = ["bench/**"]    pulls   = ["api-build"]
-end-to-end     files = ["e2e/**"]      needs   = ["api-build", "web-build"]
-                                       after   = ["api-tests", "web-tests"]
+shared-tests   [./shared/**]
+api-build      [./api/**]     <(shared-tests)
+web-build      [./web/**]     <(shared-tests)
+api-tests                     <(api-build)>
+web-tests                     <(web-build)>
+slow-bench     [./bench/**]   (api-build)>
+end-to-end     [./e2e/**]     <(api-build, web-build)> (api-tests, web-tests)
 ```
 
 **Change 1: `api/code.txt` changed**

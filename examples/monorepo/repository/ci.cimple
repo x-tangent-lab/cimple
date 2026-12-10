@@ -1,0 +1,35 @@
+# ci.cimple: the checks of a monorepo with two services, `api` and `web`,
+# and a library that both use, `shared`.
+#
+# The commands are stand-ins, so that the example needs no tool: each one
+# fails when a file that it reads holds its word.
+
+step shared-tests [./shared/**]:
+  $ ! grep --recursive --line-number 'FAILS' shared
+  $ echo 'the tests of shared passed'
+
+# Each service reads the library, so a change to `shared` invalidates its build
+# (`<(shared-tests)`) without an `api`-only change pulling `shared-tests`.
+step api-build [./api/**] <(shared-tests):
+  $ ! grep --recursive --line-number 'DOES NOT BUILD' api shared
+  $ echo 'api is built'
+
+# No file list: runs whenever `api-build` is invalidated, and pulls `api-build`.
+step api-tests <(api-build)>:
+  $ ! grep --recursive --line-number 'FAILS' api
+  $ echo 'the tests of api passed'
+
+step web-build [./web/**] <(shared-tests):
+  $ ! grep --recursive --line-number 'DOES NOT BUILD' web shared
+  $ echo 'web is built'
+
+step web-tests <(web-build)>:
+  $ ! grep --recursive --line-number 'FAILS' web
+  $ echo 'the tests of web passed'
+
+# The one step that spans both services. A change to either service build
+# invalidates it and pulls the other build (`<(api-build, web-build)>`), while
+# unit tests are ordered before it only when they already run.
+step end-to-end [./e2e/**] <(api-build, web-build)> (api-tests, web-tests):
+  $ ! grep --recursive --line-number 'BREAKS THE JOURNEY' api web e2e
+  $ echo 'api and web work together'

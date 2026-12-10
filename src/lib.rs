@@ -19,13 +19,15 @@
 //!    [`FieldType`]), and optional [`Matrix`] / [`MatrixAxis`] parameter
 //!    matrices), optional end-of-run [`FinallyStep`] steps ([`FinallyOn`]),
 //!    shared [`Defaults`], named file sets (`[files]`), and named step groups
-//!    (`[groups]`), and validate them all at once with [`Steps::from_description`]
-//!    (or shorthands [`Steps::new`] and [`Steps::with_files`]). Use
-//!    [`check_description`] ([`CheckReport`]) to validate both rules and
-//!    compiled `machine` graphs offline, [`Steps::resolved`] ([`Resolved`],
-//!    [`ResolvedStep`]) to inspect every concrete resolved step as JSON, and
-//!    [`schema`] ([`SchemaTarget`], [`SCHEMA_VERSION`]) to emit Draft 2020-12
-//!    JSON Schemas.
+//!    (`[groups]`), either directly in Rust or parsed from `.cimple` text with
+//!    [`parse_dsl`] (and formatted canonically with [`format_dsl`] /
+//!    [`FormatOptions`]), and validate them all at once with
+//!    [`Steps::from_description`] (or shorthands [`Steps::new`] and
+//!    [`Steps::with_files`]). Use [`check_description`] ([`CheckReport`]) to
+//!    validate both rules and compiled `machine` graphs offline,
+//!    [`Steps::resolved`] ([`Resolved`], [`ResolvedStep`]) to inspect every
+//!    concrete resolved step as JSON, and [`schema`] ([`SchemaTarget`],
+//!    [`SCHEMA_VERSION`]) to emit Draft 2020-12 JSON Schemas.
 //! 3. **Select, subset, and plan**:
 //!    Call [`Steps::needed`] to get the [`Need`] (matching files, invalidators,
 //!    pullers, and guard flags) for each selected step, or [`Steps::plan`] with
@@ -59,6 +61,7 @@
 
 mod change;
 mod check;
+mod dsl;
 mod made;
 mod order;
 mod pattern;
@@ -69,6 +72,9 @@ mod steps;
 
 pub use crate::change::{Diff, changed, diff, root};
 pub use crate::check::{CheckReport, check_description};
+#[cfg(feature = "command")]
+pub use crate::dsl::CimpleFormat;
+pub use crate::dsl::{DslError, FormatOptions, format_dsl, parse_dsl};
 pub use crate::made::{MachinePhase, Made};
 pub use crate::plan::{Plan, Selection, StepPlan};
 pub use crate::run::{Cancel, End, Report, RunOptions, StepResult, StepStatus, Stream, Told};
