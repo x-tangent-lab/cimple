@@ -1,4 +1,5 @@
-# Checks every pull request, and `main` after every merge.
+# Checks every pull request, and `main` after every merge, using a pinned
+# release of cimple rather than the files under test.
 name: CI
 
 on:
@@ -16,6 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CIMPLE_VERSION: v0.2.0
 
 jobs:
   check:
@@ -29,29 +31,44 @@ jobs:
       # Outside the checkout, which is emptied before every run, so that
       # only what changed is built again.
       CARGO_TARGET_DIR: ${{ github.workspace }}/../cimple-target
+      CIMPLE_BIN_ROOT: ${{ github.workspace }}/../cimple-bin
     steps:
       - name: Fetch the repository
         uses: actions/checkout@v7
         with:
+          # Full history is needed so `git merge-base <base> HEAD` succeeds.
+          fetch-depth: 0
           # The machine outlives the run, so no access to GitHub stays on it.
           persist-credentials: false
 
-      - name: Check the format
-        run: cargo fmt --check
+      - name: Ensure pinned cimple release
+        run: |
+          set -eu
+          install_dir="${CIMPLE_BIN_ROOT}/${CIMPLE_VERSION}"
+          if [ ! -x "${install_dir}/bin/cimple" ]; then
+            mkdir -p "${CIMPLE_BIN_ROOT}"
+            staging_dir="${install_dir}.tmp.$$"
+            rm -rf "${staging_dir}"
+            trap 'rm -rf "${staging_dir}"' EXIT
+            CARGO_NET_GIT_FETCH_WITH_CLI=true \
+            CARGO_TARGET_DIR="${staging_dir}/target" \
+              cargo install \
+                --git ssh://git@github.com/x-tangent-lab/cimple.git \
+                --tag "${CIMPLE_VERSION}" \
+                --locked \
+                --root "${staging_dir}"
+            rm -rf "${staging_dir}/target"
+            rm -rf "${install_dir}"
+            mv "${staging_dir}" "${install_dir}"
+            trap - EXIT
+          fi
+          echo "${install_dir}/bin" >> "${GITHUB_PATH}"
+          "${install_dir}/bin/cimple" --version
 
-      - name: Check the lints, and refuse every warning
-        run: cargo clippy --locked --all-targets -- --deny warnings
+      - name: Run cimple for pull request
+        if: github.event_name == 'pull_request'
+        run: cimple run -c ci.cimple --base "${{ github.event.pull_request.base.sha }}"
 
-      - name: Run the tests
-        run: cargo test --locked
-
-      - name: Run library tests without default features
-        run: cargo test --locked --no-default-features
-
-      - name: Check documentation builds cleanly
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps
-
-      - name: Show what cimple says for each change of the examples
-        run: cargo test --locked --test repositories the_examples -- --nocapture
+      - name: Run cimple for main
+        if: github.event_name != 'pull_request'
+        run: cimple run -c ci.cimple --everything
