@@ -1,0 +1,20 @@
+about = "`services/api` changed with an advisory warning: `advisory` ends `failed (allowed)` without failing the run or triggering `on-failure-dump`, `compat-*` bypass their lockfile guard, `verify-shards` is invalidated by `build-api` and pulls `build-web` (without `lint-web`), and `bench` stays not needed."
+status = 0
+
+[ends]
+advisory = "failed (allowed)"
+bench = "not needed"
+build-api = "passed"
+build-web = "passed"
+cleanup = "passed"
+compat-fast-small = "passed"
+compat-full-large = "passed"
+compat-full-small = "passed"
+device-probe = "not needed"
+device-report = "not needed"
+docs-check = "not needed"
+lint-api = "passed"
+lint-web = "not needed"
+on-failure-dump = "not needed"
+shared-check = "not needed"
+verify-shards = "passed"

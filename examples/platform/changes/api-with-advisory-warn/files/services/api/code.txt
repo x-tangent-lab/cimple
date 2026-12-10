@@ -1,0 +1,2 @@
+api ok
+WARN deprecated symbol

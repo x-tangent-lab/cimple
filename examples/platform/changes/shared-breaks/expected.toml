@@ -1,0 +1,20 @@
+about = "`shared` fails: `build-api`, `build-web`, and `verify-shards` are invalidated and blocked, while both `finally` steps (`cleanup` then `on-failure-dump`) run."
+status = 1
+
+[ends]
+advisory = "not needed"
+bench = "not needed"
+build-api = "blocked"
+build-web = "blocked"
+cleanup = "passed"
+compat-fast-small = "not needed"
+compat-full-large = "not needed"
+compat-full-small = "not needed"
+device-probe = "not needed"
+device-report = "not needed"
+docs-check = "not needed"
+lint-api = "not needed"
+lint-web = "not needed"
+on-failure-dump = "passed"
+shared-check = "failed"
+verify-shards = "blocked"

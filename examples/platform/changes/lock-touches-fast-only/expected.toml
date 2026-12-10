@@ -1,0 +1,20 @@
+about = "`deps.lock` changed with a `fast` diff only: Phase 0 conditional guards inspect `git diff $CIMPLE_MERGE_BASE`, running `compat-fast-small` while skipping `compat-full-*`, then running `cleanup`."
+status = 0
+
+[ends]
+advisory = "not needed"
+bench = "not needed"
+build-api = "not needed"
+build-web = "not needed"
+cleanup = "passed"
+compat-fast-small = "passed"
+compat-full-large = "skipped"
+compat-full-small = "skipped"
+device-probe = "not needed"
+device-report = "not needed"
+docs-check = "not needed"
+lint-api = "not needed"
+lint-web = "not needed"
+on-failure-dump = "not needed"
+shared-check = "not needed"
+verify-shards = "not needed"
