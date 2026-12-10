@@ -335,7 +335,7 @@ It ends with one of four classes of codes:
 - A Unix system, with `git` and `/bin/sh`.
 - The toolchain of `rust-toolchain.toml`, which is 1.100.0.
 - `machine` and `clic` come from private repositories, which the manifest names. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says, so the machine needs a key that reads them.
-- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v2.0.1` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v2.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
+- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v2.0.2` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v2.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
 - CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
 - Latest tagged release: `v0.3.0` (pre-`1.0.0` release adding `matrix` in `[template.*]` and used for live CI dogfooding).
