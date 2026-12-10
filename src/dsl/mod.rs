@@ -1082,12 +1082,6 @@ step  build  [./src/**]:
                 5,
                 "start a multi-line",
             ),
-            (
-                "template t [./x]:\n  matrix:\n    axes:\n      a = [x]\n",
-                2,
-                3,
-                "not allowed inside a `template`",
-            ),
             ("step p [./x]:\n  env = {}\n", 2, 9, "empty map `{}`"),
             ("step p [./x]:\n\t$ true\n", 2, 1, "tabs are not allowed"),
             ("step p [./x]:\r\n  $ true\n", 1, 14, "carriage return"),
@@ -1154,5 +1148,37 @@ step test <()>:
         let mut reg = FormatRegistry::defaults();
         reg.register(Box::new(CimpleFormat));
         assert!(reg.for_extension("cimple").is_some());
+    }
+
+    #[test]
+    fn template_matrix_parses_validates_and_formats_canonically() {
+        let src = "\
+template base params pkg with { runner = \"ubuntu\" } [./pkgs/{{pkg}}/**]:
+  meta = { runner = \"{{runner}}\", pkg = \"{{pkg}}\" }
+  $ echo {{pkg}} {{runner}}
+
+template dual use base with { runner = \"{{runner}}\" }:
+  matrix:
+    axes:
+      runner = { linux = \"ubuntu\", macos = \"macos\" }
+
+step alpha use dual with { pkg = \"alpha\" }
+
+step beta use dual with { pkg = \"beta\" } <(alpha)
+";
+        let formatted = format_dsl(src, &FormatOptions::default()).expect("format");
+        assert_eq!(formatted, src);
+        let desc = parse_dsl(&formatted).expect("parse");
+        let steps = crate::Steps::from_description(desc).expect("validate");
+        assert_eq!(
+            steps.all().keys().cloned().collect::<Vec<_>>(),
+            vec!["alpha-linux", "alpha-macos", "beta-linux", "beta-macos"]
+        );
+        assert_eq!(steps.all()["alpha-linux"].run, ["echo alpha ubuntu"]);
+        assert_eq!(steps.all()["beta-macos"].meta["runner"], "macos");
+        assert_eq!(
+            steps.all()["beta-linux"].follows,
+            ["alpha-linux", "alpha-macos"]
+        );
     }
 }

@@ -299,7 +299,7 @@ fn config_schema() -> Value {
             "type": "string",
             "enum": ["always", "failure"]
         },
-        "template": step_like_properties(true, false, false),
+        "template": step_like_properties(true, true, false),
         "step": step_like_properties(false, true, false),
         "finallyStep": step_like_properties(false, true, true)
     });
@@ -817,6 +817,13 @@ mod tests {
                     "params": ["name"],
                     "run": "echo {{name}}",
                     "files": ["pkg/{{name}}/**"]
+                },
+                "dual": {
+                    "use": "pkg",
+                    "matrix": {
+                        "axes": { "os": ["linux", "mac"] },
+                        "exclude": { "no-mac": { "os": "mac" } }
+                    }
                 }
             },
             "step": {

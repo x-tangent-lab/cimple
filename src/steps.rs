@@ -245,7 +245,7 @@ fn parse_skip_on(owner: &str, raw: &[String], wrong: &mut Vec<String>) -> SkipOn
 /// A reusable, composable step template declared under `[template.<name>]`.
 ///
 /// Templates hold any subset of step fields (`run`, `exec`, `files`, `needs`,
-/// `follows`, `pulls`, `after`, `dir`, `env`, `timeout`, `retries`,
+/// `follows`, `pulls`, `after`, `dir`, `env`, `timeout`, `retries`, `matrix`,
 /// `allow_failure`, `meta`, `guard`, `foreach`), declare explicit required
 /// [`params`](Self::params) and optional defaulted [`with`](Self::with)
 /// parameters, and can inherit other templates via
@@ -254,8 +254,9 @@ fn parse_skip_on(owner: &str, raw: &[String], wrong: &mut Vec<String>) -> SkipOn
 /// Steps and `finally` steps opt into one or more templates via `use` (applied
 /// left-to-right, with deduplicated ancestor-first linearization for shared
 /// parent templates):
-/// - **Scalars** (`dir`, `timeout`, `retries`, `allow_failure`, `guard`,
-///   `foreach`, and `run`/`exec` replacement) override earlier layers.
+/// - **Scalars and sub-tables** (`dir`, `timeout`, `retries`, `matrix`,
+///   `allow_failure`, `guard`, `foreach`, and `run`/`exec` replacement)
+///   override earlier layers.
 /// - **Maps** (`env`, `meta`, `with`) merge by key, with later layers winning.
 /// - **Lists** (`files`, `needs`, `follows`, `pulls`, `after`) append in order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -306,6 +307,10 @@ pub struct Template {
     /// Optional retry count after an initial failure or timeout.
     #[serde(default)]
     pub retries: Option<u32>,
+    /// Optional parameter matrix inherited by steps that omit `matrix` (a step
+    /// or later template with a non-empty `matrix` replaces this whole).
+    #[serde(default)]
+    pub matrix: Matrix,
     /// Optional `allow_failure` setting (`Some(false)` overrides an inherited `true`).
     #[serde(default)]
     pub allow_failure: Option<bool>,
@@ -1924,29 +1929,37 @@ struct MatrixCombo {
     args: BTreeMap<String, String>,
 }
 
-/// Validates a step's `matrix` axes, coupled `rows`, `exclude` entries, and
-/// placeholder references, returning validated expansion data when sound.
-fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<CheckedMatrix> {
+/// Validates a `matrix`'s axes, coupled `rows`, and `exclude` structure,
+/// returning validated expansion data and known matrix parameter names when
+/// sound. When `allow_template_values` is `true` (on a `[template.*]` before
+/// template parameter substitution), unlabeled `Values` entries containing
+/// `{{...}}` defer suffix validation until step instantiation.
+fn check_matrix_structure<'a>(
+    owner: &str,
+    matrix: &'a Matrix,
+    allow_template_values: bool,
+    wrong: &mut Vec<String>,
+) -> (Option<CheckedMatrix>, BTreeSet<&'a str>) {
     let mut ok = true;
-    if step.matrix.axes.is_empty() && step.matrix.rows.is_empty() && !step.matrix.exclude.is_empty()
-    {
+    if matrix.axes.is_empty() && matrix.rows.is_empty() && !matrix.exclude.is_empty() {
         wrong.push(format!(
-            "`{name}` gives `matrix.exclude` with no matrix axes or rows"
+            "{owner} gives `matrix.exclude` with no matrix axes or rows"
         ));
-        return None;
+        return (None, BTreeSet::new());
     }
-    let mut axes = Vec::with_capacity(step.matrix.axes.len());
+    let mut axes = Vec::with_capacity(matrix.axes.len());
     let mut labels_by_dim: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut dynamic_value_dims: BTreeSet<&str> = BTreeSet::new();
     let mut known_params: BTreeSet<&str> = BTreeSet::new();
-    for (param, axis) in &step.matrix.axes {
-        if !step.matrix.rows.is_empty() && param == "rows" {
+    for (param, axis) in &matrix.axes {
+        if !matrix.rows.is_empty() && param == "rows" {
             wrong.push(format!(
-                "`{name}` cannot use `rows` as a matrix axis name when `matrix.rows` is set"
+                "{owner} cannot use `rows` as a matrix axis name when `matrix.rows` is set"
             ));
             ok = false;
         } else if !valid_name(param) {
             wrong.push(format!(
-                "`{name}` has matrix parameter `{param}`, which is not a valid name: a lowercase \
+                "{owner} has matrix parameter `{param}`, which is not a valid name: a lowercase \
                  letter, then lowercase letters, digits and `-`"
             ));
             ok = false;
@@ -1957,22 +1970,25 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         let pairs: Vec<(String, String)> = match axis {
             MatrixAxis::Values(list) => {
                 if list.is_empty() {
-                    wrong.push(format!("`{name}` has an empty matrix axis `{param}`"));
+                    wrong.push(format!("{owner} has an empty matrix axis `{param}`"));
                     ok = false;
                 }
                 let mut seen = BTreeSet::new();
                 let mut out = Vec::with_capacity(list.len());
                 for val in list {
-                    if !valid_suffix(val) {
+                    if allow_template_values && val.contains("{{") {
+                        dynamic_value_dims.insert(param.as_str());
+                        out.push((val.clone(), val.clone()));
+                    } else if !valid_suffix(val) {
                         wrong.push(format!(
-                            "`{name}` has matrix value `{val}` for `{param}`, which is not a \
+                            "{owner} has matrix value `{val}` for `{param}`, which is not a \
                              valid step suffix (lowercase letters, digits and `-`); use a \
                              labeled table for other values"
                         ));
                         ok = false;
                     } else if !seen.insert(val.as_str()) {
                         wrong.push(format!(
-                            "`{name}` lists matrix value `{val}` more than once for `{param}`"
+                            "{owner} lists matrix value `{val}` more than once for `{param}`"
                         ));
                         ok = false;
                     } else {
@@ -1984,14 +2000,14 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
             }
             MatrixAxis::Labeled(map) => {
                 if map.is_empty() {
-                    wrong.push(format!("`{name}` has an empty matrix axis `{param}`"));
+                    wrong.push(format!("{owner} has an empty matrix axis `{param}`"));
                     ok = false;
                 }
                 let mut out = Vec::with_capacity(map.len());
                 for (label, val) in map {
                     if !valid_suffix(label) {
                         wrong.push(format!(
-                            "`{name}` has matrix label `{label}` for `{param}`, which is not a \
+                            "{owner} has matrix label `{label}` for `{param}`, which is not a \
                              valid step suffix (lowercase letters, digits and `-`)"
                         ));
                         ok = false;
@@ -2007,16 +2023,16 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         axes.push((param.clone(), pairs));
     }
 
-    let mut rows = Vec::with_capacity(step.matrix.rows.len());
+    let mut rows = Vec::with_capacity(matrix.rows.len());
     let mut row_param_set: BTreeSet<&str> = BTreeSet::new();
-    if !step.matrix.rows.is_empty() {
+    if !matrix.rows.is_empty() {
         let mut valid_row_labels = BTreeSet::new();
         let mut bad_row_params = BTreeSet::new();
         let mut colliding_params = BTreeSet::new();
-        for (label, fields) in &step.matrix.rows {
+        for (label, fields) in &matrix.rows {
             if !valid_suffix(label) {
                 wrong.push(format!(
-                    "`{name}` has matrix row `{label}`, which is not a valid step suffix \
+                    "{owner} has matrix row `{label}`, which is not a valid step suffix \
                      (lowercase letters, digits and `-`)"
                 ));
                 ok = false;
@@ -2024,14 +2040,14 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
                 valid_row_labels.insert(label.as_str());
             }
             if fields.is_empty() {
-                wrong.push(format!("`{name}` has an empty matrix row `{label}`"));
+                wrong.push(format!("{owner} has an empty matrix row `{label}`"));
                 ok = false;
             }
             for param in fields.keys() {
                 if param == "rows" {
                     if bad_row_params.insert(param.as_str()) {
                         wrong.push(format!(
-                            "`{name}` uses `rows` as a matrix parameter name, which is reserved \
+                            "{owner} uses `rows` as a matrix parameter name, which is reserved \
                              for `matrix.rows`"
                         ));
                     }
@@ -2039,15 +2055,15 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
                 } else if !valid_name(param) {
                     if bad_row_params.insert(param.as_str()) {
                         wrong.push(format!(
-                            "`{name}` has matrix parameter `{param}`, which is not a valid name: \
+                            "{owner} has matrix parameter `{param}`, which is not a valid name: \
                              a lowercase letter, then lowercase letters, digits and `-`"
                         ));
                     }
                     ok = false;
-                } else if step.matrix.axes.contains_key(param) {
+                } else if matrix.axes.contains_key(param) {
                     if colliding_params.insert(param.as_str()) {
                         wrong.push(format!(
-                            "`{name}` uses `{param}` in both `matrix` axes and `matrix.rows`"
+                            "{owner} uses `{param}` in both `matrix` axes and `matrix.rows`"
                         ));
                     }
                     ok = false;
@@ -2059,14 +2075,14 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
             rows.push((label.clone(), fields.clone()));
         }
         // Every row must declare the exact same set of parameter keys.
-        for (label, fields) in &step.matrix.rows {
+        for (label, fields) in &matrix.rows {
             if fields.is_empty() {
                 continue;
             }
             for &param in &row_param_set {
                 if !fields.contains_key(param) {
                     wrong.push(format!(
-                        "`{name}` matrix row `{label}` is missing parameter `{param}`"
+                        "{owner} matrix row `{label}` is missing parameter `{param}`"
                     ));
                     ok = false;
                 }
@@ -2075,17 +2091,17 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
         labels_by_dim.insert("rows", valid_row_labels);
     }
 
-    for (excl_name, entry) in &step.matrix.exclude {
+    for (excl_name, entry) in &matrix.exclude {
         if !valid_name(excl_name) {
             wrong.push(format!(
-                "`{name}` has matrix exclusion `{excl_name}`, which is not a valid name: a \
+                "{owner} has matrix exclusion `{excl_name}`, which is not a valid name: a \
                  lowercase letter, then lowercase letters, digits and `-`"
             ));
             ok = false;
         }
         if entry.is_empty() {
             wrong.push(format!(
-                "`{name}` has an empty entry `{excl_name}` in `matrix.exclude`"
+                "{owner} has an empty entry `{excl_name}` in `matrix.exclude`"
             ));
             ok = false;
             continue;
@@ -2094,13 +2110,16 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
             match labels_by_dim.get(dim_name.as_str()) {
                 None => {
                     wrong.push(format!(
-                        "`{name}` excludes `{dim_name}`, which is not a parameter in its `matrix`"
+                        "{owner} excludes `{dim_name}`, which is not a parameter in its `matrix`"
                     ));
                     ok = false;
                 }
-                Some(labels) if !labels.contains(label.as_str()) => {
+                Some(labels)
+                    if !dynamic_value_dims.contains(dim_name.as_str())
+                        && !labels.contains(label.as_str()) =>
+                {
                     wrong.push(format!(
-                        "`{name}` excludes `{dim_name} = \"{label}\"`, which is not a label of \
+                        "{owner} excludes `{dim_name} = \"{label}\"`, which is not a label of \
                          `{dim_name}`"
                     ));
                     ok = false;
@@ -2109,6 +2128,36 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
             }
         }
     }
+
+    let checked = CheckedMatrix {
+        axes,
+        rows,
+        row_params: row_param_set.into_iter().map(str::to_owned).collect(),
+    };
+    if ok && allow_template_values && dynamic_value_dims.is_empty() {
+        let surviving = expand_matrix(&checked)
+            .into_iter()
+            .filter(|combo| !is_excluded(&combo.labels, &matrix.exclude))
+            .count();
+        if surviving == 0 {
+            wrong.push(format!(
+                "{owner} excludes every combination in its `matrix`"
+            ));
+            ok = false;
+        }
+    }
+    (ok.then_some(checked), known_params)
+}
+
+/// Validates a step's `matrix` axes, coupled `rows`, `exclude` entries, and
+/// placeholder references, returning validated expansion data when sound.
+fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<CheckedMatrix> {
+    let owner = format!("`{name}`");
+    let (checked, known_params) = check_matrix_structure(&owner, &step.matrix, false, wrong);
+    if step.matrix.axes.is_empty() && step.matrix.rows.is_empty() {
+        return None;
+    }
+    let mut ok = checked.is_some();
 
     // Dynamic `foreach` parameters cannot collide with static `matrix` parameters,
     // and are allowed inside `step.run` / `step.exec` when `foreach` is set.
@@ -2155,11 +2204,7 @@ fn check_matrix(name: &str, step: &Step, wrong: &mut Vec<String>) -> Option<Chec
             }
         }
     }
-    ok.then(|| CheckedMatrix {
-        axes,
-        rows,
-        row_params: row_param_set.into_iter().map(str::to_owned).collect(),
-    })
+    if ok { checked } else { None }
 }
 
 /// Whether `labels` matches any `exclude` entry (partial or exact `dim -> label`).
@@ -2247,6 +2292,69 @@ fn extend_unique(dst: &mut Vec<String>, more: &[String]) {
     }
 }
 
+/// Collects every matrix parameter name declared by `matrix` (axis names and
+/// coupled row parameter keys).
+fn matrix_param_names(matrix: &Matrix) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = matrix.axes.keys().cloned().collect();
+    for row in matrix.rows.values() {
+        out.extend(row.keys().cloned());
+    }
+    out
+}
+
+/// Iterates over every value string inside `matrix` (`axes` values and `rows`
+/// parameter values) that may hold template `{{param}}` placeholders.
+fn matrix_value_texts(matrix: &Matrix) -> impl Iterator<Item = &str> {
+    let axis_vals = matrix.axes.values().flat_map(|axis| match axis {
+        MatrixAxis::Values(list) => list.iter().collect::<Vec<_>>(),
+        MatrixAxis::Labeled(map) => map.values().collect::<Vec<_>>(),
+    });
+    let row_vals = matrix.rows.values().flat_map(|row| row.values());
+    axis_vals.chain(row_vals).map(String::as_str)
+}
+
+/// Whether `text` contains a `{{param}}` placeholder naming `target`.
+fn references_param(text: &str, target: &str) -> bool {
+    parse_template(text)
+        .into_iter()
+        .any(|seg| matches!(seg, Segment::Param(p) if p == target))
+}
+
+/// Substitutes template `args` across every value string inside `matrix`.
+fn substitute_matrix(
+    matrix: &Matrix,
+    args: &BTreeMap<String, String>,
+    keep_escapes: bool,
+) -> Matrix {
+    let sub = |text: &String| substitute_template(text, args, keep_escapes);
+    Matrix {
+        axes: matrix
+            .axes
+            .iter()
+            .map(|(k, axis)| {
+                let next = match axis {
+                    MatrixAxis::Values(list) => MatrixAxis::Values(list.iter().map(sub).collect()),
+                    MatrixAxis::Labeled(map) => {
+                        MatrixAxis::Labeled(map.iter().map(|(l, v)| (l.clone(), sub(v))).collect())
+                    }
+                };
+                (k.clone(), next)
+            })
+            .collect(),
+        rows: matrix
+            .rows
+            .iter()
+            .map(|(label, row)| {
+                (
+                    label.clone(),
+                    row.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+                )
+            })
+            .collect(),
+        exclude: matrix.exclude.clone(),
+    }
+}
+
 /// Shared view of fields merged from a [`Template`] or [`Step`] layer.
 struct Layer<'a> {
     run: &'a [String],
@@ -2260,6 +2368,7 @@ struct Layer<'a> {
     env: &'a BTreeMap<String, String>,
     timeout: Option<&'a str>,
     retries: Option<u32>,
+    matrix: &'a Matrix,
     allow_failure: Option<bool>,
     meta: &'a BTreeMap<String, String>,
     guard: Option<&'a Guard>,
@@ -2267,8 +2376,8 @@ struct Layer<'a> {
 }
 
 /// Merges one template or step layer onto `acc`:
-/// - scalars (`dir`, `timeout`, `retries`, `allow_failure`, `guard`, `foreach`,
-///   and `run`/`exec` replacement) override;
+/// - scalars and sub-tables (`dir`, `timeout`, `retries`, `matrix`,
+///   `allow_failure`, `guard`, `foreach`, and `run`/`exec` replacement) override;
 /// - maps (`env`, `meta`) merge by key;
 /// - lists (`files`, `needs`, `follows`, `pulls`, `after`) append in order.
 fn merge_layer(acc: &mut Step, layer: Layer<'_>) {
@@ -2306,6 +2415,9 @@ fn merge_layer(acc: &mut Step, layer: Layer<'_>) {
     }
     if let Some(retries) = layer.retries {
         acc.retries = Some(retries);
+    }
+    if !layer.matrix.is_empty() {
+        acc.matrix = layer.matrix.clone();
     }
     if let Some(allow_failure) = layer.allow_failure {
         acc.allow_failure = Some(allow_failure);
@@ -2354,14 +2466,21 @@ fn linearize_templates<'a>(
 }
 
 /// Merges a linearized list of templates, returning the accumulated step
-/// fields, remaining required parameter names, and effective parameter defaults.
-fn merge_template_chain(
-    chain: &[&str],
+/// fields, remaining required parameter names, effective parameter defaults,
+/// and the name of the template that supplied the winning `matrix` (if any).
+fn merge_template_chain<'a>(
+    chain: &[&'a str],
     templates: &BTreeMap<String, Template>,
-) -> (Step, BTreeSet<String>, BTreeMap<String, String>) {
+) -> (
+    Step,
+    BTreeSet<String>,
+    BTreeMap<String, String>,
+    Option<&'a str>,
+) {
     let mut acc = Step::default();
     let mut required: BTreeSet<String> = BTreeSet::new();
     let mut defaults: BTreeMap<String, String> = BTreeMap::new();
+    let mut matrix_source: Option<&'a str> = None;
     for &tname in chain {
         let tmpl = &templates[tname];
         for p in &tmpl.params {
@@ -2371,6 +2490,9 @@ fn merge_template_chain(
         for (k, v) in &tmpl.with {
             required.remove(k);
             defaults.insert(k.clone(), v.clone());
+        }
+        if !tmpl.matrix.is_empty() {
+            matrix_source = Some(tname);
         }
         merge_layer(
             &mut acc,
@@ -2386,6 +2508,7 @@ fn merge_template_chain(
                 env: &tmpl.env,
                 timeout: tmpl.timeout.as_deref(),
                 retries: tmpl.retries,
+                matrix: &tmpl.matrix,
                 allow_failure: tmpl.allow_failure,
                 meta: &tmpl.meta,
                 guard: tmpl.guard.as_ref(),
@@ -2393,15 +2516,18 @@ fn merge_template_chain(
             },
         );
     }
-    (acc, required, defaults)
+    (acc, required, defaults, matrix_source)
 }
 
 /// Resolves inter-parameter `{{param}}` references inside `bindings`, checking
-/// for unknown references (not in `bindings` or `external`) and cycles.
+/// for unknown references (not in `bindings`, `external`, or `matrix_params`)
+/// and cycles. A binding `k = "...{{k}}..."` where `k` is in `matrix_params`
+/// is treated as an explicit matrix passthrough rather than a self-cycle.
 fn resolve_with_bindings(
     owner: &str,
     bindings: &BTreeMap<String, String>,
     external: &BTreeSet<String>,
+    matrix_params: &BTreeSet<String>,
     keep_escapes: bool,
     wrong: &mut Vec<String>,
 ) -> Option<BTreeMap<String, String>> {
@@ -2412,9 +2538,11 @@ fn resolve_with_bindings(
         let mut edges = Vec::new();
         for seg in parse_template(value) {
             if let Segment::Param(p) = seg {
-                if bindings.contains_key(p) {
+                if p == key && matrix_params.contains(p) {
+                    // Explicit matrix passthrough (`with = { runner = "{{runner}}" }`).
+                } else if bindings.contains_key(p) {
                     edges.push(p.to_owned());
-                } else if !external.contains(p) && unknown.insert(p) {
+                } else if !external.contains(p) && !matrix_params.contains(p) && unknown.insert(p) {
                     wrong.push(format!(
                         "{owner} references `{{{{{p}}}}}` in `with.{key}`, which is not a \
                          declared parameter"
@@ -2479,6 +2607,7 @@ fn resolve_templates(
     wrong: &mut Vec<String>,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut template_graph_ok = true;
+    let mut bad_matrix_templates: BTreeSet<String> = BTreeSet::new();
     for (tname, tmpl) in templates {
         if !valid_name(tname) {
             wrong.push(format!(
@@ -2540,6 +2669,13 @@ fn resolve_templates(
             &tmpl.meta,
             wrong,
         );
+        if !tmpl.matrix.is_empty() {
+            let owner = format!("template `{tname}`");
+            let (checked, _) = check_matrix_structure(&owner, &tmpl.matrix, true, wrong);
+            if checked.is_none() {
+                bad_matrix_templates.insert(tname.clone());
+            }
+        }
     }
 
     if template_graph_ok && !templates.is_empty() {
@@ -2557,15 +2693,39 @@ fn resolve_templates(
     if template_graph_ok {
         for (tname, tmpl) in templates {
             let chain = linearize_templates(std::slice::from_ref(tname), templates);
-            let (merged, required, defaults) = merge_template_chain(&chain, templates);
+            let (merged, required, defaults, _) = merge_template_chain(&chain, templates);
             let declared: BTreeSet<String> =
                 required.iter().chain(defaults.keys()).cloned().collect();
+            let tmpl_matrix_params = matrix_param_names(&merged.matrix);
+
+            // Check collisions between template parameters and inherited/own `matrix` parameters.
+            for p in &required {
+                if tmpl_matrix_params.contains(p) {
+                    wrong.push(format!(
+                        "template `{tname}` declares `{p}` in both `params` and `matrix`"
+                    ));
+                }
+            }
+            for (k, val) in &defaults {
+                if tmpl_matrix_params.contains(k) && !references_param(val, k) {
+                    wrong.push(format!(
+                        "template `{tname}` defines matrix parameter `{k}` that collides with \
+                         template parameter `{k}` (forward it explicitly with \
+                         `with = {{ {k} = \"{{{{{k}}}}}\" }}` or rename the matrix parameter)"
+                    ));
+                }
+            }
+
             let mut foreach_params: BTreeSet<String> = BTreeSet::new();
             if let Some(foreach) = &merged.foreach {
                 for p in foreach.param_names() {
                     if declared.contains(p) {
                         wrong.push(format!(
                             "template `{tname}` uses `{p}` in both template parameters and `foreach`"
+                        ));
+                    } else if tmpl_matrix_params.contains(p) {
+                        wrong.push(format!(
+                            "template `{tname}` uses `{p}` in both `matrix` and `foreach`"
                         ));
                     } else {
                         foreach_params.insert(p.to_owned());
@@ -2579,7 +2739,10 @@ fn resolve_templates(
                     if let Segment::Param(p) = seg {
                         if declared.contains(p) {
                             field_refs.insert(p.to_owned());
-                        } else if !foreach_params.contains(p) && bad.insert(p) {
+                        } else if !tmpl_matrix_params.contains(p)
+                            && !foreach_params.contains(p)
+                            && bad.insert(p)
+                        {
                             wrong.push(format!(
                                 "template `{tname}` references `{{{{{p}}}}}`, which is not \
                                  declared in its `params` or `with`"
@@ -2593,10 +2756,24 @@ fn resolve_templates(
                     if let Segment::Param(p) = seg {
                         if declared.contains(p) {
                             field_refs.insert(p.to_owned());
-                        } else if bad.insert(p) {
+                        } else if !tmpl_matrix_params.contains(p) && bad.insert(p) {
                             wrong.push(format!(
                                 "template `{tname}` references `{{{{{p}}}}}`, which is not \
                                  declared in its `params` or `with`"
+                            ));
+                        }
+                    }
+                }
+            }
+            for text in matrix_value_texts(&merged.matrix) {
+                for seg in parse_template(text) {
+                    if let Segment::Param(p) = seg {
+                        if declared.contains(p) {
+                            field_refs.insert(p.to_owned());
+                        } else if bad.insert(p) {
+                            wrong.push(format!(
+                                "template `{tname}` references `{{{{{p}}}}}` in `matrix`, which \
+                                 is not declared in its `params` or `with`"
                             ));
                         }
                     }
@@ -2607,6 +2784,7 @@ fn resolve_templates(
                 &format!("template `{tname}`"),
                 &defaults,
                 &required,
+                &tmpl_matrix_params,
                 true,
                 wrong,
             );
@@ -2619,6 +2797,7 @@ fn resolve_templates(
                 if let Some(val) = defaults.get(&p) {
                     for seg in parse_template(val) {
                         if let Segment::Param(q) = seg
+                            && q != p
                             && declared.contains(q)
                             && reachable.insert(q.to_owned())
                         {
@@ -2669,13 +2848,22 @@ fn resolve_templates(
         }
 
         let chain = linearize_templates(&step.use_templates, templates);
-        let (tmpl_acc, required, defaults) = merge_template_chain(&chain, templates);
+        let (tmpl_acc, required, defaults, matrix_source) = merge_template_chain(&chain, templates);
+        if step.matrix.is_empty()
+            && matrix_source.is_some_and(|src| bad_matrix_templates.contains(src))
+        {
+            skip_steps.insert(name.clone());
+            continue;
+        }
         let declared: BTreeSet<String> = required.iter().chain(defaults.keys()).cloned().collect();
 
-        let mut matrix_params: BTreeSet<String> = step.matrix.axes.keys().cloned().collect();
-        for row in step.matrix.rows.values() {
-            matrix_params.extend(row.keys().cloned());
-        }
+        let effective_matrix = if !step.matrix.is_empty() {
+            &step.matrix
+        } else {
+            &tmpl_acc.matrix
+        };
+        let matrix_params = matrix_param_names(effective_matrix);
+        let tmpl_matrix_params = matrix_param_names(&tmpl_acc.matrix);
 
         // Check `foreach` parameter collisions against template parameters.
         let effective_foreach = step.foreach.as_ref().or(tmpl_acc.foreach.as_ref());
@@ -2730,24 +2918,29 @@ fn resolve_templates(
             }
         }
 
-        let has_matrix = !step.matrix.is_empty();
+        let has_matrix = !effective_matrix.is_empty();
         let has_foreach = effective_foreach.is_some();
 
         // Resolve template defaults (those not overridden by `step.with`) using
         // `step.with` as external inputs so `with = { svc = "{{svc}}" }` never
         // self-cycles and propagates cleanly into dependent defaults like
-        // `pkg = "svc-{{svc}}"`.
+        // `pkg = "svc-{{svc}}"`. Include inherited template matrix params so an
+        // overriding step matrix without one of those axes surfaces a clear
+        // missing-matrix-parameter error instead of a false self-cycle.
         let remaining_defaults: BTreeMap<String, String> = defaults
             .into_iter()
             .filter(|(k, _)| !step.with.contains_key(k))
             .collect();
         let mut ext_for_defaults: BTreeSet<String> = step.with.keys().cloned().collect();
         ext_for_defaults.extend(required.iter().cloned());
+        let mut default_matrix_params = matrix_params.clone();
+        default_matrix_params.extend(tmpl_matrix_params);
         let resolved_defaults = if step_with_ok {
             let mut base = resolve_with_bindings(
                 &format!("`{name}`"),
                 &remaining_defaults,
                 &ext_for_defaults,
+                &default_matrix_params,
                 true,
                 wrong,
             )
@@ -2784,6 +2977,24 @@ fn resolve_templates(
             .filter(|(k, _)| !matrix_params.contains(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+
+        // Check step's own `matrix` values for undeclared template placeholders.
+        if !step.matrix.is_empty() {
+            let mut bad_mat = BTreeSet::new();
+            for text in matrix_value_texts(&step.matrix) {
+                for seg in parse_template(text) {
+                    if let Segment::Param(p) = seg
+                        && !declared.contains(p)
+                        && bad_mat.insert(p)
+                    {
+                        wrong.push(format!(
+                            "`{name}` references `{{{{{p}}}}}` in `matrix`, which is not a \
+                             declared template parameter"
+                        ));
+                    }
+                }
+            }
+        }
 
         // Check step's own overrides for undeclared placeholders when no matrix
         // will run its own placeholder check next.
@@ -2839,13 +3050,13 @@ fn resolve_templates(
                 env: &step_sub.env,
                 timeout: step_sub.timeout.as_deref(),
                 retries: step_sub.retries,
+                matrix: &step_sub.matrix,
                 allow_failure: step_sub.allow_failure,
                 meta: &step_sub.meta,
                 guard: step_sub.guard.as_ref(),
                 foreach: step_sub.foreach.as_ref(),
             },
         );
-        acc.matrix = step.matrix.clone();
 
         if apply_implicit_files(&mut acc) {
             implicit_star.insert(name.clone());
@@ -2882,7 +3093,7 @@ fn substitute_step(
         matrix: if clear_matrix {
             Matrix::default()
         } else {
-            step.matrix.clone()
+            substitute_matrix(&step.matrix, args, keep_other_escapes)
         },
         allow_failure: step.allow_failure,
         meta: step.meta.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
@@ -4939,5 +5150,393 @@ mod tests {
         assert_eq!(c.run, ["rm -rf tmp/out"]);
         assert!(c.file_patterns().is_empty());
         assert_eq!(steps.finally_on("cleanup"), Some(FinallyOn::Always));
+    }
+
+    #[test]
+    fn template_matrix_inheritance_override_passthrough_and_refusals() {
+        // 1. Valid composition:
+        // - `base` has required `pkg`, optional `runner = "linux"`, transitive `tag = "{{pkg}}-{{runner}}"`.
+        // - `dual` inherits `base`, adds `matrix.axes.runner`, forwards `with = { runner = "x-{{runner}}" }`.
+        // - `rows-tmpl` inherits `base`, overrides with `matrix.rows` whose values reference template `{{pkg}}`.
+        // - `standalone` defines its own `matrix` directly and uses `{{os}}` + `{{{{lit}}` without `with`.
+        // - `cleanup-tmpl` has `matrix.axes.zone = ["a", "b"]` inherited by a `finally` step.
+        let steps = Steps::from_description(Description {
+            templates: BTreeMap::from([
+                (
+                    "base".to_owned(),
+                    Template {
+                        params: vec!["pkg".to_owned()],
+                        with: BTreeMap::from([
+                            ("runner".to_owned(), "linux".to_owned()),
+                            ("tag".to_owned(), "{{pkg}}-{{runner}}".to_owned()),
+                        ]),
+                        run: vec!["test {{tag}} '{{{{lit}}'".to_owned()],
+                        files: Some(vec!["pkgs/{{pkg}}/**".to_owned()]),
+                        meta: BTreeMap::from([("runner".to_owned(), "{{runner}}".to_owned())]),
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "dual".to_owned(),
+                    Template {
+                        use_templates: vec!["base".to_owned()],
+                        with: BTreeMap::from([("runner".to_owned(), "x-{{runner}}".to_owned())]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "runner".to_owned(),
+                                MatrixAxis::Labeled(BTreeMap::from([
+                                    ("linux".to_owned(), "u24".to_owned()),
+                                    ("mac".to_owned(), "m15".to_owned()),
+                                ])),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "rows-tmpl".to_owned(),
+                    Template {
+                        use_templates: vec!["dual".to_owned()],
+                        with: BTreeMap::from([("runner".to_owned(), "{{runner}}".to_owned())]),
+                        matrix: Matrix {
+                            rows: BTreeMap::from([
+                                (
+                                    "fast".to_owned(),
+                                    BTreeMap::from([(
+                                        "runner".to_owned(),
+                                        "{{pkg}}-fast".to_owned(),
+                                    )]),
+                                ),
+                                (
+                                    "slow".to_owned(),
+                                    BTreeMap::from([(
+                                        "runner".to_owned(),
+                                        "{{pkg}}-slow".to_owned(),
+                                    )]),
+                                ),
+                            ]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "standalone".to_owned(),
+                    Template {
+                        params: vec!["label".to_owned()],
+                        run: vec!["run {{label}} {{os}} '{{{{raw}}'".to_owned()],
+                        files: Some(vec!["s/**".to_owned()]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "os".to_owned(),
+                                MatrixAxis::Values(vec!["lin".to_owned(), "mac".to_owned()]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "cleanup-tmpl".to_owned(),
+                    Template {
+                        run: vec!["rm -rf /tmp/{{zone}}".to_owned()],
+                        files: Some(vec![]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "zone".to_owned(),
+                                MatrixAxis::Values(vec!["a".to_owned(), "b".to_owned()]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+            ]),
+            steps: BTreeMap::from([
+                // Single-line bodyless inheritance of `dual`'s matrix.
+                (
+                    "core".to_owned(),
+                    Step {
+                        use_templates: vec!["dual".to_owned()],
+                        with: BTreeMap::from([("pkg".to_owned(), "core".to_owned())]),
+                        ..Step::default()
+                    },
+                ),
+                // Child template `rows-tmpl` overrides `dual`'s axes with rows using `{{pkg}}`.
+                (
+                    "sim".to_owned(),
+                    Step {
+                        use_templates: vec!["rows-tmpl".to_owned()],
+                        with: BTreeMap::from([("pkg".to_owned(), "sim".to_owned())]),
+                        follows: vec!["core".to_owned()],
+                        ..Step::default()
+                    },
+                ),
+                // Step replaces inherited `dual` matrix whole and overrides `with.runner`.
+                (
+                    "custom".to_owned(),
+                    Step {
+                        use_templates: vec!["dual".to_owned()],
+                        with: BTreeMap::from([
+                            ("pkg".to_owned(), "custom".to_owned()),
+                            ("runner".to_owned(), "{{arch}}".to_owned()),
+                        ]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "arch".to_owned(),
+                                MatrixAxis::Values(vec!["arm".to_owned(), "x64".to_owned()]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Step::default()
+                    },
+                ),
+                // Step references inherited template matrix parameter `{{os}}` inside `step.with`.
+                (
+                    "derived".to_owned(),
+                    Step {
+                        use_templates: vec!["standalone".to_owned()],
+                        with: BTreeMap::from([("label".to_owned(), "app-{{os}}".to_owned())]),
+                        ..Step::default()
+                    },
+                ),
+            ]),
+            finally: BTreeMap::from([(
+                "clean".to_owned(),
+                FinallyStep {
+                    on: FinallyOn::Always,
+                    use_templates: vec!["cleanup-tmpl".to_owned()],
+                    ..FinallyStep::default()
+                },
+            )]),
+            ..Description::default()
+        })
+        .expect("valid template matrix composition");
+
+        assert_eq!(steps.all()["core-linux"].run, ["test core-x-u24 '{{lit}}'"]);
+        assert_eq!(steps.all()["core-linux"].meta["runner"], "x-u24");
+        assert_eq!(steps.all()["core-mac"].run, ["test core-x-m15 '{{lit}}'"]);
+        assert_eq!(steps.all()["core-mac"].meta["runner"], "x-m15");
+
+        assert_eq!(steps.all()["sim-fast"].run, ["test sim-sim-fast '{{lit}}'"]);
+        assert_eq!(steps.all()["sim-slow"].run, ["test sim-sim-slow '{{lit}}'"]);
+        assert_eq!(steps.all()["sim-fast"].follows, ["core-linux", "core-mac"]);
+
+        assert_eq!(steps.all()["custom-arm"].run, ["test custom-arm '{{lit}}'"]);
+        assert_eq!(steps.all()["custom-x64"].run, ["test custom-x64 '{{lit}}'"]);
+
+        assert_eq!(
+            steps.all()["derived-lin"].run,
+            ["run app-lin lin '{{raw}}'"]
+        );
+        assert_eq!(
+            steps.all()["derived-mac"].run,
+            ["run app-mac mac '{{raw}}'"]
+        );
+
+        assert_eq!(steps.all()["clean-a"].run, ["rm -rf /tmp/a"]);
+        assert_eq!(steps.all()["clean-b"].run, ["rm -rf /tmp/b"]);
+        assert_eq!(steps.finally_on("clean-a"), Some(FinallyOn::Always));
+        assert_eq!(steps.finally_on("clean-b"), Some(FinallyOn::Always));
+
+        // 2. Refusals:
+        //    - `params` + `matrix` collision on same template
+        //    - inherited `with` default + `matrix` collision without explicit passthrough
+        //    - `matrix` + `foreach` collision on template
+        //    - undeclared template param inside template `matrix` value
+        //    - eager refusal of invalid template `matrix` (all excluded / empty axis)
+        let bad = Steps::from_description(Description {
+            templates: BTreeMap::from([
+                (
+                    "parent".to_owned(),
+                    Template {
+                        with: BTreeMap::from([("runner".to_owned(), "linux".to_owned())]),
+                        run: vec!["echo {{runner}}".to_owned()],
+                        files: Some(vec!["a/**".to_owned()]),
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "shadow".to_owned(),
+                    Template {
+                        use_templates: vec!["parent".to_owned()],
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "runner".to_owned(),
+                                MatrixAxis::Values(vec!["a".to_owned(), "b".to_owned()]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "param-clash".to_owned(),
+                    Template {
+                        params: vec!["os".to_owned()],
+                        run: vec!["echo {{os}}".to_owned()],
+                        files: Some(vec!["b/**".to_owned()]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "os".to_owned(),
+                                MatrixAxis::Values(vec!["lin".to_owned()]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "foreach-clash".to_owned(),
+                    Template {
+                        run: vec!["echo {{item}}".to_owned()],
+                        files: Some(vec!["c/**".to_owned()]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "item".to_owned(),
+                                MatrixAxis::Values(vec!["x".to_owned()]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        foreach: Some(Foreach {
+                            run: vec!["echo '[\"a\"]'".to_owned()],
+                            exec: Vec::new(),
+                            format: ForeachFormat::JsonList,
+                            item: None,
+                            fields: BTreeMap::new(),
+                            timeout: None,
+                        }),
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "bad-mat-ref".to_owned(),
+                    Template {
+                        run: vec!["echo {{val}}".to_owned()],
+                        files: Some(vec!["d/**".to_owned()]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "val".to_owned(),
+                                MatrixAxis::Labeled(BTreeMap::from([(
+                                    "one".to_owned(),
+                                    "{{ghost}}".to_owned(),
+                                )])),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "all-excluded".to_owned(),
+                    Template {
+                        run: vec!["echo {{os}}".to_owned()],
+                        files: Some(vec!["e/**".to_owned()]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "os".to_owned(),
+                                MatrixAxis::Values(vec!["lin".to_owned()]),
+                            )]),
+                            exclude: BTreeMap::from([(
+                                "drop".to_owned(),
+                                BTreeMap::from([("os".to_owned(), "lin".to_owned())]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+            ]),
+            steps: BTreeMap::from([(
+                "ok".to_owned(),
+                Step {
+                    run: vec!["true".to_owned()],
+                    files: Some(vec!["**".to_owned()]),
+                    ..Step::default()
+                },
+            )]),
+            ..Description::default()
+        })
+        .expect_err("invalid template matrices must be refused");
+        assert!(
+            bad.iter()
+                .any(|e| e.contains("shadow") && e.contains("collides"))
+        );
+        assert!(
+            bad.iter()
+                .any(|e| e.contains("param-clash") && e.contains("both `params` and `matrix`"))
+        );
+        assert!(
+            bad.iter()
+                .any(|e| e.contains("foreach-clash") && e.contains("both `matrix` and `foreach`"))
+        );
+        assert!(
+            bad.iter()
+                .any(|e| e.contains("bad-mat-ref") && e.contains("{{ghost}}"))
+        );
+        assert!(
+            bad.iter()
+                .any(|e| e.contains("all-excluded") && e.contains("excludes every combination"))
+        );
+
+        // 3. Step overriding an inherited matrix without rebinding the old matrix axis
+        //    must report a missing matrix parameter, not a bogus self-cycle.
+        let override_err = Steps::from_description(Description {
+            templates: BTreeMap::from([
+                (
+                    "base".to_owned(),
+                    Template {
+                        with: BTreeMap::from([("runner".to_owned(), "linux".to_owned())]),
+                        run: vec!["echo {{runner}}".to_owned()],
+                        files: Some(vec!["a/**".to_owned()]),
+                        ..Template::default()
+                    },
+                ),
+                (
+                    "dual".to_owned(),
+                    Template {
+                        use_templates: vec!["base".to_owned()],
+                        with: BTreeMap::from([("runner".to_owned(), "{{runner}}".to_owned())]),
+                        matrix: Matrix {
+                            axes: BTreeMap::from([(
+                                "runner".to_owned(),
+                                MatrixAxis::Values(vec!["lin".to_owned(), "mac".to_owned()]),
+                            )]),
+                            ..Matrix::default()
+                        },
+                        ..Template::default()
+                    },
+                ),
+            ]),
+            steps: BTreeMap::from([(
+                "broken".to_owned(),
+                Step {
+                    use_templates: vec!["dual".to_owned()],
+                    matrix: Matrix {
+                        axes: BTreeMap::from([(
+                            "arch".to_owned(),
+                            MatrixAxis::Values(vec!["x64".to_owned()]),
+                        )]),
+                        ..Matrix::default()
+                    },
+                    ..Step::default()
+                },
+            )]),
+            ..Description::default()
+        })
+        .expect_err("overridden matrix missing `runner` must fail cleanly");
+        assert!(
+            override_err.iter().any(|e| e.contains("`broken`")
+                && e.contains("{{runner}}")
+                && e.contains("matrix")),
+            "expected missing matrix param diagnostic, got: {override_err:?}"
+        );
+        assert!(
+            !override_err
+                .iter()
+                .any(|e| e.contains("reference themselves")),
+            "must not report a false default self-cycle: {override_err:?}"
+        );
     }
 }
