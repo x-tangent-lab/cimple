@@ -335,10 +335,10 @@ It ends with one of four classes of codes:
 - A Unix system, with `git` and `/bin/sh`.
 - The toolchain of `rust-toolchain.toml`, which is 1.100.0.
 - `machine` and `clic` come from private repositories, which the manifest names. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says, so the machine needs a key that reads them.
-- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v2.0.0` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v2.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
+- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v2.0.1` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v2.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
 - CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
-- Latest tagged release: `v0.1.0` (crate version in `Cargo.toml` kept at `0.1.0` pending owner sign-off for `v1.0.0`).
+- Latest tagged release: `v0.2.0` (interim pre-`1.0.0` release used to run `cimple`'s own CI safely from a pinned tag).
 
 Relevant `machine v2.0.0` contracts that `cimple` relies on:
 
@@ -371,11 +371,13 @@ Relevant `machine v2.0.0` contracts that `cimple` relies on:
 - `src/schema.rs`: `SCHEMA_VERSION` and canonical Draft 2020-12 JSON Schemas (`schema`, `SchemaTarget`) for configuration files and `plan`/`report`/`show` JSON outputs.
 - `src/change.rs`: what changed in a repository since a commit, as git says it.
 - `src/main.rs`: the `cimple` command.
-- `tests/repositories.rs`: the tests that need a git repository.
+- `tests/repositories.rs`: feature, CLI, README, and mock-example tests that need a git repository.
+- `tests/ci_scenarios.rs`: comprehensive end-to-end CI scenario and stress tests across simple, complex, and adversarial real-world workflows (git edge cases, 4-edge monorepo diamonds, true wall-clock concurrency and `--jobs` caps, distributed `plan`/`--only` workers, Phase 0 conditional guards, multi-hop mixed hard/soft unconditional guards, `matrix` × `foreach` × `guard`, diamond templates, process-group timeout cleanup, keyword step names, and schema conformance).
 - `examples/`: mock repositories, each a representative use. `examples/README.md` says how one is laid out: the repository before a change, named changes, and what each must give. A new example is a new folder, with no code.
 - `examples/one-project`: one project with five steps, and seven changes.
 - `examples/monorepo`: two services, a library that both use, and a step that spans both services, with six changes.
 - `examples/adaptive`: a repository using step metadata (`meta`), coupled `matrix.rows`, guarded lockfile triggers (`guard`), pull-only edges (`pulls`), and dynamic parallel fan-out (`foreach`), with five changes.
+- `examples/platform`: a multi-team repository combining defaults, templates, coupled `matrix.rows` with exclusions, step groups, all four dependency edges, conditional and unconditional guards, dynamic `foreach` fan-out, advisory `allow_failure`, and `finally` teardown, with six changes.
 - `.github/workflows/ci.yml`: checks every pull request, and `main` after every merge.
 - `.github/runner.md`: the machine that CI runs on, and what this repository needs of it.
 
@@ -407,7 +409,8 @@ The tests check these properties:
 - **Offline validation, inspection, and JSON Schemas (`check`, `show`, `schema`).** Library and CLI tests cover `check_description` / `cimple check [--json]` (valid configs, semantic failures, and parse errors outside git without `--base`), `Steps::resolved` / `cimple show [--only ...]` (expanded templates, matrices, defaults, groups, and `finally_on`), `schema(SchemaTarget)` / `cimple schema [--target config|plan|report|show]` (Draft 2020-12 `$ref` integrity and structural conformance against real serialized `Plan`, `Report`, `Resolved`, and config JSON with `schema_version = 1`).
 - **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
 - **The `.cimple` DSL and canonical formatter (`cimple fmt`).** Library and CLI tests cover every `.cimple` construct (options, `files`, `groups`, `defaults`, `template`, `step`, `finally`, all four edges, explicit `with` matrix passthrough, `matrix`, conditional/unconditional `guard` with typed `skip_on`, `foreach`, `$`, `$:`, `$ [...]`, `run = [...]`), byte-for-byte survival of tricky command strings across `format_dsl` and `parse_dsl`, formatter idempotency, comment preservation, layout independence, exact `line:col` refusal diagnostics with fixes, multi-format `.cimple` + `.toml` + `.json` chaining and `--unset` via `CimpleFormat`, `cimple fmt [--check] [--indent N] [-]`, and verification that every `.cimple` block in `README.md`, `GUIDE.md`, and `examples/` parses cleanly and is already canonically formatted.
-- **The examples end as they say.** Each of the eighteen changes across the three mock repositories runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
+- **Comprehensive end-to-end CI scenarios (`tests/ci_scenarios.rs`).** Fourteen real-repository scenarios stress-testing simple/no-op/manual workflows, diverged git branches, deletions, renames, spaces/Unicode paths, shallow/orphan/unknown-ref strict refusals, 4-edge monorepo diamonds with real wall-clock concurrency and `--jobs` slot caps, distributed `plan`/`--only` worker partitioning and `--only` guard bypass, Phase 0 conditional guard Traces D/E/F + `CIMPLE_*` env vars + Phase 0 failures/`--fail-fast`, multi-hop & multi-gate mixed hard/soft unconditional guards, `matrix` × `foreach` × conditional `guard` × `dir` × `env` + coupled `matrix.rows` + `allow_failure` + `retries`, diamond templates + 4-format config chaining, process-group timeout cleanup, retry-after-timeout recovery/exhaustion, keyword step names, subdirectory execution, and live schema conformance.
+- **The examples end as they say.** Each of the twenty-four changes across the four mock repositories runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
 CI checks formatting, clippy (denying warnings), full tests, library-only tests (`--no-default-features`), documentation (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), and prints what the command says for each change of the examples.
 
@@ -465,7 +468,7 @@ The investigation that led here compares about fifty tools, with its sources. It
 ## Not built
 
 - cimple as the check of a repository on a host, with what a pull request and a push give.
-- More examples. Three exist (`one-project`, `monorepo`, `adaptive`).
+- More examples. Four exist (`one-project`, `monorepo`, `adaptive`, `platform`).
 
 Left for later, each with why it waits:
 
