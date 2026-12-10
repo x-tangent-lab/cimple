@@ -2165,3 +2165,130 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
     all_except_fmt_cimple.remove("fmt-cimple");
     assert_eq!(needed_for(&["src/lib.rs"]), all_except_fmt_cimple);
 }
+
+// ============================================================================
+// Scenario 16: Monorepo using template-inherited matrices, overrides, and guards
+// ============================================================================
+
+#[test]
+fn template_matrix_monorepo_selective_guard_and_per_runner_sharding() {
+    let r = repo("template-matrix-monorepo");
+    write(
+        &r,
+        &[
+            (
+                "ci.cimple",
+                "\
+files:
+  common = [./shared.cfg]
+
+template pkg params name with { runner = \"linux\", mode = \"cpu\" } [common, ./pkgs/{{name}}/**]:
+  meta = { runner = \"{{runner}}\", pkg = \"{{name}}\", mode = \"{{mode}}\" }
+  guard [./deps.lock]:
+    skip_on = [exit 1]
+    $ git diff -U0 \"$CIMPLE_MERGE_BASE\" -- deps.lock | grep -q '^[+-]{{name}}='
+  $ echo \"{{name}}:{{runner}}:{{mode}}\"
+
+template dual-pkg use pkg with { runner = \"{{runner}}\" }:
+  matrix:
+    axes:
+      runner = { linux = \"u24\", macos = \"m15\" }
+
+step core use dual-pkg with { name = \"core\" }
+
+step net use dual-pkg with { name = \"net\" } <(core)
+
+step sim use dual-pkg with { name = \"sim\", mode = \"{{mode}}\" } <(net):
+  matrix:
+    rows:
+      linux = { runner = \"u24\", mode = \"cpu\" }
+      macos = { runner = \"m15\", mode = \"cpu\" }
+      gpu = { runner = \"t4\", mode = \"cuda\" }
+",
+            ),
+            ("shared.cfg", "v1\n"),
+            ("deps.lock", "core=1\nnet=1\nsim=1\n"),
+            ("pkgs/core/lib.txt", "v1\n"),
+            ("pkgs/net/lib.txt", "v1\n"),
+            ("pkgs/sim/lib.txt", "v1\n"),
+        ],
+    );
+    commit(&r);
+
+    // 1. Canonical format + offline check pass cleanly.
+    assert!(
+        cimple(&r, &["fmt", "--check", "ci.cimple"])
+            .status
+            .success()
+    );
+    assert!(
+        cimple(&r, &["check", "--json", "-c", "ci.cimple"])
+            .status
+            .success()
+    );
+
+    // 2. Edit `pkgs/core/lib.txt`: transitive `<(dep)` invalidates `net` and `sim` (all 7 steps).
+    write(&r, &[("pkgs/core/lib.txt", "v2\n")]);
+    let plan = run_plan(&r, &["-c", "ci.cimple", "--base", "main"]);
+    let needed: BTreeSet<String> = plan.order.iter().cloned().collect();
+    let expected_all: BTreeSet<String> = [
+        "core-linux",
+        "core-macos",
+        "net-linux",
+        "net-macos",
+        "sim-linux",
+        "sim-macos",
+        "sim-gpu",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(needed, expected_all);
+    // Partition by `meta.runner` just as a multi-runner CI dispatcher does.
+    let linux_only: Vec<&str> = plan
+        .steps
+        .iter()
+        .filter(|(_, s)| s.needed && s.meta.get("runner").map(String::as_str) == Some("u24"))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(linux_only, vec!["core-linux", "net-linux", "sim-linux"]);
+
+    let (code, _, _, rep) = run_report(
+        &r,
+        &[
+            "-c",
+            "ci.cimple",
+            "--base",
+            "main",
+            "--only",
+            "core-linux",
+            "--only",
+            "net-linux",
+            "--only",
+            "sim-linux",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(rep.steps["core-linux"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["net-linux"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["sim-linux"].status, cimple::StepStatus::Passed);
+    assert_eq!(
+        rep.steps["core-macos"].status,
+        cimple::StepStatus::NotNeeded
+    );
+    assert_eq!(rep.steps["sim-gpu"].status, cimple::StepStatus::NotNeeded);
+
+    // 3. Edit ONLY `deps.lock` changing `net=2`: conditional guard runs ONLY `net` -> invalidates `sim`,
+    //    leaving `core-linux` and `core-macos` skipped!
+    git(&r, &["checkout", "--", "pkgs/core/lib.txt"]);
+    write(&r, &[("deps.lock", "core=1\nnet=2\nsim=1\n")]);
+    let (code, _, _, rep) = run_report(&r, &["-c", "ci.cimple", "--base", "main"]);
+    assert_eq!(code, 0);
+    assert_eq!(rep.steps["core-linux"].status, cimple::StepStatus::Skipped);
+    assert_eq!(rep.steps["core-macos"].status, cimple::StepStatus::Skipped);
+    assert_eq!(rep.steps["net-linux"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["net-macos"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["sim-linux"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["sim-macos"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["sim-gpu"].status, cimple::StepStatus::Passed);
+}
