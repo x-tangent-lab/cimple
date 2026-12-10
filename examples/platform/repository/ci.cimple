@@ -1,0 +1,103 @@
+# ci.cimple: a multi-team platform repository combining defaults, templates,
+# coupled matrix rows with exclusions, step groups, all four dependency edges,
+# conditional and unconditional guards, dynamic `foreach` fan-out, advisory
+# checks, and `finally` teardown.
+#
+# The commands are stand-ins, so that the example needs no tool.
+
+files:
+  shared = [./shared/**]
+  docs = [./docs/**, not ./docs/drafts/**]
+
+groups:
+  builds = [build-api, build-web]
+  gates = [lint-api, lint-web, shared-check]
+
+defaults:
+  timeout = 2m
+  retries = 0
+  meta = { pool = "standard" }
+
+template service params svc with { level = "1" } [./services/{{svc}}/**]:
+  dir = ./services/{{svc}}
+  env = { SVC = "{{svc}}", LEVEL = "{{level}}" }
+
+template service-lint use service:
+  $ ! grep -q 'LINT' code.txt
+  $ echo "linted $SVC at level $LEVEL"
+
+step shared-check [shared]:
+  $ ! grep -q 'FAILS' shared/lib.txt
+  $ echo 'shared passed'
+
+step lint use service-lint with { svc = "{{svc}}", level = "2" }:
+  matrix:
+    axes:
+      svc = [api, web]
+
+step build-api [./services/api/**] <(shared-check) (lint-api):
+  $ ! grep -q 'BROKEN' services/api/code.txt
+  $ echo 'api built'
+
+step build-web [./services/web/**] <(shared-check) (lint-web):
+  $ ! grep -q 'BROKEN' services/web/code.txt
+  $ echo 'web built'
+
+# Conditional lockfile guard using `CIMPLE_MERGE_BASE` + coupled matrix rows + exclusion.
+step compat [./services/api/**]:
+  matrix:
+    axes:
+      tier = [fast, full]
+    rows:
+      small = { workers = "2", pool = "standard" }
+      large = { workers = "8", pool = "large" }
+    exclude:
+      no-fast-large = { tier = fast, rows = large }
+  meta = { pool = "{{pool}}" }
+  guard [./deps.lock]:
+    timeout = 30s
+    skip_on = [exit 1]
+    $ git diff "$CIMPLE_MERGE_BASE" -- deps.lock | grep -q '{{tier}}'
+  $ echo "compat {{tier}} workers={{workers}}"
+
+# Unconditional runtime guard with both pulling (`device-report`) and
+# non-pulling (`docs-check`) dependents.
+step device-probe [./device/**] (build-api)>:
+  guard:
+    skip_on = [exit 1, output "unavailable"]
+    $ cat device/status.txt
+  $ echo 'device probed'
+
+step device-report <(device-probe)>:
+  $ echo 'device report built'
+
+# Dynamic `foreach` fan-out over shards discovered at runtime.
+step verify-shards [./shards.json] <(@builds)>:
+  foreach:
+    format = json-records
+    fields = { shard = text, weight = number }
+    $ ["cat", "shards.json"]
+  $ echo "verified {{shard}} weight={{weight}}"
+
+# Pull-only benchmark: pulls `build-api`, never invalidated by `services/api/**`.
+step bench [./bench/**] (build-api)>:
+  $ echo 'bench ran'
+
+# Wait-only docs check: waits for `device-probe` when both run without skipping.
+step docs-check [docs] (device-probe):
+  $ ! grep -q 'DEAD' docs/guide.txt
+  $ echo 'docs checked'
+
+# Advisory check: failure is allowed and blocks nothing.
+step advisory [./services/api/**] (@gates):
+  allow_failure = true
+  $ ! grep -q 'WARN' services/api/code.txt
+  $ echo 'advisory clean'
+
+# Runs after main phase finishes, ONLY when at least one main step ran.
+finally cleanup:
+  $ echo 'cleanup done'
+
+# Runs only if a main step failed (not on pass or allowed-failure).
+finally on-failure-dump on failure (cleanup):
+  $ echo 'diagnostics collected'

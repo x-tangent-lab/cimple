@@ -2636,6 +2636,7 @@ fn cli_supports_cimple_dsl_layering_and_fmt() {
         "examples/monorepo/repository/ci.cimple",
         "examples/monorepo/changes/journey-beside-the-tests/files/ci.cimple",
         "examples/adaptive/repository/ci.cimple",
+        "examples/platform/repository/ci.cimple",
     ] {
         let text = fs::read_to_string(manifest_dir.join(rel)).expect("example exists");
         let formatted = cimple::format_dsl(&text, &cimple::FormatOptions::default())

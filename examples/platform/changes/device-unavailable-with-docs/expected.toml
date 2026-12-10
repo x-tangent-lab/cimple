@@ -1,0 +1,20 @@
+about = "Device is unavailable while docs also changed: `device-probe` pulls `build-api` then skips via unconditional guard, `device-report` (`<(device-probe)>`) cascade-skips, while `docs-check` (`(device-probe)`, non-pulling) still runs and passes."
+status = 0
+
+[ends]
+advisory = "not needed"
+bench = "not needed"
+build-api = "passed"
+build-web = "not needed"
+cleanup = "passed"
+compat-fast-small = "not needed"
+compat-full-large = "not needed"
+compat-full-small = "not needed"
+device-probe = "skipped"
+device-report = "skipped"
+docs-check = "passed"
+lint-api = "not needed"
+lint-web = "not needed"
+on-failure-dump = "not needed"
+shared-check = "not needed"
+verify-shards = "not needed"

@@ -1,0 +1,20 @@
+about = "Only `bench` changed: `(build-api)>` pulls `build-api` in Pass 2 without re-triggering Pass 1 (`verify-shards`, `compat-*`, `advisory`, `lint-api` all stay not needed)."
+status = 0
+
+[ends]
+advisory = "not needed"
+bench = "passed"
+build-api = "passed"
+build-web = "not needed"
+cleanup = "passed"
+compat-fast-small = "not needed"
+compat-full-large = "not needed"
+compat-full-small = "not needed"
+device-probe = "not needed"
+device-report = "not needed"
+docs-check = "not needed"
+lint-api = "not needed"
+lint-web = "not needed"
+on-failure-dump = "not needed"
+shared-check = "not needed"
+verify-shards = "not needed"
