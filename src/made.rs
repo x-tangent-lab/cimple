@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use machine::syntax::{
-    Argument, Arm, Body, Cap, Definition, Ending, Field, Head, Imported, Limit, Literal,
+    Argument, Arm, Body, Cap, Definition, Dep, Ending, Field, Head, Imported, Limit, Literal,
     MachineDefinition, Module, ModulePath, Parameter, Pattern, PatternField, Place,
     StateDefinition, States, Step as MachineStep, Target, Term, TypeBody, TypeDefinition,
     TypeExpression, TypeField, TypeParameter, Use,
@@ -15,9 +15,20 @@ use machine::{Diagnostic, Does, Flat, Program};
 use crate::order::{self, Scheduled};
 use crate::plan::Plan;
 use crate::steps::{
-    Each, EachFormat, FieldType, FinallyOn, Guard, Segment, SkipOn, Step, Steps, TemplateSpec,
-    WHOLE, parse_template,
+    FieldType, FinallyOn, Foreach, ForeachFormat, Guard, Segment, SkipOn, Step, Steps,
+    TemplateSpec, WHOLE, parse_template,
 };
+
+/// Which execution phase [`Steps::machine_for_phase`] compiles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MachinePhase {
+    /// The main and `finally` step DAG (default).
+    #[default]
+    Main,
+    /// The pre-execution conditional-guard evaluation machine (`guard.files`).
+    Guard,
+}
 
 /// Role of a `Does::Work` state inside a compiled [`Made`] flat machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,10 +37,10 @@ pub(crate) enum WorkRole {
     Step,
     /// The step's runtime guard (`guard.run` or `guard.exec`).
     Guard,
-    /// The discovery command of a dynamic `each` step (`each.run` or `each.exec`).
+    /// The discovery command of a dynamic `foreach` step (`foreach.run` or `foreach.exec`).
     Discover,
-    /// One parallel item invocation inside a dynamic `each` fan-out.
-    EachItem,
+    /// One parallel item invocation inside a dynamic `foreach` fan-out.
+    ForeachItem,
 }
 
 /// Ownership and role of one `Does::Work` state in `Made::flat`.
@@ -47,14 +58,16 @@ pub(crate) struct StepMeta {
     pub(crate) retries: u32,
     pub(crate) allow_failure: bool,
     pub(crate) guard_skip: Option<SkipOn>,
-    pub(crate) each: Option<Each>,
+    pub(crate) guard_matched_files: Vec<String>,
+    pub(crate) foreach: Option<Foreach>,
 }
 
 /// A compiled `machine` representing the needed steps and their DAG order.
 ///
-/// Built by [`Steps::machine`], [`Steps::machine_with`], or
-/// [`Steps::machine_for_plan`], and executed via [`Made::run`],
-/// [`Made::run_with`], or [`Made::run_report`].
+/// Built by [`Steps::machine`], [`Steps::machine_with`],
+/// [`Steps::machine_for_plan`], or [`Steps::machine_for_phase`], and executed
+/// via [`Made::run`], [`Made::run_with`], [`Made::run_report`], or
+/// [`Steps::run_plan`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Made {
@@ -71,6 +84,8 @@ pub struct Made {
     pub(crate) main_order: Vec<String>,
     pub(crate) finally_order: Vec<String>,
     pub(crate) deps: BTreeMap<String, Vec<String>>,
+    pub(crate) hard_deps: BTreeMap<String, Vec<String>>,
+    pub(crate) is_guard_phase: bool,
 }
 
 impl Steps {
@@ -113,17 +128,13 @@ impl Steps {
         let active_guards: BTreeSet<&str> = needed_raw
             .iter()
             .copied()
-            .filter(|name| {
-                self.all()
-                    .get(*name)
-                    .is_some_and(|step| step.guard.is_some())
-            })
+            .filter(|name| self.has_unconditional_guard(name))
             .collect();
-        self.compile_machine(needed_raw, &active_guards, fail_fast)
+        self.compile_machine(needed_raw, &active_guards, fail_fast, false)
     }
 
-    /// Compiles the scheduled steps from a [`Plan`] into a [`Made`] machine,
-    /// activating runtime `guard` states only for steps where
+    /// Compiles the scheduled main and `finally` steps from a [`Plan`] into a
+    /// [`Made`] machine, activating inline unconditional `guard` states where
     /// [`StepPlan::guarded`](crate::StepPlan::guarded) is `true`.
     ///
     /// Returns `Ok(None)` when `plan.order` is empty.
@@ -137,13 +148,221 @@ impl Steps {
         plan: &Plan,
         fail_fast: bool,
     ) -> Result<Option<Made>, Vec<String>> {
+        self.compile_main_for_run(plan, fail_fast, false)
+    }
+
+    /// Compiles either the pre-execution conditional-guard phase
+    /// ([`MachinePhase::Guard`]) or the main and `finally` DAG
+    /// ([`MachinePhase::Main`]) for `plan`.
+    ///
+    /// Returns `Ok(None)` when the requested phase has no steps to run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `plan` names an unknown step or if `machine`
+    /// rejects the generated module.
+    pub fn machine_for_phase(
+        &self,
+        plan: &Plan,
+        phase: MachinePhase,
+        fail_fast: bool,
+    ) -> Result<Option<Made>, Vec<String>> {
+        match phase {
+            MachinePhase::Main => self.machine_for_plan(plan, fail_fast),
+            MachinePhase::Guard => {
+                self.compile_guard_machine(&plan.pending_guards, plan, fail_fast)
+            }
+        }
+    }
+
+    /// Internal entry point used by [`Steps::run_plan`] once conditional guards
+    /// have resolved, propagating whether any main step already failed during
+    /// the guard phase so `finally` `on = "failure"` steps still execute.
+    pub(crate) fn compile_main_for_run(
+        &self,
+        plan: &Plan,
+        fail_fast: bool,
+        prior_main_failed: bool,
+    ) -> Result<Option<Made>, Vec<String>> {
         let needed_raw: BTreeSet<&str> = plan.order.iter().map(String::as_str).collect();
         let active_guards: BTreeSet<&str> = needed_raw
             .iter()
             .copied()
             .filter(|name| plan.steps.get(*name).is_some_and(|step| step.guarded))
             .collect();
-        self.compile_machine(needed_raw, &active_guards, fail_fast)
+        self.compile_machine(needed_raw, &active_guards, fail_fast, prior_main_failed)
+    }
+
+    /// Compiles a standalone Phase 0 guard-evaluation machine for every step in
+    /// `pending` (the exact undecided conditional guard set `U`), or returns
+    /// `Ok(None)` when `pending` is empty.
+    pub(crate) fn compile_guard_machine(
+        &self,
+        pending: &[String],
+        plan: &Plan,
+        fail_fast: bool,
+    ) -> Result<Option<Made>, Vec<String>> {
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for name in pending {
+            let Some(step) = self.all().get(name.as_str()) else {
+                return Err(vec![format!("`{name}` is not a step")]);
+            };
+            if step.guard.is_none() {
+                return Err(vec![format!("`{name}` has no `guard`")]);
+            }
+            names.insert(name.as_str());
+        }
+
+        let mut step_meta = BTreeMap::new();
+        let mut def_map: BTreeMap<String, MachineDefinition> = BTreeMap::new();
+        let mut reserved_names: BTreeSet<String> = names.iter().map(|&n| n.to_owned()).collect();
+        reserved_names.insert(WHOLE.to_owned());
+
+        let mut any_can_fail = false;
+        for &name in &names {
+            let step = &self.all()[name];
+            let guard = step.guard.as_ref().expect("checked guard present");
+            let skip = self.guard_skip(name).expect("validated skip_on");
+            let guard_timeout = self.guard_timeout(name);
+            let allow_failure = step.allows_failure();
+            let matched_files = plan
+                .steps
+                .get(name)
+                .map(|sp| sp.guard_files.clone())
+                .unwrap_or_default();
+            step_meta.insert(
+                name.to_owned(),
+                StepMeta {
+                    dir: step.dir.clone(),
+                    env: step.env.clone(),
+                    retries: 0,
+                    allow_failure,
+                    guard_skip: Some(skip.clone()),
+                    guard_matched_files: matched_files,
+                    foreach: None,
+                },
+            );
+            let (def, can_fail) = build_guard_only_machine(
+                name,
+                GuardSpec {
+                    step: guard_work(guard),
+                    timeout: guard_timeout,
+                    skip,
+                },
+                allow_failure,
+            );
+            any_can_fail |= can_fail;
+            def_map.insert(name.to_owned(), def);
+        }
+
+        let ordered_names: Vec<&str> = names.iter().copied().collect();
+        let mut definitions: Vec<Definition> =
+            def_map.into_values().map(Definition::Machine).collect();
+        let whole = if ordered_names.len() == 1 {
+            call(ordered_names[0])
+        } else {
+            let comb_name = if !any_can_fail {
+                let n = unique_machine_name("run-all-ok", &mut reserved_names);
+                definitions.push(Definition::Machine(guarded_combinator(&n, false, false)));
+                n
+            } else if fail_fast {
+                let n = unique_machine_name("run-fail-fast", &mut reserved_names);
+                definitions.push(Definition::Machine(guarded_combinator(&n, true, true)));
+                n
+            } else {
+                let n = unique_machine_name("run-all", &mut reserved_names);
+                definitions.push(Definition::Machine(guarded_combinator(&n, false, true)));
+                n
+            };
+            let branches: Vec<Term> = ordered_names.iter().map(|&n| call(n)).collect();
+            Term::Name {
+                module: None,
+                name: comb_name,
+                arguments: Some(vec![Argument::Given(Term::Side(branches))]),
+                place: Place::default(),
+            }
+        };
+        definitions.push(Definition::Machine(MachineDefinition {
+            name: WHOLE.to_owned(),
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            ends: None,
+            body: Body::Step(MachineStep::Run(whole)),
+            place: Place::default(),
+        }));
+
+        let module = Module {
+            uses: Vec::new(),
+            definitions,
+        };
+        let text = machine::format_module(&module).map_err(|wrong| vec![wrong.to_string()])?;
+        let refused = |mut wrong: Vec<String>| {
+            wrong.push(format!("in the guard machine of the steps:\n{text}"));
+            wrong
+        };
+        let program =
+            Program::of(module, &BTreeMap::new()).map_err(|wrong| refused(diagnostics(wrong.0)))?;
+        let checked = diagnostics(program.check(Some(WHOLE), &BTreeMap::new()));
+        if !checked.is_empty() {
+            return Err(refused(checked));
+        }
+        let flat = program
+            .flatten(Some(WHOLE), &BTreeMap::new())
+            .map_err(|wrong| refused(diagnostics(wrong.0)))?;
+        let mut wrong = diagnostics(flat.check());
+        wrong.extend(flat.shell_check());
+        if !wrong.is_empty() {
+            return Err(refused(wrong));
+        }
+
+        let fake_sched: Vec<Scheduled<'_>> = ordered_names
+            .iter()
+            .map(|&step| Scheduled {
+                step,
+                wave: 0,
+                hard: Vec::new(),
+                soft: Vec::new(),
+                after: Vec::new(),
+            })
+            .collect();
+        let guarded_set: BTreeSet<&str> = names.clone();
+        let empty_dynamic = BTreeSet::new();
+        let mut state_work = BTreeMap::new();
+        let mut foreach_prefixes = Vec::new();
+        index_work_states(
+            &flat,
+            &fake_sched,
+            &guarded_set,
+            &empty_dynamic,
+            &mut state_work,
+            &mut foreach_prefixes,
+        );
+
+        let steps: Vec<String> = ordered_names.iter().map(|&n| n.to_owned()).collect();
+        let main_steps: BTreeSet<String> = ordered_names
+            .iter()
+            .copied()
+            .filter(|n| self.finally_on(n).is_none())
+            .map(str::to_owned)
+            .collect();
+        Ok(Some(Made {
+            text,
+            steps: steps.clone(),
+            flat,
+            state_work,
+            foreach_prefixes,
+            step_meta,
+            main_steps,
+            failure_only: BTreeSet::new(),
+            main_order: steps,
+            finally_order: Vec::new(),
+            deps: BTreeMap::new(),
+            hard_deps: BTreeMap::new(),
+            is_guard_phase: true,
+        }))
     }
 
     fn compile_machine(
@@ -151,6 +370,7 @@ impl Steps {
         needed_raw: BTreeSet<&str>,
         active_guards: &BTreeSet<&str>,
         fail_fast: bool,
+        prior_main_failed: bool,
     ) -> Result<Option<Made>, Vec<String>> {
         if needed_raw.is_empty() {
             return Ok(None);
@@ -172,9 +392,10 @@ impl Steps {
             .copied()
             .filter(|name| self.finally_on(name) == Some(FinallyOn::Always))
             .collect();
-        let main_can_fail = main_set
-            .iter()
-            .any(|name| !self.all()[*name].allows_failure());
+        let main_can_fail = prior_main_failed
+            || main_set
+                .iter()
+                .any(|name| !self.all()[*name].allows_failure());
         let failure_set: BTreeSet<&str> = needed_raw
             .iter()
             .copied()
@@ -190,12 +411,72 @@ impl Steps {
             return Ok(None);
         }
 
+        let main_ordered = order::dag(&main_set, self.waits(), self.pulls_closure());
+        let always_ordered = order::dag(&always_set, self.waits(), self.pulls_closure());
+        let fail_cleanup_set: BTreeSet<&str> = always_set.union(&failure_set).copied().collect();
+        let fail_cleanup_ordered =
+            order::dag(&fail_cleanup_set, self.waits(), self.pulls_closure());
+
+        // Compute which steps can emit `skipped` (directly via an active
+        // unconditional guard or transitively through pulling `hard` edges)
+        // and which intermediate pulling steps must emit `skipped` explicitly
+        // via synchronous `match` because a downstream soft edge reads them.
+        let mut is_skippable: BTreeSet<&str> = BTreeSet::new();
+        let mut needs_explicit_skip: BTreeSet<&str> = BTreeSet::new();
+        for ordered in [&main_ordered, &always_ordered, &fail_cleanup_ordered] {
+            for item in ordered {
+                let direct =
+                    active_guards.contains(item.step) && self.all()[item.step].guard.is_some();
+                if direct || item.hard.iter().any(|u| is_skippable.contains(u)) {
+                    is_skippable.insert(item.step);
+                }
+            }
+            for item in ordered.iter().rev() {
+                for &u in &item.soft {
+                    if is_skippable.contains(u) {
+                        needs_explicit_skip.insert(u);
+                    }
+                }
+                if needs_explicit_skip.contains(item.step) {
+                    for &u in &item.hard {
+                        if is_skippable.contains(u) {
+                            needs_explicit_skip.insert(u);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build per-step value-passing gate parameter lists `(pred_name, PARAM)`
+        // for any step in `needs_explicit_skip` that has skippable pulling preds.
+        let mut gate_params: BTreeMap<&str, Vec<(&str, String)>> = BTreeMap::new();
+        for item in main_ordered
+            .iter()
+            .chain(&always_ordered)
+            .chain(&fail_cleanup_ordered)
+        {
+            if gate_params.contains_key(item.step) || !needs_explicit_skip.contains(item.step) {
+                continue;
+            }
+            let skippable_hard: Vec<&str> = item
+                .hard
+                .iter()
+                .copied()
+                .filter(|u| is_skippable.contains(u))
+                .collect();
+            if !skippable_hard.is_empty() {
+                let params = unique_gate_params(&self.all()[item.step].run, skippable_hard.len());
+                gate_params.insert(item.step, skippable_hard.into_iter().zip(params).collect());
+            }
+        }
+
         // Collect metadata + template groups for active steps.
         let mut step_meta = BTreeMap::new();
         let mut by_template: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for &name in &needed {
             let step = &self.all()[name];
             let guard_active = active_guards.contains(name) && step.guard.is_some();
+            let has_gates = gate_params.contains_key(name);
             step_meta.insert(
                 name.to_owned(),
                 StepMeta {
@@ -205,11 +486,13 @@ impl Steps {
                     allow_failure: step.allows_failure(),
                     guard_skip: guard_active
                         .then(|| self.guard_skip(name).expect("validated").clone()),
-                    each: step.each.clone(),
+                    guard_matched_files: Vec::new(),
+                    foreach: step.foreach.clone(),
                 },
             );
             if !guard_active
-                && step.each.is_none()
+                && !has_gates
+                && step.foreach.is_none()
                 && let Some(binding) = self.binding(name)
             {
                 by_template
@@ -222,7 +505,7 @@ impl Steps {
         // Decide which matrix templates compile to one shared parameterized
         // machine definition (`template(PARAM, ...) = ...` or nominal record
         // `template(ROW: TemplateRow) = ...`) vs concrete per-instance
-        // definitions (for guarded/dynamic instances or multi-command `run` with quotes).
+        // definitions (for guarded/gated/dynamic instances or multi-command `run` with quotes).
         let mut shared_templates: BTreeMap<&str, SharedTemplate> = BTreeMap::new();
         let mut used_types: BTreeSet<String> = BTreeSet::new();
         for (&tmpl_name, instances) in &by_template {
@@ -273,8 +556,13 @@ impl Steps {
         for &name in &needed {
             let step = &self.all()[name];
             let guard_active = active_guards.contains(name) && step.guard.is_some();
+            let gates: Vec<String> = gate_params
+                .get(name)
+                .map(|list| list.iter().map(|(_, p)| p.clone()).collect())
+                .unwrap_or_default();
             if !guard_active
-                && step.each.is_none()
+                && gates.is_empty()
+                && step.foreach.is_none()
                 && let Some(binding) = self.binding(name)
                 && shared_templates.contains_key(binding.template.as_str())
             {
@@ -286,20 +574,21 @@ impl Steps {
                 timeout: self.guard_timeout(name),
                 skip: self.guard_skip(name).expect("validated skip_on"),
             });
-            if let Some(each) = &step.each {
+            if let Some(foreach) = &step.foreach {
                 let use_ff = fail_fast && self.finally_on(name).is_none();
                 if use_ff {
                     need_fail_fast = true;
                 } else {
                     need_all = true;
                 }
-                let built = build_each_step_machine(
+                let built = build_foreach_step_machine(
                     name,
                     step,
-                    each,
+                    foreach,
                     timeout,
-                    self.each_timeout(name),
+                    self.foreach_timeout(name),
                     guard_spec,
+                    &gates,
                     use_ff,
                     &mut used_types,
                     &mut reserved_names,
@@ -312,7 +601,7 @@ impl Steps {
             } else {
                 def_map.insert(
                     name.to_owned(),
-                    step_machine(name, step, timeout, guard_spec),
+                    step_machine(name, step, timeout, guard_spec, &gates),
                 );
             }
         }
@@ -322,8 +611,26 @@ impl Steps {
         let step_call = |name: &str, labeled: bool| -> Term {
             let step = &self.all()[name];
             let guard_active = active_guards.contains(name) && step.guard.is_some();
+            if let Some(gates) = gate_params.get(name) {
+                let args = gates
+                    .iter()
+                    .map(|(_, param)| {
+                        Argument::Given(Term::Value {
+                            name: param.clone(),
+                            field: None,
+                            place: Place::default(),
+                        })
+                    })
+                    .collect();
+                return Term::Name {
+                    module: None,
+                    name: name.to_owned(),
+                    arguments: Some(args),
+                    place: Place::default(),
+                };
+            }
             if !guard_active
-                && step.each.is_none()
+                && step.foreach.is_none()
                 && let Some(binding) = self.binding(name)
                 && let Some(shared) = shared_templates.get(binding.template.as_str())
             {
@@ -380,10 +687,8 @@ impl Steps {
                 if ordered.len() == 1 {
                     return step_call(ordered[0].step, false);
                 }
-                let has_guard = ordered.iter().any(|item| {
-                    active_guards.contains(item.step) && self.all()[item.step].guard.is_some()
-                });
-                let combinator = if has_guard {
+                let has_skippable = ordered.iter().any(|item| is_skippable.contains(item.step));
+                let combinator = if has_skippable {
                     if !phase_can_fail {
                         run_ok_name
                             .get_or_insert_with(|| {
@@ -421,14 +726,63 @@ impl Steps {
                     .iter()
                     .map(|item| {
                         let term = step_call(item.step, true);
-                        if item.after.is_empty() {
-                            term
-                        } else {
-                            Term::After {
-                                term: Box::new(term),
-                                after: item.after.iter().map(|&dep| dep.to_owned()).collect(),
+                        let gates_for_step = gate_params.get(item.step);
+                        let mut deps: Vec<Dep> = Vec::with_capacity(item.after.len());
+                        for &dep in &item.after {
+                            let is_hard = item.hard.contains(&dep);
+                            let when = if is_hard {
+                                if let Some((_, param)) = gates_for_step
+                                    .and_then(|list| list.iter().find(|(p, _)| *p == dep))
+                                {
+                                    vec![
+                                        Pattern::Outcome {
+                                            head: Head::Ok,
+                                            fields: None,
+                                            bind: Some(param.clone()),
+                                        },
+                                        Pattern::Outcome {
+                                            head: Head::Named("skipped".to_owned()),
+                                            fields: None,
+                                            bind: Some(param.clone()),
+                                        },
+                                    ]
+                                } else {
+                                    Vec::new()
+                                }
+                            } else if is_skippable.contains(dep) {
+                                vec![
+                                    Pattern::Outcome {
+                                        head: Head::Ok,
+                                        fields: None,
+                                        bind: None,
+                                    },
+                                    Pattern::Outcome {
+                                        head: Head::Named("skipped".to_owned()),
+                                        fields: None,
+                                        bind: None,
+                                    },
+                                ]
+                            } else {
+                                Vec::new()
+                            };
+                            deps.push(Dep::Branch {
+                                name: dep.to_owned(),
+                                when,
                                 place: Place::default(),
-                            }
+                            });
+                        }
+                        match deps.len() {
+                            0 => term,
+                            1 => Term::After {
+                                term: Box::new(term),
+                                after: deps.pop().expect("len 1"),
+                                place: Place::default(),
+                            },
+                            _ => Term::After {
+                                term: Box::new(term),
+                                after: Dep::All(deps),
+                                place: Place::default(),
+                            },
                         }
                     })
                     .collect();
@@ -440,10 +794,6 @@ impl Steps {
                 }
             };
 
-        let main_ordered = order::dag(&main_set, self.waits());
-        let always_ordered = order::dag(&always_set, self.waits());
-        let fail_cleanup_set: BTreeSet<&str> = always_set.union(&failure_set).copied().collect();
-        let fail_cleanup_ordered = order::dag(&fail_cleanup_set, self.waits());
         let always_can_fail = always_set
             .iter()
             .any(|name| !self.all()[*name].allows_failure());
@@ -452,15 +802,15 @@ impl Steps {
             .any(|name| !self.all()[*name].allows_failure());
 
         let phase_can_skip_directly = |ordered: &[Scheduled<'_>]| -> bool {
-            ordered.len() == 1
-                && active_guards.contains(ordered[0].step)
-                && self.all()[ordered[0].step].guard.is_some()
+            ordered.len() == 1 && is_skippable.contains(ordered[0].step)
         };
 
         let two_phase = !main_ordered.is_empty() && !fail_cleanup_ordered.is_empty();
         let check_def = if !two_phase {
             let (ordered, use_ff, can_fail) = if !main_ordered.is_empty() {
                 (&main_ordered, fail_fast, main_can_fail)
+            } else if prior_main_failed && !fail_cleanup_ordered.is_empty() {
+                (&fail_cleanup_ordered, false, fail_cleanup_can_fail)
             } else {
                 (&always_ordered, false, always_can_fail)
             };
@@ -520,8 +870,16 @@ impl Steps {
                 }
             };
 
+            // If a main step already failed during the guard phase, main's
+            // `@ok` arm ALSO routes directly to `finally-fail` so `on = "failure"`
+            // steps always run even if the remaining main steps pass!
             let mut states = Vec::new();
-            let main_ok_target = if always_ordered.is_empty() {
+            let main_ok_target = if prior_main_failed {
+                Target::State {
+                    name: "finally-fail".to_owned(),
+                    arguments: Vec::new(),
+                }
+            } else if always_ordered.is_empty() {
                 ok_end()
             } else {
                 Target::State {
@@ -529,11 +887,14 @@ impl Steps {
                     arguments: Vec::new(),
                 }
             };
+            let main_can_fail_here = main_set
+                .iter()
+                .any(|name| !self.all()[*name].allows_failure());
             let mut main_arms = vec![ok_or_skipped_arm(
                 phase_can_skip_directly(&main_ordered),
                 main_ok_target,
             )];
-            if main_can_fail {
+            if main_can_fail_here {
                 main_arms.push(outcome_arm(
                     Head::Fail,
                     Target::State {
@@ -551,7 +912,7 @@ impl Steps {
                 arms: main_arms,
                 place: Place::default(),
             });
-            if !always_ordered.is_empty() {
+            if !prior_main_failed && !always_ordered.is_empty() {
                 let always_term = phase_term(&always_ordered, false, always_can_fail);
                 let mut pass_arms = vec![ok_or_skipped_arm(
                     phase_can_skip_directly(&always_ordered),
@@ -591,21 +952,20 @@ impl Steps {
                 });
             }
 
+            let can_end_ok = !prior_main_failed;
             let can_end_fail = main_can_fail || always_can_fail;
             let ok_out = TypeExpression::Outcome {
                 head: Head::Ok,
                 fields: None,
             };
-            let ends = if can_end_fail {
-                TypeExpression::Union(vec![
-                    ok_out,
-                    TypeExpression::Outcome {
-                        head: Head::Fail,
-                        fields: Some(vec![TypeField::Literal(Literal::Word("failed".to_owned()))]),
-                    },
-                ])
-            } else {
-                ok_out
+            let fail_out = TypeExpression::Outcome {
+                head: Head::Fail,
+                fields: Some(vec![TypeField::Literal(Literal::Word("failed".to_owned()))]),
+            };
+            let ends = match (can_end_ok, can_end_fail) {
+                (true, true) => TypeExpression::Union(vec![ok_out, fail_out]),
+                (true, false) => ok_out,
+                (false, _) => fail_out,
             };
             MachineDefinition {
                 name: WHOLE.to_owned(),
@@ -681,13 +1041,15 @@ impl Steps {
         let dynamic_set: BTreeSet<&str> = needed
             .iter()
             .copied()
-            .filter(|name| self.all()[*name].each.is_some())
+            .filter(|name| self.all()[*name].foreach.is_some())
             .collect();
         let mut state_work = BTreeMap::new();
         let mut foreach_prefixes = Vec::new();
         if !two_phase {
             let ordered = if !main_ordered.is_empty() {
                 &main_ordered
+            } else if prior_main_failed && !fail_cleanup_ordered.is_empty() {
+                &fail_cleanup_ordered
             } else {
                 &always_ordered
             };
@@ -709,7 +1071,7 @@ impl Steps {
                 &mut state_work,
                 &mut foreach_prefixes,
             );
-            if !always_ordered.is_empty() {
+            if !prior_main_failed && !always_ordered.is_empty() {
                 index_phase_states(
                     &flat,
                     "finally-pass",
@@ -734,6 +1096,7 @@ impl Steps {
         }
 
         let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut hard_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for item in main_ordered
             .iter()
             .chain(&always_ordered)
@@ -742,8 +1105,12 @@ impl Steps {
             deps.entry(item.step.to_owned())
                 .or_default()
                 .extend(item.after.iter().map(|&dep| dep.to_owned()));
+            hard_deps
+                .entry(item.step.to_owned())
+                .or_default()
+                .extend(item.hard.iter().map(|&dep| dep.to_owned()));
         }
-        for list in deps.values_mut() {
+        for list in deps.values_mut().chain(hard_deps.values_mut()) {
             list.sort();
             list.dedup();
         }
@@ -778,6 +1145,8 @@ impl Steps {
             main_order,
             finally_order,
             deps,
+            hard_deps,
+            is_guard_phase: false,
         }))
     }
 }
@@ -789,21 +1158,340 @@ struct GuardSpec<'a> {
     skip: &'a SkipOn,
 }
 
+/// Picks `count` uppercase parameter names for synchronous skip-gate
+/// forwarding that avoid colliding with shell variables referenced in `run`.
+fn unique_gate_params(run: &[String], count: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(count);
+    let mut n = 0usize;
+    while out.len() < count {
+        let candidate = format!("GATE_{n}");
+        n += 1;
+        if !run.iter().any(|cmd| cmd.contains(&candidate)) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// Outcome union type `@ok(...) | skipped` carried by skip-gate parameters.
+fn gate_param_type() -> TypeExpression {
+    TypeExpression::Union(vec![
+        TypeExpression::Outcome {
+            head: Head::Ok,
+            fields: Some(vec![TypeField::Rest]),
+        },
+        TypeExpression::Outcome {
+            head: Head::Named("skipped".to_owned()),
+            fields: None,
+        },
+    ])
+}
+
+/// Builds synchronous `match GATE_i` states checking each pulling predecessor's
+/// outcome in order (`skipped -> ^skipped`, `@ok -> next_state`), ending at
+/// `after_gates`.
+fn build_gate_match_states(gates: &[String], after_gates: &str) -> Vec<StateDefinition> {
+    let mut states = Vec::with_capacity(gates.len());
+    for (idx, param) in gates.iter().enumerate() {
+        let next_state = if idx + 1 < gates.len() {
+            format!("gate-{}", idx + 1)
+        } else {
+            after_gates.to_owned()
+        };
+        states.push(StateDefinition {
+            name: format!("gate-{idx}"),
+            parameters: Vec::new(),
+            cap: None,
+            limit: None,
+            step: MachineStep::Match(Term::Value {
+                name: param.clone(),
+                field: None,
+                place: Place::default(),
+            }),
+            arms: vec![
+                Arm {
+                    early: false,
+                    patterns: vec![Pattern::Outcome {
+                        head: Head::Named("skipped".to_owned()),
+                        fields: None,
+                        bind: None,
+                    }],
+                    target: Target::End {
+                        levels: 1,
+                        ending: Some(Ending::Outcome {
+                            head: Head::Named("skipped".to_owned()),
+                            values: Vec::new(),
+                        }),
+                    },
+                    place: Place::default(),
+                },
+                Arm {
+                    early: false,
+                    patterns: vec![Pattern::Outcome {
+                        head: Head::Ok,
+                        fields: None,
+                        bind: None,
+                    }],
+                    target: Target::State {
+                        name: next_state,
+                        arguments: Vec::new(),
+                    },
+                    place: Place::default(),
+                },
+            ],
+            place: Place::default(),
+        });
+    }
+    states
+}
+
+/// Builds a standalone Phase 0 guard-evaluation machine whose single `guard`
+/// state ends with `@ok` (input changed), `skipped` (matched `skip_on`),
+/// `@ok(allowed-failure)`, or `@fail(...)`.
+///
+/// Returns `(definition, can_fail)`.
+fn build_guard_only_machine(
+    name: &str,
+    g: GuardSpec<'_>,
+    allow_failure: bool,
+) -> (MachineDefinition, bool) {
+    let ok_type = TypeExpression::Outcome {
+        head: Head::Ok,
+        fields: None,
+    };
+    let skipped_type = TypeExpression::Outcome {
+        head: Head::Named("skipped".to_owned()),
+        fields: None,
+    };
+    let allowed_type = TypeExpression::Outcome {
+        head: Head::Ok,
+        fields: Some(vec![TypeField::Literal(Literal::Word(
+            "allowed-failure".to_owned(),
+        ))]),
+    };
+    let timed_out_type = TypeExpression::Outcome {
+        head: Head::Fail,
+        fields: Some(vec![TypeField::Literal(Literal::Word(
+            "timed-out".to_owned(),
+        ))]),
+    };
+    let fail_type = TypeExpression::Outcome {
+        head: Head::Fail,
+        fields: Some(vec![
+            TypeField::Type(TypeExpression::Number),
+            TypeField::Type(TypeExpression::Text),
+            TypeField::Type(TypeExpression::Text),
+        ]),
+    };
+    let allowed_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Ok,
+            values: vec![call("allowed-failure")],
+        }),
+    };
+    let timed_out_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Fail,
+            values: vec![call("timed-out")],
+        }),
+    };
+    let skipped_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Named("skipped".to_owned()),
+            values: Vec::new(),
+        }),
+    };
+    let ok_end = || Target::End {
+        levels: 1,
+        ending: Some(Ending::Outcome {
+            head: Head::Ok,
+            values: Vec::new(),
+        }),
+    };
+
+    let mut emits_allowed = false;
+    let mut emits_timed_out = false;
+    let mut emits_fail_triple = false;
+    let mut guard_arms = Vec::new();
+    if g.timeout.is_some() {
+        let target = if allow_failure {
+            emits_allowed = true;
+            allowed_end()
+        } else {
+            emits_timed_out = true;
+            timed_out_end()
+        };
+        guard_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Timeout,
+                fields: None,
+                bind: None,
+            }],
+            target,
+            place: Place::default(),
+        });
+    }
+    if !g.skip.outputs.is_empty() {
+        let patterns = g
+            .skip
+            .outputs
+            .iter()
+            .map(|text| Pattern::Outcome {
+                head: Head::Ok,
+                fields: Some(vec![
+                    PatternField::Literal(Literal::Text(text.clone())),
+                    PatternField::Any,
+                ]),
+                bind: None,
+            })
+            .collect();
+        guard_arms.push(Arm {
+            early: false,
+            patterns,
+            target: skipped_end(),
+            place: Place::default(),
+        });
+    }
+    guard_arms.push(Arm {
+        early: false,
+        patterns: vec![Pattern::Outcome {
+            head: Head::Ok,
+            fields: None,
+            bind: None,
+        }],
+        target: ok_end(),
+        place: Place::default(),
+    });
+    if g.skip.exit_any_nonzero {
+        guard_arms.push(Arm {
+            early: false,
+            patterns: vec![Pattern::Outcome {
+                head: Head::Fail,
+                fields: None,
+                bind: None,
+            }],
+            target: skipped_end(),
+            place: Place::default(),
+        });
+    } else {
+        if !g.skip.exit_codes.is_empty() {
+            let patterns = g
+                .skip
+                .exit_codes
+                .iter()
+                .map(|&code| Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: Some(vec![
+                        PatternField::Literal(Literal::Number(code)),
+                        PatternField::Any,
+                        PatternField::Any,
+                    ]),
+                    bind: None,
+                })
+                .collect();
+            guard_arms.push(Arm {
+                early: false,
+                patterns,
+                target: skipped_end(),
+                place: Place::default(),
+            });
+        }
+        if allow_failure {
+            emits_allowed = true;
+            guard_arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: None,
+                    bind: None,
+                }],
+                target: allowed_end(),
+                place: Place::default(),
+            });
+        } else {
+            emits_fail_triple = true;
+            guard_arms.push(Arm {
+                early: false,
+                patterns: vec![Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: None,
+                    bind: Some("F".to_owned()),
+                }],
+                target: Target::End {
+                    levels: 1,
+                    ending: Some(Ending::Value("F".to_owned())),
+                },
+                place: Place::default(),
+            });
+        }
+    }
+
+    let mut end_types = vec![ok_type, skipped_type];
+    if emits_allowed {
+        end_types.push(allowed_type);
+    }
+    if emits_timed_out {
+        end_types.push(timed_out_type);
+    }
+    if emits_fail_triple {
+        end_types.push(fail_type);
+    }
+    let can_fail = emits_timed_out || emits_fail_triple;
+    (
+        MachineDefinition {
+            name: name.to_owned(),
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            ends: Some(TypeExpression::Union(end_types)),
+            body: Body::States(States {
+                shared: Vec::new(),
+                states: vec![StateDefinition {
+                    name: "guard".to_owned(),
+                    parameters: Vec::new(),
+                    cap: None,
+                    limit: g.timeout.map(Limit::Duration),
+                    step: g.step,
+                    arms: guard_arms,
+                    place: Place::default(),
+                }],
+                inner: Vec::new(),
+            }),
+            place: Place::default(),
+        },
+        can_fail,
+    )
+}
+
 /// Builds the machine definition for one concrete step.
 fn step_machine(
     name: &str,
     step: &Step,
     timeout: Option<Duration>,
     guard: Option<GuardSpec<'_>>,
+    gates: &[String],
 ) -> MachineDefinition {
+    let mut parameters = Vec::with_capacity(gates.len());
+    for param in gates {
+        parameters.push(Parameter::Value {
+            name: param.clone(),
+            ty: Some(gate_param_type()),
+            default: None,
+            place: Place::default(),
+        });
+    }
     build_step_machine(
         name,
-        Vec::new(),
+        parameters,
         work(step),
         timeout,
         step.retries.unwrap_or(0),
         step.allows_failure(),
         guard,
+        gates,
     )
 }
 
@@ -835,12 +1523,15 @@ fn template_machine(name: &str, spec: &TemplateSpec, shared: &SharedTemplate) ->
         spec.retries,
         spec.allow_failure,
         None,
+        &[],
     )
 }
 
 /// Shared builder for a step machine: a one-step machine when it has no
-/// timeout, retries, `allow_failure`, or active `guard`; otherwise a state
-/// machine carrying the optional `guard` state followed by `run`.
+/// timeout, retries, `allow_failure`, active `guard`, or skip `gates`;
+/// otherwise a state machine carrying optional `gate-*` match states,
+/// optional `guard` state, and `run`.
+#[allow(clippy::too_many_arguments)]
 fn build_step_machine(
     name: &str,
     parameters: Vec<Parameter>,
@@ -849,8 +1540,9 @@ fn build_step_machine(
     retries: u32,
     allow_failure: bool,
     guard: Option<GuardSpec<'_>>,
+    gates: &[String],
 ) -> MachineDefinition {
-    if !allow_failure && timeout.is_none() && retries == 0 && guard.is_none() {
+    if !allow_failure && timeout.is_none() && retries == 0 && guard.is_none() && gates.is_empty() {
         return MachineDefinition {
             name: name.to_owned(),
             type_parameters: Vec::new(),
@@ -1049,6 +1741,10 @@ fn build_step_machine(
     let mut guard_emits_timed_out = false;
     let mut guard_emits_fail_triple = false;
     let has_guard = guard.is_some();
+    if !gates.is_empty() {
+        let after_gates = if has_guard { "guard" } else { "run" };
+        states.extend(build_gate_match_states(gates, after_gates));
+    }
     if let Some(g) = guard {
         let (guard_state, timed_out_flag, fail_triple_flag) =
             build_guard_state(g, allow_failure, "run");
@@ -1068,7 +1764,7 @@ fn build_step_machine(
     });
 
     let mut end_types = vec![ok_type];
-    if has_guard {
+    if has_guard || !gates.is_empty() {
         end_types.push(skipped_type);
     }
     if allow_failure {
@@ -1262,25 +1958,25 @@ fn build_guard_state(
     )
 }
 
-/// Generated `machine` definitions for one dynamic `each` step.
-struct BuiltEach {
+/// Generated `machine` definitions for one dynamic `foreach` step.
+struct BuiltForeach {
     item_type: Option<TypeDefinition>,
     worker: MachineDefinition,
     outer: MachineDefinition,
 }
 
-/// Picks an uppercase parameter name for a dynamic `each` item that avoids
+/// Picks an uppercase parameter name for a dynamic `foreach` item that avoids
 /// colliding with shell variables referenced in `run`.
-fn unique_each_item_param(run: &[String]) -> String {
+fn unique_foreach_item_param(run: &[String]) -> String {
     let conflicts = |candidate: &str| run.iter().any(|cmd| cmd.contains(candidate));
     if !conflicts("ITEM") {
         return "ITEM".to_owned();
     }
-    if !conflicts("EACH_ITEM") {
-        return "EACH_ITEM".to_owned();
+    if !conflicts("FOREACH_ITEM") {
+        return "FOREACH_ITEM".to_owned();
     }
     for n in 2usize.. {
-        let candidate = format!("EACH_ITEM_{n}");
+        let candidate = format!("FOREACH_ITEM_{n}");
         if !conflicts(&candidate) {
             return candidate;
         }
@@ -1288,27 +1984,29 @@ fn unique_each_item_param(run: &[String]) -> String {
     unreachable!()
 }
 
-/// Compiles a dynamic `each` step into an optional nominal record `type`, a
+/// Compiles a dynamic `foreach` step into an optional nominal record `type`, a
 /// per-item worker machine carrying `timeout`/`retries`/`allow_failure`, and
-/// an outer `[guard ->] discover -> fan(ITEMS)` machine using `for E in ITEMS`.
+/// an outer `[gate-* ->] [guard ->] discover -> fan(ITEMS)` machine using
+/// `for E in ITEMS`.
 #[allow(clippy::too_many_arguments)]
-fn build_each_step_machine(
+fn build_foreach_step_machine(
     name: &str,
     step: &Step,
-    each: &Each,
+    foreach: &Foreach,
     timeout: Option<Duration>,
-    each_timeout: Option<Duration>,
+    foreach_timeout: Option<Duration>,
     guard: Option<GuardSpec<'_>>,
+    gates: &[String],
     fail_fast: bool,
     used_types: &mut BTreeSet<String>,
     reserved_names: &mut BTreeSet<String>,
-) -> BuiltEach {
+) -> BuiltForeach {
     let worker_name = unique_machine_name(&format!("{name}-item"), reserved_names);
-    let item_param = unique_each_item_param(&step.run);
+    let item_param = unique_foreach_item_param(&step.run);
     let mut targets = BTreeMap::new();
-    let (item_type, elem_type, worker_param) = match each.format {
-        EachFormat::JsonList => {
-            targets.insert(each.item_name().to_owned(), item_param.clone());
+    let (item_type, elem_type, worker_param) = match foreach.format {
+        ForeachFormat::JsonList => {
+            targets.insert(foreach.item_name().to_owned(), item_param.clone());
             (
                 None,
                 TypeExpression::Text,
@@ -1320,9 +2018,9 @@ fn build_each_step_machine(
                 },
             )
         }
-        EachFormat::JsonRecords => {
+        ForeachFormat::JsonRecords => {
             let type_name = unique_pascal_type_name(name, "Item", used_types);
-            let fields = each
+            let fields = foreach
                 .fields
                 .iter()
                 .map(|(field, &ty)| {
@@ -1363,6 +2061,7 @@ fn build_each_step_machine(
         step.retries.unwrap_or(0),
         step.allows_failure(),
         None,
+        &[],
     );
 
     let list_type = TypeExpression::List(vec![elem_type]);
@@ -1383,15 +2082,19 @@ fn build_each_step_machine(
 
     let mut states = Vec::new();
     let has_guard = guard.is_some();
+    if !gates.is_empty() {
+        let after_gates = if has_guard { "guard" } else { "discover" };
+        states.extend(build_gate_match_states(gates, after_gates));
+    }
     if let Some(g) = guard {
         let (guard_state, _, _) = build_guard_state(g, step.allows_failure(), "discover");
         states.push(guard_state);
     }
 
     // `discover` state: runs discovery command, parses JSON into `[ElemType]`,
-    // or ends cleanly with `bad-each-format` / failure.
+    // or ends cleanly with `bad-foreach-format` / failure.
     let mut discover_arms = Vec::new();
-    if each_timeout.is_some() {
+    if foreach_timeout.is_some() {
         discover_arms.push(Arm {
             early: false,
             patterns: vec![Pattern::Outcome {
@@ -1470,7 +2173,7 @@ fn build_each_step_machine(
                 ending: Some(Ending::Outcome {
                     head: Head::Fail,
                     values: vec![
-                        call("bad-each-format"),
+                        call("bad-foreach-format"),
                         Term::Value {
                             name: "OUT".to_owned(),
                             field: None,
@@ -1499,8 +2202,8 @@ fn build_each_step_machine(
         name: "discover".to_owned(),
         parameters: Vec::new(),
         cap: None,
-        limit: each_timeout.map(Limit::Duration),
-        step: work_commands(&each.run, &each.exec),
+        limit: foreach_timeout.map(Limit::Duration),
+        step: work_commands(&foreach.run, &foreach.exec),
         arms: discover_arms,
         place: Place::default(),
     });
@@ -1581,7 +2284,7 @@ fn build_each_step_machine(
         head: Head::Ok,
         fields: None,
     }];
-    if has_guard {
+    if has_guard || !gates.is_empty() {
         end_types.push(TypeExpression::Outcome {
             head: Head::Named("skipped".to_owned()),
             fields: None,
@@ -1600,10 +2303,19 @@ fn build_each_step_machine(
             fields: Some(vec![TypeField::Rest]),
         });
     }
+    let outer_params = gates
+        .iter()
+        .map(|param| Parameter::Value {
+            name: param.clone(),
+            ty: Some(gate_param_type()),
+            default: None,
+            place: Place::default(),
+        })
+        .collect();
     let outer = MachineDefinition {
         name: name.to_owned(),
         type_parameters: Vec::new(),
-        parameters: Vec::new(),
+        parameters: outer_params,
         ends: Some(TypeExpression::Union(end_types)),
         body: Body::States(States {
             shared: Vec::new(),
@@ -1613,7 +2325,7 @@ fn build_each_step_machine(
         place: Place::default(),
     };
 
-    BuiltEach {
+    BuiltForeach {
         item_type,
         worker,
         outer,
@@ -2870,7 +3582,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use crate::steps::{
-            Description, Each, EachFormat, FieldType, FinallyOn, FinallyStep, Guard,
+            Description, FieldType, FinallyOn, FinallyStep, Foreach, ForeachFormat, Guard,
         };
         use crate::{End, RunOptions, StepStatus, Told};
 
@@ -2889,10 +3601,10 @@ mod tests {
         let list_step = Step {
             run: vec!["printf 'pkg:%s' '{{pkg}}'".to_owned()],
             files: Some(vec!["**".to_owned()]),
-            each: Some(Each {
+            foreach: Some(Foreach {
                 run: vec!["printf '[\"alpha\",\"beta\",\"gamma\"]'".to_owned()],
                 exec: Vec::new(),
-                format: EachFormat::JsonList,
+                format: ForeachFormat::JsonList,
                 item: Some("pkg".to_owned()),
                 fields: BTreeMap::new(),
                 timeout: None,
@@ -2902,13 +3614,13 @@ mod tests {
         let records_step = Step {
             run: vec!["ITEM=keep; printf '%s|%s|%s' \"$ITEM\" '{{path}}' '{{workers}}'".to_owned()],
             files: Some(vec!["**".to_owned()]),
-            each: Some(Each {
+            foreach: Some(Foreach {
                 run: vec![
                     "printf '[{\"path\":\"a\",\"workers\":4},{\"path\":\"b\",\"workers\":2}]'"
                         .to_owned(),
                 ],
                 exec: Vec::new(),
-                format: EachFormat::JsonRecords,
+                format: ForeachFormat::JsonRecords,
                 item: None,
                 fields: BTreeMap::from([
                     ("path".to_owned(), FieldType::Text),
@@ -2921,10 +3633,10 @@ mod tests {
         let empty_step = Step {
             exec: vec!["printf".to_owned(), "%s".to_owned(), "{{item}}".to_owned()],
             files: Some(vec!["**".to_owned()]),
-            each: Some(Each {
+            foreach: Some(Foreach {
                 run: vec!["printf '[]'".to_owned()],
                 exec: Vec::new(),
-                format: EachFormat::JsonList,
+                format: ForeachFormat::JsonList,
                 item: None,
                 fields: BTreeMap::new(),
                 timeout: None,
@@ -2938,10 +3650,10 @@ mod tests {
                 run: vec!["exit 1".to_owned()],
                 ..Guard::default()
             }),
-            each: Some(Each {
+            foreach: Some(Foreach {
                 run: vec!["echo 'should-not-discover'; exit 9".to_owned()],
                 exec: Vec::new(),
-                format: EachFormat::JsonList,
+                format: ForeachFormat::JsonList,
                 item: None,
                 fields: BTreeMap::new(),
                 timeout: None,
@@ -2956,10 +3668,10 @@ mod tests {
             )],
             files: Some(vec!["**".to_owned()]),
             retries: Some(1),
-            each: Some(Each {
+            foreach: Some(Foreach {
                 run: vec!["printf '[\"solid\",\"flaky\"]'".to_owned()],
                 exec: Vec::new(),
-                format: EachFormat::JsonList,
+                format: ForeachFormat::JsonList,
                 item: None,
                 fields: BTreeMap::new(),
                 timeout: None,
@@ -2981,10 +3693,10 @@ mod tests {
                     on: FinallyOn::Always,
                     run: vec!["echo clean:{{item}}".to_owned()],
                     files: Some(vec!["**".to_owned()]),
-                    each: Some(Each {
+                    foreach: Some(Foreach {
                         run: vec!["printf '[\"one\"]'".to_owned()],
                         exec: Vec::new(),
-                        format: EachFormat::JsonList,
+                        format: ForeachFormat::JsonList,
                         item: None,
                         fields: BTreeMap::new(),
                         timeout: None,
@@ -3053,10 +3765,10 @@ mod tests {
                 Step {
                     run: vec!["echo '{{item}}'".to_owned()],
                     files: Some(vec!["**".to_owned()]),
-                    each: Some(Each {
+                    foreach: Some(Foreach {
                         run: vec!["printf 'not json'".to_owned()],
                         exec: Vec::new(),
-                        format: EachFormat::JsonList,
+                        format: ForeachFormat::JsonList,
                         item: None,
                         fields: BTreeMap::new(),
                         timeout: None,
@@ -3078,10 +3790,10 @@ mod tests {
                 Step {
                     run: vec!["echo '{{path}}:{{workers}}'".to_owned()],
                     files: Some(vec!["**".to_owned()]),
-                    each: Some(Each {
+                    foreach: Some(Foreach {
                         run: vec!["printf '[{\"path\":\"a\",\"workers\":\"four\"}]'".to_owned()],
                         exec: Vec::new(),
-                        format: EachFormat::JsonRecords,
+                        format: ForeachFormat::JsonRecords,
                         item: None,
                         fields: BTreeMap::from([
                             ("path".to_owned(), FieldType::Text),
@@ -3097,10 +3809,10 @@ mod tests {
                 Step {
                     run: vec!["echo '{{path}}'".to_owned()],
                     files: Some(vec!["**".to_owned()]),
-                    each: Some(Each {
+                    foreach: Some(Foreach {
                         run: vec!["printf '[{\"path\":\"a\"}]'".to_owned()],
                         exec: Vec::new(),
-                        format: EachFormat::JsonRecords,
+                        format: ForeachFormat::JsonRecords,
                         item: None,
                         fields: BTreeMap::from([
                             ("path".to_owned(), FieldType::Text),
@@ -3117,10 +3829,10 @@ mod tests {
                     run: vec!["echo '{{item}}'".to_owned()],
                     files: Some(vec!["**".to_owned()]),
                     allow_failure: Some(true),
-                    each: Some(Each {
+                    foreach: Some(Foreach {
                         run: vec!["printf '[1, 2]'".to_owned()],
                         exec: Vec::new(),
-                        format: EachFormat::JsonList,
+                        format: ForeachFormat::JsonList,
                         item: None,
                         fields: BTreeMap::new(),
                         timeout: None,
@@ -3175,10 +3887,10 @@ mod tests {
             Step {
                 run: vec!["if [ '{{item}}' = 'fail' ]; then exit 3; else sleep 5; fi".to_owned()],
                 files: Some(vec!["**".to_owned()]),
-                each: Some(Each {
+                foreach: Some(Foreach {
                     run: vec!["printf '[\"fail\",\"slow\"]'".to_owned()],
                     exec: Vec::new(),
-                    format: EachFormat::JsonList,
+                    format: ForeachFormat::JsonList,
                     item: None,
                     fields: BTreeMap::new(),
                     timeout: None,

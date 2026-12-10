@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::plan::{Plan, Selection};
 use crate::schema::{SCHEMA_VERSION, default_schema_version};
 use crate::steps::{Description, Steps};
 
@@ -51,7 +52,8 @@ impl CheckReport {
     }
 }
 
-/// Validates `description` and compiles its full `machine` graph for both
+/// Validates `description` and compiles its full `machine` graphs (main,
+/// `finally`, and any conditional `guard.files` phase) for both
 /// `fail_fast = false` and `fail_fast = true` without inspecting git or
 /// executing any command.
 pub fn check_description(description: Description) -> CheckReport {
@@ -60,9 +62,29 @@ pub fn check_description(description: Description) -> CheckReport {
         Err(diagnostics) => return CheckReport::invalid(diagnostics),
     };
     let all: Vec<&str> = steps.all().keys().map(String::as_str).collect();
+    let cond_guards: Vec<String> = steps
+        .all()
+        .iter()
+        .filter(|(_, step)| step.guard.as_ref().is_some_and(|g| !g.files.is_empty()))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let empty_plan: Plan = steps
+        .plan(
+            Selection::Everything {
+                reason: "check".to_owned(),
+            },
+            std::iter::empty(),
+        )
+        .expect("empty `only` is always valid");
     let mut diagnostics = Vec::new();
     for fail_fast in [false, true] {
         if let Err(mut wrong) = steps.machine_with(all.iter().copied(), fail_fast) {
+            diagnostics.append(&mut wrong);
+        }
+        if !cond_guards.is_empty()
+            && let Err(mut wrong) =
+                steps.compile_guard_machine(&cond_guards, &empty_plan, fail_fast)
+        {
             diagnostics.append(&mut wrong);
         }
     }
@@ -102,6 +124,7 @@ mod tests {
                 "test".to_owned(),
                 Step {
                     use_templates: vec!["pkg".to_owned()],
+                    with: BTreeMap::from([("name".to_owned(), "{{name}}".to_owned())]),
                     matrix: Matrix {
                         axes: BTreeMap::from([(
                             "name".to_owned(),
