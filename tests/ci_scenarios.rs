@@ -2032,3 +2032,136 @@ step bridge [] <(a) (b)>:
     assert_eq!(rep.steps["a"].status, cimple::StepStatus::NotNeeded);
     assert_eq!(rep.steps["bridge"].status, cimple::StepStatus::NotNeeded);
 }
+
+// ============================================================================
+// Scenario 15: Repository-root `ci.cimple` self-dogfooding validation
+// ============================================================================
+
+#[test]
+fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ci_file = manifest_dir.join("ci.cimple");
+    let raw = fs::read_to_string(&ci_file).expect("read repo-root ci.cimple");
+
+    // 1. Offline check (`cimple check --json`), canonical formatting (`cimple fmt --check`),
+    //    `cimple show`, `cimple plan --everything`, and `cimple machine --everything`.
+    let out = cimple(manifest_dir, &["check", "--json", "-c", "ci.cimple"]);
+    assert!(
+        out.status.success(),
+        "ci.cimple check failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let check_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("check JSON");
+    assert_eq!(check_json["valid"], serde_json::Value::Bool(true));
+
+    let out = cimple(manifest_dir, &["fmt", "--check", "ci.cimple"]);
+    assert!(
+        out.status.success(),
+        "ci.cimple is not canonically formatted: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = cimple(manifest_dir, &["show", "-c", "ci.cimple"]);
+    assert!(
+        out.status.success(),
+        "cimple show failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resolved: cimple::Resolved =
+        serde_json::from_slice(&out.stdout).expect("parse resolved JSON");
+    let expected_steps: BTreeSet<&str> = [
+        "clippy-default",
+        "clippy-no-default",
+        "docs",
+        "examples",
+        "fmt-cimple",
+        "fmt-rust",
+        "test-doc-default",
+        "test-doc-no-default",
+        "test-repositories",
+        "test-scenarios",
+        "test-unit-default",
+        "test-unit-no-default",
+    ]
+    .into_iter()
+    .collect();
+    let actual_steps: BTreeSet<&str> = resolved.steps.keys().map(String::as_str).collect();
+    assert_eq!(actual_steps, expected_steps);
+
+    let plan = run_plan(manifest_dir, &["-c", "ci.cimple", "--everything"]);
+    assert_eq!(plan.order.len(), expected_steps.len());
+    assert_eq!(plan.waves.len(), 4);
+    assert_eq!(plan.waves[0], vec!["fmt-cimple", "fmt-rust"]);
+    assert_eq!(plan.waves[1], vec!["clippy-default", "clippy-no-default"]);
+    assert_eq!(plan.waves[3], vec!["examples"]);
+
+    let out = cimple(
+        manifest_dir,
+        &["machine", "-c", "ci.cimple", "--everything"],
+    );
+    assert!(
+        out.status.success(),
+        "cimple machine failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let machine_text = String::from_utf8_lossy(&out.stdout);
+    assert!(machine_text.contains("check = all("));
+
+    // 2. Semantic selection invariants for representative repository changes.
+    let desc = cimple::parse_dsl(&raw).expect("parse ci.cimple");
+    let steps = cimple::Steps::from_description(desc).expect("validate ci.cimple");
+    let needed_for = |changed: &[&str]| -> BTreeSet<String> {
+        let owned: Vec<String> = changed.iter().map(|s| (*s).to_owned()).collect();
+        steps
+            .needed(&owned)
+            .into_keys()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    assert!(needed_for(&["SPEC.md"]).is_empty());
+    assert_eq!(
+        needed_for(&["README.md"]),
+        [
+            "docs",
+            "test-doc-default",
+            "test-doc-no-default",
+            "test-repositories",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    );
+    assert_eq!(
+        needed_for(&["GUIDE.md"]),
+        ["test-repositories"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    assert_eq!(
+        needed_for(&["examples/platform/repository/ci.cimple"]),
+        ["examples", "fmt-cimple", "test-repositories"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    assert_eq!(
+        needed_for(&["tests/ci_scenarios.rs"]),
+        [
+            "clippy-default",
+            "clippy-no-default",
+            "fmt-rust",
+            "test-scenarios",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    );
+    let mut all_except_fmt_cimple: BTreeSet<String> =
+        expected_steps.into_iter().map(String::from).collect();
+    all_except_fmt_cimple.remove("fmt-cimple");
+    assert_eq!(needed_for(&["src/lib.rs"]), all_except_fmt_cimple);
+}
