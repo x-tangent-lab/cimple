@@ -155,15 +155,30 @@ fn git_says_what_changed_since_the_work_left_a_commit() {
         "removed.txt",
         "waiting.txt",
     ];
-    let changed = Some(changed.map(str::to_owned).to_vec());
-    assert_eq!(cimple::changed(&folder, "main"), Ok(changed));
+    let expected = changed.map(str::to_owned).to_vec();
+    let found = cimple::diff(&folder, "main").expect("diff succeeds");
+    assert_eq!(found.files, expected);
+    assert_eq!(found.merge_base.len(), 40);
+    assert_eq!(cimple::changed(&folder, "main"), Ok(expected));
     assert_eq!(cimple::root(&folder.join("inside")), Ok(folder.clone()));
 
-    assert_eq!(cimple::changed(&folder, "nowhere"), Ok(None));
-    assert_eq!(cimple::changed(&folder, "--all"), Ok(None));
+    assert!(
+        cimple::changed(&folder, "nowhere")
+            .unwrap_err()
+            .contains("merge-base")
+    );
+    assert!(
+        cimple::changed(&folder, "--all")
+            .unwrap_err()
+            .contains("cannot start with `-`")
+    );
     git(&folder, &["checkout", "--quiet", "--orphan", "apart"]);
     commit(&folder);
-    assert_eq!(cimple::changed(&folder, "main"), Ok(None));
+    assert!(
+        cimple::changed(&folder, "main")
+            .unwrap_err()
+            .contains("merge-base")
+    );
 }
 
 /// Replaces an elapsed duration suffix like ` (12ms)` or ` (1.2s)` with
@@ -698,7 +713,7 @@ fn cli_supports_matrix_steps() {
                  [step.summary]\n\
                  run = \"echo all-done\"\n\
                  files = [\"release/**\"]\n\
-                 needs = \"test\"\n",
+                 pulls = \"test\"\n",
             ),
         ],
     );
@@ -1712,10 +1727,52 @@ fn cli_supports_runtime_guards() {
     assert_eq!(planned.status.code(), Some(0));
     let plan: cimple::Plan = serde_json::from_slice(&planned.stdout).expect("valid plan JSON");
     assert!(plan.steps["build-mod"].needed);
-    assert!(plan.steps["build-mod"].guarded);
+    assert!(plan.steps["build-mod"].guard_pending);
+    assert!(plan.steps["build-mod"].conditional);
+    assert!(!plan.steps["build-mod"].guarded);
     assert_eq!(plan.steps["build-mod"].guard_files, ["deps.lock"]);
-    assert!(!plan.steps["pack-mod"].needed);
+    assert_eq!(plan.pending_guards, ["build-mod", "guard-only"]);
+    assert!(plan.steps["pack-mod"].needed);
+    assert!(plan.steps["pack-mod"].conditional);
+    assert_eq!(plan.steps["pack-mod"].invalidated_by, ["build-mod"]);
     assert!(plan.steps["always-guarded"].guarded);
+    assert!(!plan.steps["always-guarded"].guard_pending);
+
+    // `cimple machine --phase guard` prints the Phase 0 guard-resolution machine,
+    // while `--phase main` prints the optimistic main-phase machine.
+    let guard_m = cimple(
+        &folder,
+        &[
+            "machine",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--phase",
+            "guard",
+        ],
+    );
+    assert_eq!(guard_m.status.code(), Some(0));
+    let guard_text = String::from_utf8_lossy(&guard_m.stdout);
+    assert!(guard_text.contains("build-mod ->"), "{guard_text}");
+    assert!(guard_text.contains("guard-only ->"), "{guard_text}");
+    assert!(!guard_text.contains("always-guarded"), "{guard_text}");
+
+    let main_m = cimple(
+        &folder,
+        &[
+            "machine",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--phase",
+            "main",
+        ],
+    );
+    assert_eq!(main_m.status.code(), Some(0));
+    let main_text = String::from_utf8_lossy(&main_m.stdout);
+    assert!(main_text.contains("always-guarded ->"), "{main_text}");
 
     let results_path = folder.join("report.json");
     let ran = cimple(
@@ -1771,6 +1828,79 @@ fn cli_supports_runtime_guards() {
     assert_eq!(ran_direct.status.code(), Some(0));
     let out = String::from_utf8_lossy(&ran_direct.stdout);
     assert!(out.contains("built-mod"), "{out}");
+
+    // 3. Conditional guard receives `CIMPLE_BASE`, `CIMPLE_MERGE_BASE`, and
+    //    `CIMPLE_MATCHED_FILES` so real `git diff` inspection works, while
+    //    unconditional guards distinguish pulling (`needs`/`pulls`) from
+    //    non-pulling (`follows`/`after`) dependents.
+    let mixed = repository("guard-env-and-mixed");
+    write(
+        &mixed,
+        &[
+            (
+                "cimple.toml",
+                "[step.lock-check]\n\
+                 run = \"echo ran-lock-check\"\n\
+                 files = [\"src/**\"]\n\
+                 [step.lock-check.guard]\n\
+                 files = [\"deps.lock\"]\n\
+                 run = \"git diff --name-only \\\"$CIMPLE_MERGE_BASE\\\" -- deps.lock | grep -q deps.lock && printf 'base=%s files=%s\\n' \\\"$CIMPLE_BASE\\\" \\\"$CIMPLE_MATCHED_FILES\\\" && grep -q trigger deps.lock\"\n\
+                 skip_on = [\"exit:1\"]\n\
+                 \n\
+                 [step.gate]\n\
+                 run = \"echo ran-gate\"\n\
+                 files = [\"gate/**\"]\n\
+                 [step.gate.guard]\n\
+                 run = \"exit 1\"\n\
+                 \n\
+                 [step.soft-follow]\n\
+                 run = \"echo ran-soft-follow\"\n\
+                 follows = \"gate\"\n\
+                 \n\
+                 [step.hard-need]\n\
+                 run = \"echo ran-hard-need\"\n\
+                 needs = \"gate\"\n",
+            ),
+            ("deps.lock", "v1\n"),
+            ("gate/a.txt", "v1\n"),
+        ],
+    );
+    commit(&mixed);
+    write(
+        &mixed,
+        &[("deps.lock", "trigger\n"), ("gate/a.txt", "v2\n")],
+    );
+    let mixed_results = mixed.join("mixed-report.json");
+    let ran_mixed = cimple(
+        &mixed,
+        &[
+            "run",
+            "-c",
+            "cimple.toml",
+            "--base",
+            "main",
+            "--results",
+            mixed_results.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        ran_mixed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ran_mixed.stderr)
+    );
+    let out = String::from_utf8_lossy(&ran_mixed.stdout);
+    assert!(out.contains("ran-lock-check"), "{out}");
+    assert!(out.contains("ran-soft-follow"), "{out}");
+    assert!(!out.contains("ran-hard-need"), "{out}");
+    let rep: cimple::Report =
+        serde_json::from_str(&fs::read_to_string(&mixed_results).expect("report"))
+            .expect("valid report");
+    assert!(rep.passed);
+    assert_eq!(rep.steps["lock-check"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["gate"].status, cimple::StepStatus::Skipped);
+    assert_eq!(rep.steps["soft-follow"].status, cimple::StepStatus::Passed);
+    assert_eq!(rep.steps["hard-need"].status, cimple::StepStatus::Skipped);
 }
 
 /// CLI end-to-end test for `[step.<name>.each]` with both `format = "json-list"`
@@ -1787,17 +1917,17 @@ fn cli_supports_dynamic_each() {
                 "[step.shards]\n\
                  run = \"echo shard={{path}}:n={{workers}}\"\n\
                  files = [\"src/**\"]\n\
-                 [step.shards.each]\n\
+                 [step.shards.foreach]\n\
                  run = \"cat shards.json\"\n\
                  format = \"json-records\"\n\
-                 [step.shards.each.fields]\n\
+                 [step.shards.foreach.fields]\n\
                  path = \"text\"\n\
                  workers = \"number\"\n\
                  \n\
                  [step.pkgs]\n\
                  run = \"echo pkg={{pkg}}\"\n\
                  files = [\"src/**\"]\n\
-                 [step.pkgs.each]\n\
+                 [step.pkgs.foreach]\n\
                  run = \"printf '[\\\"one\\\",\\\"two\\\"]'\"\n\
                  format = \"json-list\"\n\
                  item = \"pkg\"\n",
@@ -1921,6 +2051,7 @@ fn cli_supports_step_templates() {
                  \n\
                  [step.check-matrix]\n\
                  use = \"pkg-check\"\n\
+                 with = { pkg = \"{{pkg}}\" }\n\
                  [step.check-matrix.matrix.axes]\n\
                  pkg = [\"auth\", \"web\"]\n",
             ),
@@ -2027,6 +2158,7 @@ fn cli_supports_check_show_and_schema_offline() {
                  \n\
                  [step.pkg]\n\
                  use = \"pkg-test\"\n\
+                 with = { name = \"{{name}}\" }\n\
                  needs = \"lint\"\n\
                  [step.pkg.matrix.axes]\n\
                  name = [\"core\", \"web\"]\n\
@@ -2296,13 +2428,14 @@ fn the_examples_end_as_they_say() {
                     Some((step.to_owned(), end.trim().to_owned()))
                 });
             let ends: BTreeMap<String, String> = ends.collect();
-            let refusal = expected
-                .refusal
-                .map_or_else(String::new, |refusal| format!("cimple: {refusal}\n"));
-            if status != Some(expected.status) || ends != expected.ends || errors != refusal {
+            let refusal_ok = match expected.refusal.as_deref() {
+                None => errors.is_empty(),
+                Some(refusal) => errors.starts_with(&format!("cimple: {refusal}")),
+            };
+            if status != Some(expected.status) || ends != expected.ends || !refusal_ok {
                 wrong.push(format!(
-                    "{example}: {change} must end with {}, {:?} and {refusal:?}",
-                    expected.status, expected.ends
+                    "{example}: {change} must end with {}, {:?} and {:?}",
+                    expected.status, expected.ends, expected.refusal
                 ));
             }
         }

@@ -1,0 +1,9 @@
+about = "Packaging spec changed. `package` pulls `suite-heavy` unconditionally via `pulls` (bypassing its lockfile guard), while `build`, `shards`, and `suite-fast` stay not needed."
+status = 0
+
+[ends]
+build = "not needed"
+package = "passed"
+shards = "not needed"
+suite-fast = "not needed"
+suite-heavy = "passed"
