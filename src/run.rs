@@ -1094,7 +1094,7 @@ impl Made {
                         errors: errors.to_owned(),
                     }
                 } else if ok {
-                    GuardOutcome::Run { duration }
+                    GuardOutcome::Run
                 } else if meta.allow_failure {
                     let mut locked = held();
                     (locked.1)(Told::Ended {
@@ -1145,9 +1145,7 @@ impl Made {
 
 /// Outcome of one Phase 0 conditional `guard [files]` evaluation.
 enum GuardOutcome {
-    Run {
-        duration: Duration,
-    },
+    Run,
     Skipped {
         duration: Duration,
         output: String,
@@ -1165,7 +1163,156 @@ enum GuardOutcome {
     },
 }
 
+/// Results collected from Phase 0 conditional guard evaluation.
+struct GuardPhase {
+    resolved_guards: BTreeMap<String, bool>,
+    failed_guards: BTreeMap<String, (bool, Option<i64>, Duration)>,
+    allowed_failed_guards: BTreeMap<String, (bool, Option<i64>, Duration)>,
+    skipped_guards: BTreeMap<String, (Duration, String, String)>,
+}
+
+/// Builds effective [`RunOptions`] for `plan`, inheriting `plan.selection`'s
+/// `base` ref whenever `options.base` was not explicitly set.
+fn effective_run_options<'a>(plan: &'a Plan, options: &'a RunOptions<'a>) -> RunOptions<'a> {
+    let selection_base = match &plan.selection {
+        Selection::Changed { base, .. } => Some(base.as_str()),
+        Selection::Everything { .. } => None,
+    };
+    RunOptions {
+        dir: options.dir,
+        jobs: options.jobs,
+        logs: options.logs,
+        stream: options.stream,
+        cancel: options.cancel,
+        base: options.base.or(selection_base),
+        merge_base: options.merge_base,
+    }
+}
+
 impl Steps {
+    /// Runs Phase 0 conditional guards for `plan` and partitions their outcomes.
+    fn run_guard_phase_for_plan(
+        &self,
+        plan: &Plan,
+        fail_fast: bool,
+        options: &RunOptions<'_>,
+        tell: &mut (impl FnMut(Told) + Send),
+    ) -> Result<GuardPhase, String> {
+        let guard_made = self
+            .compile_guard_machine(&plan.pending_guards, plan, fail_fast)
+            .map_err(|wrong| wrong.join("\n"))?
+            .expect("pending_guards is non-empty");
+        let guard_outcomes = guard_made.run_guard_phase(options, tell)?;
+
+        let mut phase = GuardPhase {
+            resolved_guards: BTreeMap::new(),
+            failed_guards: BTreeMap::new(),
+            allowed_failed_guards: BTreeMap::new(),
+            skipped_guards: BTreeMap::new(),
+        };
+        for (step, outcome) in guard_outcomes {
+            match outcome {
+                GuardOutcome::Run => {
+                    phase.resolved_guards.insert(step, true);
+                }
+                GuardOutcome::Skipped {
+                    duration,
+                    output,
+                    errors,
+                } => {
+                    phase.resolved_guards.insert(step.clone(), false);
+                    phase
+                        .skipped_guards
+                        .insert(step, (duration, output, errors));
+                }
+                GuardOutcome::Failed {
+                    timed_out,
+                    status,
+                    duration,
+                } => {
+                    phase.resolved_guards.insert(step.clone(), false);
+                    phase
+                        .failed_guards
+                        .insert(step, (timed_out, status, duration));
+                }
+                GuardOutcome::AllowedFailure {
+                    timed_out,
+                    status,
+                    duration,
+                } => {
+                    phase.resolved_guards.insert(step.clone(), false);
+                    phase
+                        .allowed_failed_guards
+                        .insert(step, (timed_out, status, duration));
+                }
+            }
+        }
+        Ok(phase)
+    }
+
+    /// Evaluates any undecided Phase 0 conditional `guard [files]` checks in
+    /// `plan` and returns the exact resolved [`Plan`] (with
+    /// [`Plan::pending_guards`] empty), without running any main or `finally`
+    /// steps.
+    ///
+    /// Useful for distributed multi-runner planners that need to resolve
+    /// conditional guards once on a cheap planner machine before dispatching
+    /// work to specialized runners via `--only`.
+    ///
+    /// When [`Plan::pending_guards`] is already empty, returns a clone of
+    /// `plan` immediately without executing any command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `plan` names an unknown step, if `machine` rejects
+    /// the guard graph, if execution is cancelled, or if any non-`allow_failure`
+    /// conditional guard fails or times out.
+    pub fn resolve_plan(
+        &self,
+        plan: &Plan,
+        fail_fast: bool,
+        options: &RunOptions<'_>,
+        mut tell: impl FnMut(Told) + Send,
+    ) -> Result<Plan, String> {
+        if plan.pending_guards.is_empty() {
+            return Ok(plan.clone());
+        }
+        let eff_options = effective_run_options(plan, options);
+        let phase = self.run_guard_phase_for_plan(plan, fail_fast, &eff_options, &mut tell)?;
+        if eff_options.cancel.is_some_and(Cancel::is_cancelled) {
+            return Err("cancelled while resolving conditional guards".to_owned());
+        }
+        if !phase.failed_guards.is_empty() {
+            let messages: Vec<String> = phase
+                .failed_guards
+                .iter()
+                .map(
+                    |(step, (timed_out, status, _))| match (*timed_out, *status) {
+                        (true, _) => format!("conditional guard for `{step}` timed out"),
+                        (false, Some(code)) => {
+                            format!("conditional guard for `{step}` failed with status {code}")
+                        }
+                        (false, None) => format!("conditional guard for `{step}` failed"),
+                    },
+                )
+                .collect();
+            return Err(messages.join("\n"));
+        }
+        let filter_set: Option<BTreeSet<&str>> = if plan.only.is_empty() {
+            None
+        } else {
+            Some(plan.only.iter().map(String::as_str).collect())
+        };
+        let excluded: BTreeSet<String> = phase.allowed_failed_guards.keys().cloned().collect();
+        Ok(self.plan_with_guards(
+            plan.selection.clone(),
+            filter_set.as_ref(),
+            Some(&phase.resolved_guards),
+            &excluded,
+            false,
+        ))
+    }
+
     /// Executes a [`Plan`] end-to-end and returns a structured [`Report`]
     /// covering every step in the description.
     ///
@@ -1189,19 +1336,7 @@ impl Steps {
         mut tell: impl FnMut(Told) + Send,
     ) -> Result<Report, String> {
         let started_at = Instant::now();
-        let selection_base = match &plan.selection {
-            Selection::Changed { base, .. } => Some(base.as_str()),
-            Selection::Everything { .. } => None,
-        };
-        let eff_options = RunOptions {
-            dir: options.dir,
-            jobs: options.jobs,
-            logs: options.logs,
-            stream: options.stream,
-            cancel: options.cancel,
-            base: options.base.or(selection_base),
-            merge_base: options.merge_base,
-        };
+        let eff_options = effective_run_options(plan, options);
 
         if plan.pending_guards.is_empty() {
             let Some(made) = self
@@ -1214,53 +1349,14 @@ impl Steps {
         }
 
         // Phase 0: run all undecided conditional guards in parallel via `machine`.
-        let guard_made = self
-            .compile_guard_machine(&plan.pending_guards, plan, fail_fast)
-            .map_err(|wrong| wrong.join("\n"))?
-            .expect("pending_guards is non-empty");
-        let guard_outcomes = guard_made.run_guard_phase(&eff_options, &mut tell)?;
+        let GuardPhase {
+            resolved_guards,
+            failed_guards,
+            allowed_failed_guards,
+            skipped_guards,
+        } = self.run_guard_phase_for_plan(plan, fail_fast, &eff_options, &mut tell)?;
         if eff_options.cancel.is_some_and(Cancel::is_cancelled) {
             return Ok(Report::not_needed(self, started_at.elapsed()));
-        }
-
-        let mut resolved_guards: BTreeMap<String, bool> = BTreeMap::new();
-        let mut failed_guards: BTreeMap<String, (bool, Option<i64>, Duration)> = BTreeMap::new();
-        let mut allowed_failed_guards: BTreeMap<String, (bool, Option<i64>, Duration)> =
-            BTreeMap::new();
-        let mut skipped_guards: BTreeMap<String, (Duration, String, String)> = BTreeMap::new();
-        let mut guard_run_durations: BTreeMap<String, Duration> = BTreeMap::new();
-
-        for (step, outcome) in guard_outcomes {
-            match outcome {
-                GuardOutcome::Run { duration } => {
-                    resolved_guards.insert(step.clone(), true);
-                    guard_run_durations.insert(step, duration);
-                }
-                GuardOutcome::Skipped {
-                    duration,
-                    output,
-                    errors,
-                } => {
-                    resolved_guards.insert(step.clone(), false);
-                    skipped_guards.insert(step, (duration, output, errors));
-                }
-                GuardOutcome::Failed {
-                    timed_out,
-                    status,
-                    duration,
-                } => {
-                    resolved_guards.insert(step.clone(), false);
-                    failed_guards.insert(step, (timed_out, status, duration));
-                }
-                GuardOutcome::AllowedFailure {
-                    timed_out,
-                    status,
-                    duration,
-                } => {
-                    resolved_guards.insert(step.clone(), false);
-                    allowed_failed_guards.insert(step, (timed_out, status, duration));
-                }
-            }
         }
 
         let prior_main_failed = failed_guards
@@ -2248,6 +2344,191 @@ mod tests {
         assert_eq!(report_ff.steps["downstream"].status, StepStatus::Blocked);
         assert_eq!(report_ff.steps["other"].status, StepStatus::Blocked);
         assert_eq!(report_ff.steps["on-fail"].status, StepStatus::Passed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_plan_evaluates_phase0_guards_and_handles_failures() {
+        let dir = std::env::temp_dir().join(format!("cimple-resolve-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+
+        // Trace F + selective skip + env vars + allow_failure guard:
+        // - `a`: conditional guard skips (exit 1), but `b` needs `a` and `b`'s guard runs
+        //   -> `b` pulls `a` into the resolved plan!
+        // - `c`: conditional guard skips (exit 1) and nothing pulls it -> omitted from resolved plan.
+        // - `advisory`: allow_failure = true, conditional guard fails (exit 2) -> excluded cleanly.
+        let steps = Steps::from_description(crate::Description {
+            steps: BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    Step {
+                        run: vec!["true".to_owned()],
+                        files: Some(vec!["a/**".to_owned()]),
+                        guard: Some(crate::Guard {
+                            run: vec![
+                                "test \"$CIMPLE_BASE\" = main && test \"$CIMPLE_MERGE_BASE\" = deadbeef && test \"$CIMPLE_MATCHED_FILES\" = deps.lock && exit 1"
+                                    .to_owned(),
+                            ],
+                            exec: Vec::new(),
+                            files: vec!["deps.lock".to_owned()],
+                            timeout: None,
+                            skip_on: Vec::new(),
+                        }),
+                        ..Step::default()
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    Step {
+                        run: vec!["true".to_owned()],
+                        files: Some(vec!["b/**".to_owned()]),
+                        needs: vec!["a".to_owned()],
+                        guard: Some(crate::Guard {
+                            run: vec!["exit 0".to_owned()],
+                            exec: Vec::new(),
+                            files: vec!["deps.lock".to_owned()],
+                            timeout: None,
+                            skip_on: Vec::new(),
+                        }),
+                        ..Step::default()
+                    },
+                ),
+                (
+                    "c".to_owned(),
+                    Step {
+                        run: vec!["true".to_owned()],
+                        files: Some(vec!["c/**".to_owned()]),
+                        guard: Some(crate::Guard {
+                            run: vec!["exit 1".to_owned()],
+                            exec: Vec::new(),
+                            files: vec!["deps.lock".to_owned()],
+                            timeout: None,
+                            skip_on: Vec::new(),
+                        }),
+                        ..Step::default()
+                    },
+                ),
+                (
+                    "advisory".to_owned(),
+                    Step {
+                        run: vec!["true".to_owned()],
+                        files: Some(vec!["adv/**".to_owned()]),
+                        allow_failure: Some(true),
+                        guard: Some(crate::Guard {
+                            run: vec!["exit 2".to_owned()],
+                            exec: Vec::new(),
+                            files: vec!["deps.lock".to_owned()],
+                            timeout: None,
+                            skip_on: Vec::new(),
+                        }),
+                        ..Step::default()
+                    },
+                ),
+            ]),
+            ..crate::Description::default()
+        })
+        .expect("sound");
+
+        // 1. Offline plan with no pending guards returns unchanged without executing anything.
+        let direct_plan = steps
+            .plan(
+                crate::Selection::Changed {
+                    base: "main".to_owned(),
+                    files: vec!["c/x.txt".to_owned()],
+                },
+                std::iter::empty(),
+            )
+            .expect("plan");
+        assert!(direct_plan.pending_guards.is_empty());
+        let same = steps
+            .resolve_plan(&direct_plan, false, &RunOptions::new().dir(&dir), |_| ())
+            .expect("no-op resolve");
+        assert_eq!(same, direct_plan);
+
+        // 2. Pending guards on `deps.lock`: resolves cleanly to `["a", "b"]` only.
+        let lock_plan = steps
+            .plan(
+                crate::Selection::Changed {
+                    base: "main".to_owned(),
+                    files: vec!["deps.lock".to_owned()],
+                },
+                std::iter::empty(),
+            )
+            .expect("plan");
+        assert_eq!(lock_plan.pending_guards, vec!["a", "advisory", "b", "c"]);
+        let resolved = steps
+            .resolve_plan(
+                &lock_plan,
+                false,
+                &RunOptions::new().dir(&dir).merge_base("deadbeef"),
+                |_| (),
+            )
+            .expect("resolve guards");
+        assert!(resolved.pending_guards.is_empty());
+        assert_eq!(resolved.order, vec!["a", "b"]);
+        assert!(resolved.steps["a"].needed);
+        assert_eq!(resolved.steps["a"].pulled_by, vec!["b"]);
+        assert!(!resolved.steps["a"].guard_pending);
+        assert!(resolved.steps["b"].needed);
+        assert!(!resolved.steps["c"].needed);
+        assert!(!resolved.steps["advisory"].needed);
+
+        // 3. Respects `--only` subset during guard resolution.
+        let only_plan = steps
+            .plan(
+                crate::Selection::Changed {
+                    base: "main".to_owned(),
+                    files: vec!["deps.lock".to_owned()],
+                },
+                ["b", "c"],
+            )
+            .expect("plan with only");
+        let resolved_only = steps
+            .resolve_plan(
+                &only_plan,
+                false,
+                &RunOptions::new().dir(&dir).merge_base("deadbeef"),
+                |_| (),
+            )
+            .expect("resolve only");
+        assert!(resolved_only.pending_guards.is_empty());
+        assert_eq!(resolved_only.only, vec!["b", "c"]);
+        assert_eq!(resolved_only.order, vec!["b"]);
+
+        // 4. Non-`allow_failure` guard failure (or timeout) returns Err.
+        let failing = Steps::from_description(crate::Description {
+            steps: BTreeMap::from([(
+                "boom".to_owned(),
+                Step {
+                    run: vec!["true".to_owned()],
+                    guard: Some(crate::Guard {
+                        run: vec!["exit 2".to_owned()],
+                        exec: Vec::new(),
+                        files: vec!["deps.lock".to_owned()],
+                        timeout: None,
+                        skip_on: Vec::new(),
+                    }),
+                    ..Step::default()
+                },
+            )]),
+            ..crate::Description::default()
+        })
+        .expect("sound");
+        let boom_plan = failing
+            .plan(
+                crate::Selection::Changed {
+                    base: "main".to_owned(),
+                    files: vec!["deps.lock".to_owned()],
+                },
+                std::iter::empty(),
+            )
+            .expect("plan");
+        let err = failing
+            .resolve_plan(&boom_plan, false, &RunOptions::new().dir(&dir), |_| ())
+            .expect_err("failed guard must fail resolve_plan");
+        assert!(err.contains("boom") && err.contains("status 2"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
