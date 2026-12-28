@@ -1,0 +1,52 @@
+[package]
+name = "x-tangent-lab-cimple"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-cimple"
+readme = "README.md"
+keywords = ["ci", "workflow", "dag", "git", "dsl"]
+categories = ["development-tools::testing", "command-line-utilities"]
+description = "Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs."
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[lib]
+name = "cimple"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["command"]
+# The `cimple` command, which does what its chain of files and operations
+# describes.
+command = ["dep:clic"]
+
+[[bin]]
+name = "cimple"
+path = "src/main.rs"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "repositories"
+required-features = ["command"]
+
+[[test]]
+name = "ci_scenarios"
+required-features = ["command"]
+
+[dependencies]
+clic = { workspace = true, features = ["derive", "toml", "json", "completions", "serde"], optional = true }
+machine = { workspace = true, features = ["run"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

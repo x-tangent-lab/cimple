@@ -2380,7 +2380,7 @@ struct Expected {
 /// and what the command says is shown under the name of the change.
 #[test]
 fn the_examples_end_as_they_say() {
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut wrong = Vec::new();
     for (example, folder) in held(&examples) {
         if !folder.is_dir() {
@@ -2608,9 +2608,9 @@ fn cli_supports_cimple_dsl_layering_and_fmt() {
 
     // 7. Every `.cimple` block in `README.md`, `GUIDE.md`, and every `ci.cimple` in `examples/`
     //    parses cleanly and is already canonically formatted.
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for doc in ["README.md", "GUIDE.md"] {
-        let md = fs::read_to_string(manifest_dir.join(doc)).expect("doc exists");
+        let md = fs::read_to_string(repo_root.join(doc)).expect("doc exists");
         let blocks = cimple_blocks(&md);
         assert!(!blocks.is_empty(), "{doc} must contain cimple examples");
         for (idx, snippet) in blocks.iter().enumerate() {
@@ -2638,7 +2638,7 @@ fn cli_supports_cimple_dsl_layering_and_fmt() {
         "examples/adaptive/repository/ci.cimple",
         "examples/platform/repository/ci.cimple",
     ] {
-        let text = fs::read_to_string(manifest_dir.join(rel)).expect("example exists");
+        let text = fs::read_to_string(repo_root.join(rel)).expect("example exists");
         let formatted = cimple::format_dsl(&text, &cimple::FormatOptions::default())
             .unwrap_or_else(|e| panic!("{rel} failed to parse: {e:?}"));
         assert_eq!(formatted, text, "{rel} is not canonically formatted");

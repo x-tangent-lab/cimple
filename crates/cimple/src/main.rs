@@ -170,7 +170,7 @@ fn main() -> ExitCode {
         ParseOptions::default().with_format(CimpleFormat),
     );
     match parsed {
-        Ok(Outcome::Exit { stdout, code }) => {
+        Ok(Outcome::Exit { stdout, code, .. }) => {
             let _ = io::stdout().write_all(stdout.as_bytes());
             ExitCode::from(code)
         }
@@ -219,6 +219,7 @@ fn main() -> ExitCode {
                 clic::exit::FAILED
             }))
         }
+        Ok(_) => ExitCode::from(clic::exit::FAILED),
         Err(error) => {
             let raw_args: Vec<String> = env::args().skip(1).collect();
             let wants_check_json = raw_args.iter().any(|a| a == "check")

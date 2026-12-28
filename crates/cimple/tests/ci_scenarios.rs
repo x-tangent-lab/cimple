@@ -2039,13 +2039,13 @@ step bridge [] <(a) (b)>:
 
 #[test]
 fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let ci_file = manifest_dir.join("ci.cimple");
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ci_file = repo_root.join("ci.cimple");
     let raw = fs::read_to_string(&ci_file).expect("read repo-root ci.cimple");
 
     // 1. Offline check (`cimple check --json`), canonical formatting (`cimple fmt --check`),
     //    `cimple show`, `cimple plan --everything`, and `cimple machine --everything`.
-    let out = cimple(manifest_dir, &["check", "--json", "-c", "ci.cimple"]);
+    let out = cimple(&repo_root, &["check", "--json", "-c", "ci.cimple"]);
     assert!(
         out.status.success(),
         "ci.cimple check failed: {}\n{}",
@@ -2055,7 +2055,7 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
     let check_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("check JSON");
     assert_eq!(check_json["valid"], serde_json::Value::Bool(true));
 
-    let out = cimple(manifest_dir, &["fmt", "--check", "ci.cimple"]);
+    let out = cimple(&repo_root, &["fmt", "--check", "ci.cimple"]);
     assert!(
         out.status.success(),
         "ci.cimple is not canonically formatted: {}\n{}",
@@ -2063,7 +2063,7 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let out = cimple(manifest_dir, &["show", "-c", "ci.cimple"]);
+    let out = cimple(&repo_root, &["show", "-c", "ci.cimple"]);
     assert!(
         out.status.success(),
         "cimple show failed: {}",
@@ -2090,17 +2090,14 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
     let actual_steps: BTreeSet<&str> = resolved.steps.keys().map(String::as_str).collect();
     assert_eq!(actual_steps, expected_steps);
 
-    let plan = run_plan(manifest_dir, &["-c", "ci.cimple", "--everything"]);
+    let plan = run_plan(&repo_root, &["-c", "ci.cimple", "--everything"]);
     assert_eq!(plan.order.len(), expected_steps.len());
     assert_eq!(plan.waves.len(), 4);
     assert_eq!(plan.waves[0], vec!["fmt-cimple", "fmt-rust"]);
     assert_eq!(plan.waves[1], vec!["clippy-default", "clippy-no-default"]);
     assert_eq!(plan.waves[3], vec!["examples"]);
 
-    let out = cimple(
-        manifest_dir,
-        &["machine", "-c", "ci.cimple", "--everything"],
-    );
+    let out = cimple(&repo_root, &["machine", "-c", "ci.cimple", "--everything"]);
     assert!(
         out.status.success(),
         "cimple machine failed: {}",
@@ -2149,7 +2146,7 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
             .collect()
     );
     assert_eq!(
-        needed_for(&["tests/ci_scenarios.rs"]),
+        needed_for(&["crates/cimple/tests/ci_scenarios.rs"]),
         [
             "clippy-default",
             "clippy-no-default",
@@ -2163,7 +2160,10 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
     let mut all_except_fmt_cimple: BTreeSet<String> =
         expected_steps.into_iter().map(String::from).collect();
     all_except_fmt_cimple.remove("fmt-cimple");
-    assert_eq!(needed_for(&["src/lib.rs"]), all_except_fmt_cimple);
+    assert_eq!(
+        needed_for(&["crates/cimple/src/lib.rs"]),
+        all_except_fmt_cimple
+    );
 }
 
 // ============================================================================
