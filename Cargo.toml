@@ -1,42 +1,20 @@
-[package]
-name = "cimple"
-version = "1.0.0"
-edition = "2024"
-publish = false
-description = "Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs."
-
-# The crate is alone in its repository.
 [workspace]
+resolver = "3"
+members = [
+    "crates/cimple",
+]
+default-members = ["crates/cimple"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/x-tangent-lab/cimple"
 
 # The one place for the version of each dependency.
 [workspace.dependencies]
-clic = { git = "ssh://git@github.com/x-tangent-lab/clic.git", tag = "v2.0.0", default-features = false }
-machine = { git = "ssh://git@github.com/x-tangent-lab/machine.git", tag = "v2.0.2", default-features = false }
-serde = "1.0.229"
+clic = { package = "x-tangent-lab-clic", version = "0.1.0", default-features = false }
+machine = { package = "x-tangent-lab-machine", version = "0.1.0", default-features = false }
+serde = "1.0.230"
 serde_json = "1.0.157"
-
-[features]
-default = ["command"]
-# The `cimple` command, which does what its chain of files and operations
-# describes.
-command = ["dep:clic"]
-
-[[bin]]
-name = "cimple"
-required-features = ["command"]
-# The documentation of the crate is that of its library.
-doc = false
-
-[[test]]
-name = "repositories"
-required-features = ["command"]
-
-[[test]]
-name = "ci_scenarios"
-required-features = ["command"]
-
-[dependencies]
-clic = { workspace = true, features = ["derive", "toml", "json", "completions", "serde"], optional = true }
-machine = { workspace = true, features = ["run"] }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }

@@ -379,7 +379,7 @@ impl ConfigFormat for CimpleFormat {
                 .into_iter()
                 .map(|err| {
                     let mut issue = Issue::new(ErrorKind::Syntax, err.message)
-                        .with_origin(format!("{}:{}:{}", origin.name, err.line, err.column));
+                        .with_origin(format!("{}:{}:{}", origin.name(), err.line, err.column));
                     if let Some(line) = origin.line(err.offset) {
                         issue = issue.with_line(line);
                     }
