@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a bug in cimple (DSL, planner, git diff, execution, or CLI) with a minimal reproduction.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. For security vulnerabilities, do **not** open a public issue — follow `SECURITY.md`.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Component
+      options:
+        - ".cimple DSL parser / lowerer / formatter (`cimple fmt`)"
+        - "Templates / matrices / file sets / step groups"
+        - "Selection model / pattern matching / conditional guards (`cimple plan`)"
+        - "Git merge-base / diff discovery"
+        - "`machine` compilation / execution / guards / foreach / finally (`cimple run`, `cimple machine`)"
+        - "Offline validation / JSON schemas (`cimple check`, `cimple show`, `cimple schema`)"
+        - "Library API / packaging / build"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & Environment
+      placeholder: "e.g., cimple 0.1.0, rustc 1.100.0, git 2.47, Linux x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Paste the minimal `.cimple`/TOML/JSON description, changed files (or git steps), and command or Rust code that trigger the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior
+      description: Paste exact diagnostics, exit codes, JSON output, or logs.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true
