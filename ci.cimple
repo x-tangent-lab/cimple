@@ -1,4 +1,5 @@
-# CI description for this repository, run by a pinned cimple release.
+# Single-source CI description for this repository, run by a pinned public
+# `cimple` release binary on GitHub-hosted runners and developer machines.
 
 files:
   crate = [
@@ -10,13 +11,26 @@ files:
     ./deny.toml,
   ]
   examples = [./examples/**]
+  docs-bundle = [
+    ./README.md,
+    ./docs/**,
+    ./examples/README.md,
+    ./CONTRIBUTING.md,
+    ./SECURITY.md,
+    ./llms.txt,
+    ./llms-full.txt,
+    ./scripts/build_llms_full.py,
+  ]
 
 groups:
-  format = [fmt-rust, fmt-cimple]
-  tests = [test-unit, test-doc, test-repositories, test-scenarios]
+  format = [llms-full, fmt-rust, fmt-cimple]
+  tests = [test-unit, test-doc, test-repositories, test-scenarios, test-musl]
 
 defaults:
   timeout = 10m
+
+step llms-full [docs-bundle]:
+  $ python3 scripts/build_llms_full.py --check
 
 step fmt-rust [
   ./crates/cimple/src/**,
@@ -31,11 +45,21 @@ step fmt-cimple [./ci.cimple, ./examples/**/*.cimple]:
   $ cimple fmt --check ci.cimple
   $ find examples -name '*.cimple' -exec cimple fmt --check {} +
 
+step cargo-deny [./Cargo.toml, ./crates/cimple/Cargo.toml, ./Cargo.lock, ./deny.toml]:
+  $ cargo deny check
+
 step clippy [crate, ./crates/cimple/tests/**] (fmt-rust):
   matrix:
     axes:
       features = { default = "", no-default = "--no-default-features" }
   $ cargo clippy --workspace --locked {{features}} --all-targets -- --deny warnings
+
+step docs [crate, ./README.md] (clippy):
+  matrix:
+    axes:
+      features = { default = "", no-default = "--no-default-features" }
+  env = { RUSTDOCFLAGS = "-D warnings" }
+  $ cargo doc --workspace --locked --no-deps {{features}}
 
 step test-unit [crate] (clippy):
   matrix:
@@ -65,9 +89,19 @@ step test-scenarios [
 ] (fmt-cimple, clippy):
   $ cargo test --workspace --locked --test ci_scenarios
 
-step docs [crate, ./README.md] (clippy):
-  env = { RUSTDOCFLAGS = "-D warnings" }
-  $ cargo doc --workspace --locked --no-deps
+step test-musl [crate, examples, ./crates/cimple/tests/**, ./README.md, ./docs/guide.md] (clippy):
+  $ rustup target add x86_64-unknown-linux-musl
+  $ cargo test -p x-tangent-lab-cimple --target x86_64-unknown-linux-musl --locked
+
+step package [crate, ./README.md, ./LICENSE-MIT, ./LICENSE-APACHE] (clippy):
+  $ rm -rf "${CARGO_TARGET_DIR:-target}/package-verify" "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-*/x-tangent-lab-cimple-*
+  $ cargo package --workspace --target-dir "${CARGO_TARGET_DIR:-target}/package-verify"
 
 step examples [crate, examples, ./crates/cimple/tests/repositories.rs] (test-repositories):
   $ cargo test --workspace --locked --test repositories the_examples -- --nocapture
+
+step test-release [] (examples, test-scenarios, test-unit, test-doc):
+  matrix:
+    axes:
+      features = { default = "", no-default = "--no-default-features" }
+  $ cargo test --workspace --locked --release {{features}}

@@ -2082,14 +2082,21 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
     let resolved: cimple::Resolved =
         serde_json::from_slice(&out.stdout).expect("parse resolved JSON");
     let expected_steps: BTreeSet<&str> = [
+        "cargo-deny",
         "clippy-default",
         "clippy-no-default",
-        "docs",
+        "docs-default",
+        "docs-no-default",
         "examples",
         "fmt-cimple",
         "fmt-rust",
+        "llms-full",
+        "package",
         "test-doc-default",
         "test-doc-no-default",
+        "test-musl",
+        "test-release-default",
+        "test-release-no-default",
         "test-repositories",
         "test-scenarios",
         "test-unit-default",
@@ -2102,10 +2109,17 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
 
     let plan = run_plan(&repo_root, &["-c", "ci.cimple", "--everything"]);
     assert_eq!(plan.order.len(), expected_steps.len());
-    assert_eq!(plan.waves.len(), 4);
-    assert_eq!(plan.waves[0], vec!["fmt-cimple", "fmt-rust"]);
+    assert_eq!(plan.waves.len(), 5);
+    assert_eq!(
+        plan.waves[0],
+        vec!["cargo-deny", "fmt-cimple", "fmt-rust", "llms-full"]
+    );
     assert_eq!(plan.waves[1], vec!["clippy-default", "clippy-no-default"]);
     assert_eq!(plan.waves[3], vec!["examples"]);
+    assert_eq!(
+        plan.waves[4],
+        vec!["test-release-default", "test-release-no-default"]
+    );
 
     let out = cimple(&repo_root, &["machine", "-c", "ci.cimple", "--everything"]);
     assert!(
@@ -2128,13 +2142,21 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
             .collect()
     };
 
-    assert!(needed_for(&["docs/spec.md"]).is_empty());
+    assert!(needed_for(&["GOVERNANCE.md"]).is_empty());
+    assert_eq!(
+        needed_for(&["docs/spec.md"]),
+        ["llms-full"].into_iter().map(String::from).collect()
+    );
     assert_eq!(
         needed_for(&["README.md"]),
         [
-            "docs",
+            "docs-default",
+            "docs-no-default",
+            "llms-full",
+            "package",
             "test-doc-default",
             "test-doc-no-default",
+            "test-musl",
             "test-repositories",
         ]
         .into_iter()
@@ -2143,14 +2165,14 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
     );
     assert_eq!(
         needed_for(&["docs/guide.md"]),
-        ["test-repositories"]
+        ["llms-full", "test-musl", "test-repositories"]
             .into_iter()
             .map(String::from)
             .collect()
     );
     assert_eq!(
         needed_for(&["examples/platform/repository/ci.cimple"]),
-        ["examples", "fmt-cimple", "test-repositories"]
+        ["examples", "fmt-cimple", "test-musl", "test-repositories"]
             .into_iter()
             .map(String::from)
             .collect()
@@ -2161,19 +2183,24 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
             "clippy-default",
             "clippy-no-default",
             "fmt-rust",
+            "test-musl",
             "test-scenarios",
         ]
         .into_iter()
         .map(String::from)
         .collect()
     );
-    let mut all_except_fmt_cimple: BTreeSet<String> =
-        expected_steps.into_iter().map(String::from).collect();
-    all_except_fmt_cimple.remove("fmt-cimple");
-    assert_eq!(
-        needed_for(&["crates/cimple/src/lib.rs"]),
-        all_except_fmt_cimple
-    );
+    let mut crate_steps: BTreeSet<String> = expected_steps.into_iter().map(String::from).collect();
+    for excluded in [
+        "cargo-deny",
+        "fmt-cimple",
+        "llms-full",
+        "test-release-default",
+        "test-release-no-default",
+    ] {
+        crate_steps.remove(excluded);
+    }
+    assert_eq!(needed_for(&["crates/cimple/src/lib.rs"]), crate_steps);
 }
 
 // ============================================================================

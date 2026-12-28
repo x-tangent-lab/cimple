@@ -288,7 +288,7 @@ cimple knows no host. What a repository would write in the host's own file, for 
 
 Left to the host's file, and not specified: folding the log, rendering a host-specific summary (which can read the JSON written by `--results`), and distributing work across multiple machines (which can drive a matrix from `cimple plan` and run each slice with `--only`).
 
-This repository runs CI on GitHub-hosted runners (`ubuntu-latest` and `macos-latest`) via `./scripts/ci.sh` (`.github/workflows/ci.yml`), while also validating its own `ci.cimple` description in tests (`crates/cimple/tests/ci_scenarios.rs`).
+This repository checks itself with `cimple` on GitHub-hosted runners (`.github/workflows/ci.yml` and `ci.cimple`): the workflow fetches with `fetch-depth: 2`, downloads and SHA-256-verifies the pinned public `v0.1.0` static Linux binary via `.github/actions/install-cimple/action.yml`, and runs `cimple run -c ci.cimple --base <pull_request.base.sha>` on pull requests and `cimple run -c ci.cimple --everything` on pushes to `main` and release tags.
 
 One rule keeps self-checking and checking upstream dependencies safe when running `cimple` in CI: the `cimple` binary that checks a change always comes from a pinned release tag, never from the files under test. Otherwise a fault in the change could keep its own check from seeing it.
 
@@ -336,8 +336,8 @@ It ends with one of four classes of codes:
 - The toolchain of `rust-toolchain.toml`, which is `1.100.0`.
 - `machine` (`x-tangent-lab-machine 0.1.0`, `default-features = false`, `features = ["run"]`) and `clic` (`x-tangent-lab-clic 0.1.0`, `default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`) are fetched from crates.io under `MIT OR Apache-2.0`.
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
-- CI runs on GitHub-hosted `ubuntu-latest` and `macos-latest` runners via `./scripts/ci.sh` (see `.github/runner.md`).
-- Public release target: `v0.1.0` (`x-tangent-lab-cimple` on crates.io, plus attested Linux musl and macOS arm64 binaries on GitHub Releases).
+- CI runs `ci.cimple` on GitHub-hosted `ubuntu-latest` via the pinned public `cimple v0.1.0` release binary (plus macOS tests on `macos-latest`, see `.github/runner.md`).
+- Latest tagged release: `v0.1.0` (`x-tangent-lab-cimple` on crates.io, plus attested Linux musl and macOS arm64 binaries on GitHub Releases).
 
 Relevant `machine` (`x-tangent-lab-machine 0.1.0`) contracts that `cimple` relies on:
 
@@ -364,8 +364,8 @@ Relevant `machine` (`x-tangent-lab-machine 0.1.0`) contracts that `cimple` relie
 - `llms.txt`, `llms-full.txt`, and `scripts/build_llms_full.py`: agent-readable documentation index and CI-verified concatenated bundle.
 - `Cargo.toml` and `crates/cimple/Cargo.toml`: virtual workspace manifest (the single place for dependency versions) and the `x-tangent-lab-cimple` crate manifest (`[lib] name = "cimple"`, `[[bin]] name = "cimple"`).
 - `deny.toml`: `cargo-deny` license, advisory, and source allowlist policy.
-- `ci.cimple`: this repository's `.cimple` pipeline description, validated in `crates/cimple/tests/ci_scenarios.rs`.
-- `scripts/ci.sh`: single-source local and CI verification script.
+- `ci.cimple`: this repository's single-source CI pipeline description, run by the pinned public `cimple v0.1.0` binary and validated in `crates/cimple/tests/ci_scenarios.rs`.
+- `.github/actions/install-cimple/action.yml`: composite action downloading and SHA-256-verifying the pinned `cimple` Linux musl release binary.
 - `crates/cimple/src/lib.rs`: what the library gives.
 - `crates/cimple/src/dsl/`: the `.cimple` DSL (`mod.rs` AST and public API, `lex.rs` lexer, `parse.rs` parser, `lower.rs` lowering to `Description` and `clic::tree::Table`, `fmt.rs` canonical comment-preserving formatter).
 - `crates/cimple/src/steps.rs`: the steps of a description: what each one says, what is refused when they are read, and which of them a change needs.
@@ -385,8 +385,8 @@ Relevant `machine` (`x-tangent-lab-machine 0.1.0`) contracts that `cimple` relie
 - `examples/monorepo`: two services, a library that both use, and a step that spans both services, with six changes.
 - `examples/adaptive`: a repository using step metadata (`meta`), coupled `matrix.rows`, guarded lockfile triggers (`guard`), pull-only edges (`pulls`), and dynamic parallel fan-out (`foreach`), with five changes.
 - `examples/platform`: a multi-team repository combining defaults, templates, coupled `matrix.rows` with exclusions, step groups, all four dependency edges, conditional and unconditional guards, dynamic `foreach` fan-out, advisory `allow_failure`, and `finally` teardown, with six changes.
-- `.github/workflows/ci.yml`: checks every pull request on `ubuntu-latest` and `main` on `ubuntu-latest` + `macos-latest` via `./scripts/ci.sh`.
-- `.github/workflows/release.yml`: builds attested Linux musl and macOS arm64 binaries and publishes `x-tangent-lab-cimple` via keyless crates.io OIDC Trusted Publishing on `v*` tags.
+- `.github/workflows/ci.yml`: checks every pull request on `ubuntu-latest` with `cimple run -c ci.cimple --base <base.sha>` and `main` on `ubuntu-latest` (`--everything`) + `macos-latest`.
+- `.github/workflows/release.yml`: runs `cimple run -c ci.cimple --everything`, builds attested Linux musl and macOS arm64 binaries, and publishes `x-tangent-lab-cimple` via keyless crates.io OIDC Trusted Publishing on `v*` tags.
 - `.github/runner.md`: hosted CI runner configuration and security boundary.
 
 ## Tests
@@ -420,7 +420,7 @@ The tests check these properties:
 - **Comprehensive end-to-end CI scenarios (`crates/cimple/tests/ci_scenarios.rs`).** Sixteen real-repository scenarios stress-testing simple/no-op/manual workflows, diverged git branches, deletions, renames, spaces/Unicode paths, shallow/orphan/unknown-ref strict refusals, 4-edge monorepo diamonds with real wall-clock concurrency and `--jobs` slot caps, distributed `plan`/`--only` worker partitioning and `--only` guard bypass, Phase 0 conditional guard Traces D/E/F + `CIMPLE_*` env vars + Phase 0 failures/`--fail-fast`, multi-hop & multi-gate mixed hard/soft unconditional guards, `matrix` × `foreach` × conditional `guard` × `dir` × `env` + coupled `matrix.rows` + `allow_failure` + `retries`, diamond templates + 4-format config chaining, process-group timeout cleanup, retry-after-timeout recovery/exhaustion, keyword step names, subdirectory execution, live schema conformance, self-dogfooding validation/selectivity of repository-root `ci.cimple`, and monorepo template-inherited matrices with conditional lockfile guards and per-runner sharding.
 - **The examples end as they say.** Each of the twenty-four changes across the four mock repositories runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
-CI runs `./scripts/ci.sh` on GitHub-hosted `ubuntu-latest` (plus macOS tests on `main`) to check `llms-full.txt`, Rust and `.cimple` formatting, clippy across default and `--no-default-features` (denying warnings), rustdoc (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), unit, doc, repository, scenario, and static musl tests across feature sets, `cargo package`, and `cargo deny check`.
+CI runs `ci.cimple` via the pinned public `cimple v0.1.0` binary on GitHub-hosted `ubuntu-latest` (plus macOS tests on `main`) to check `llms-full.txt`, Rust and `.cimple` formatting, `cargo deny check`, clippy and rustdoc (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`) across default and `--no-default-features`, unit, doc, repository, scenario, static musl, and release tests, `cargo package`, and prints what the command says for each change of the examples.
 
 No test covers a reader that has left (tried by hand).
 
@@ -489,5 +489,4 @@ Left for later, each with why it waits:
 
 ## Open
 
-- **Post-`v0.1.0` self-dogfooding on hosted runners:** once `v0.1.0` is published publicly with prebuilt Linux musl binaries on GitHub Releases, `.github/workflows/ci.yml` can optionally run `ci.cimple` via the pinned public `v0.1.0` binary.
 - **The machine of a list is hard to read** when its commands hold quotes, since each `'` becomes `'\''`. It is exact, and no other way of writing it was looked for.
