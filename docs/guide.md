@@ -1,6 +1,6 @@
 # `cimple` Guide: Writing `.cimple` Descriptions
 
-This guide shows when to use each `cimple` capability and how to write idiomatic `.cimple` files (`ci.cimple`). For the formal mathematical semantics of selection, dependencies, guards, and runtime outcomes, see [MODEL.md](MODEL.md).
+This guide shows when to use each `cimple` capability and how to write idiomatic `.cimple` files (`ci.cimple`). For the formal mathematical semantics of selection, dependencies, guards, and runtime outcomes, see [reference/model.md](reference/model.md).
 
 ---
 

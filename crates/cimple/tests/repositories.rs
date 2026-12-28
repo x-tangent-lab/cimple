@@ -2466,7 +2466,7 @@ fn cimple_blocks(markdown: &str) -> Vec<String> {
 /// Verifies multi-format `.cimple` + `.toml` + `.json` chaining via `-c`,
 /// partial `.cimple` list clearing, exact `file:line:col` syntax errors,
 /// `cimple fmt` (`--check`, in-place, `--indent`, stdin `-`, default `ci.cimple`),
-/// and that every `.cimple` snippet in `README.md`, `GUIDE.md`, and `examples/`
+/// and that every `.cimple` snippet in `README.md`, `docs/guide.md`, and `examples/`
 /// parses cleanly and is already canonically formatted.
 #[test]
 fn cli_supports_cimple_dsl_layering_and_fmt() {
@@ -2606,10 +2606,10 @@ fn cli_supports_cimple_dsl_layering_and_fmt() {
         "step x [./x]:\n  $ echo x\n"
     );
 
-    // 7. Every `.cimple` block in `README.md`, `GUIDE.md`, and every `ci.cimple` in `examples/`
+    // 7. Every `.cimple` block in `README.md`, `docs/guide.md`, and every `ci.cimple` in `examples/`
     //    parses cleanly and is already canonically formatted.
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for doc in ["README.md", "GUIDE.md"] {
+    for doc in ["README.md", "docs/guide.md"] {
         let md = fs::read_to_string(repo_root.join(doc)).expect("doc exists");
         let blocks = cimple_blocks(&md);
         assert!(!blocks.is_empty(), "{doc} must contain cimple examples");

@@ -54,7 +54,7 @@ step test-repositories [
   examples,
   ./crates/cimple/tests/repositories.rs,
   ./README.md,
-  ./GUIDE.md,
+  ./docs/guide.md,
 ] (fmt-cimple, clippy):
   $ cargo test --workspace --locked --test repositories
 

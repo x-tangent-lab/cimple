@@ -6,11 +6,11 @@ These are the owner's rules. They come before any preference of yours.
 
 - Every piece of logic, every definition and every statement in a document lives in exactly one place: the right one. Never duplicate. When something is needed twice, it moves to a shared place, or one side depends on the other.
 - No dead code: no prototypes, reference copies, commented-out code or unused paths.
-- The spec of the tool is `SPEC.md`: what it does, what was decided and by whom, what is not built and what is open. A change to what the tool does changes it too, in the same pull request.
+- The spec of the tool is `docs/spec.md` (with architecture decision records in `docs/adr/`): what it does, what was decided and by whom, what is not built and what is open. A change to what the tool does changes it too, in the same pull request.
 
 ## A library and a command, with a scope
 
-- The repository holds one crate with a stated scope: a library, and the command `cimple`. It holds no logic that belongs to another scope.
+- The repository uses a virtual Cargo workspace under `crates/` (`crates/cimple/` -> `x-tangent-lab-cimple`, library name `cimple`, binary name `cimple`). It holds no logic that belongs to another scope.
 - The command does the job from a description given as a chain of TOML files and operations, which holds what the library is given, under the same names. The command can do nothing that the library cannot.
 - It knows no language and no host. It knows nothing of the projects that use it, and names none: not in its code, its comments, its messages, its README or its examples.
 - Each file states its scope at its top, and holds nothing that belongs to another file's scope.
@@ -42,6 +42,7 @@ These are the owner's rules. They come before any preference of yours.
 - A pull request's description has no template. It says why first, in one paragraph or under `## Motivation`. Then `## Design` has one bullet per notable choice, with its key words in bold. It ends with `## Tests`, or with one line that says which checks pass.
 - CI checks every pull request: the format, the lints with every warning refused, and the tests, which run the examples. A pull request is merged once that run has passed.
 - A pull request is merged with a merge commit.
+- A version is a tag on `main`, such as `v0.1.0`, on a commit whose check passed.
 - No credit to an AI in a commit or a pull request.
 
 ## Priorities
