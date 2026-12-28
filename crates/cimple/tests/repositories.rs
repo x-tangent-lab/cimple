@@ -58,13 +58,18 @@ fn write(folder: &Path, files: &[(&str, &str)]) {
 }
 
 /// Copies what a folder holds into another, over what is there.
+///
+/// Writes bytes via `fs::write` rather than `fs::copy` so macOS
+/// `copyfile`/`clonefile` does not copy the source checkout's `mtime` onto an
+/// overwritten same-size file and hide the edit from git's stat cache.
 fn copy(from: &Path, to: &Path) {
     for (name, held) in held(from) {
         if held.is_dir() {
             copy(&held, &to.join(name));
         } else {
             fs::create_dir_all(to).expect("the folder is made");
-            fs::copy(&held, to.join(name)).expect("the file is copied");
+            let bytes = fs::read(&held).expect("the file is read");
+            fs::write(to.join(name), bytes).expect("the file is written");
         }
     }
 }

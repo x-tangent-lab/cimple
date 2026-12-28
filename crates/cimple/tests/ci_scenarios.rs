@@ -441,22 +441,18 @@ finally on-fail on failure:
         cimple::StepStatus::NotNeeded
     );
 
-    // 4. Real wall-clock concurrency & strict `--jobs 2` cap test using atomic mkdir slots.
+    // 4. Real wall-clock concurrency & strict `--jobs 2` cap test using per-worker slot dirs.
     let conc = repo("concurrency-cap");
-    let script = "\
-mkdir -p .slots
-slot=\"\"
-for i in 1 2 3 4; do
-  if mkdir \".slots/active-$i\" 2>/dev/null; then
-    slot=\".slots/active-$i\"
-    break
-  fi
-done
-count=$(ls -1d .slots/active-* 2>/dev/null | wc -l)
-echo \"$count\" >> .slots/counts.log
-sleep 0.15
-rmdir \"$slot\"
-";
+    let worker_script = |name: &str| {
+        format!(
+            "    slot=\".slots/active-{name}\"\n\
+             \x20   mkdir \"$slot\"\n\
+             \x20   count=$(ls -1d .slots/active-* 2>/dev/null | wc -l)\n\
+             \x20   echo \"$count\" >> .slots/counts.log\n\
+             \x20   sleep 0.15\n\
+             \x20   rmdir \"$slot\""
+        )
+    };
     write(
         &conc,
         &[
@@ -466,21 +462,21 @@ rmdir \"$slot\"
                     "\
 step w1 [./**]:
   $:
-    {}
+{}
 step w2 [./**]:
   $:
-    {}
+{}
 step w3 [./**]:
   $:
-    {}
+{}
 step w4 [./**]:
   $:
-    {}
+{}
 ",
-                    script.replace('\n', "\n    ").trim_end(),
-                    script.replace('\n', "\n    ").trim_end(),
-                    script.replace('\n', "\n    ").trim_end(),
-                    script.replace('\n', "\n    ").trim_end(),
+                    worker_script("w1"),
+                    worker_script("w2"),
+                    worker_script("w3"),
+                    worker_script("w4"),
                 ),
             ),
             ("a.txt", "v1\n"),
@@ -489,8 +485,15 @@ step w4 [./**]:
     commit(&conc);
 
     // Without `--jobs`, all 4 run concurrently (peak active >= 2).
+    fs::create_dir_all(conc.join(".slots")).expect("create .slots");
     let out = cimple(&conc, &["run", "-c", "ci.cimple", "--everything"]);
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "unlimited concurrency run failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let peak_unlimited: usize = fs::read_to_string(conc.join(".slots/counts.log"))
         .expect("counts log")
         .lines()
@@ -504,11 +507,18 @@ step w4 [./**]:
 
     // With `--jobs 2`, peak active concurrency must NEVER exceed 2.
     let _ = fs::remove_dir_all(conc.join(".slots"));
+    fs::create_dir_all(conc.join(".slots")).expect("recreate .slots");
     let out = cimple(
         &conc,
         &["run", "-c", "ci.cimple", "--everything", "--jobs", "2"],
     );
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "`--jobs 2` concurrency run failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let peak_capped: usize = fs::read_to_string(conc.join(".slots/counts.log"))
         .expect("counts log")
         .lines()
