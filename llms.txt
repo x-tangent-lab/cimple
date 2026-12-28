@@ -1,0 +1,27 @@
+# cimple
+
+> Language-agnostic, host-agnostic selective CI planner, `.cimple` DSL, Rust library (`x-tangent-lab-cimple` -> `use cimple`), versioned JSON schemas (`schema_version = 1`), and `cimple` CLI built on `x-tangent-lab-machine` and `x-tangent-lab-clic`.
+
+## Core Documentation
+
+- [README.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/README.md): Scope, install snippets, architecture diagram, quick start, Cargo features, and CLI subcommand overview.
+- [docs/README.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/README.md): Documentation index across guide, normative specification, formal selection model, mock examples, and ADRs.
+- [docs/guide.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/guide.md): Decision guide, four-edge dependency cheat sheet, and `.cimple` cookbook recipes (file sets, templates, matrices, conditional/unconditional guards, `foreach`, `finally`, and multi-runner planning).
+- [docs/spec.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/spec.md): Normative specification covering the `.cimple` DSL, configuration keys, glob patterns, git merge-base diff rules, `machine` compilation, Rust library API, and CLI exit codes.
+- [docs/reference/model.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/reference/model.md): Formal mathematical model of the 2×2 four-edge matrix, pure boolean two-pass selection algebra (`L -> D -> R`), exact conditional-guard bypass theorem, runtime outcomes, and worked traces.
+- [examples/README.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/examples/README.md): Mock repository suite (`one-project`, `monorepo`, `adaptive`, `platform`) with 24 named change scenarios verified by `cargo test`.
+- [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/llms-full.txt): Single-file concatenated documentation bundle.
+
+## Architecture Decision Records
+
+- [docs/adr/0001-two-pass-four-edge-selection-model.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/adr/0001-two-pass-four-edge-selection-model.md): Two orthogonal dependency bits (`follows`/`pulls`) and non-iterating two-pass boolean selection (`L -> D -> R`).
+- [docs/adr/0002-two-phase-conditional-and-unconditional-guards.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/adr/0002-two-phase-conditional-and-unconditional-guards.md): Bypassable Phase 0 conditional `guard [files]` checks vs. inline unconditional runtime `guard:` gates.
+- [docs/adr/0003-cimple-dsl-lowering-to-clic-and-machine.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/adr/0003-cimple-dsl-lowering-to-clic-and-machine.md): One-to-one `.cimple` lowering via `clic::ConfigFormat` and compilation to static `machine` graphs.
+- [docs/adr/0004-host-agnostic-strict-git-diffs-and-versioned-schemas.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/adr/0004-host-agnostic-strict-git-diffs-and-versioned-schemas.md): Zero host env vars (`no_env`), strict exit-125 git diff refusals, and versioned JSON wire schemas (`SCHEMA_VERSION = 1`).
+
+## Project Policies & Releases
+
+- [CHANGELOG.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/CHANGELOG.md): Version history following Keep a Changelog and SemVer.
+- [CONTRIBUTING.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/CONTRIBUTING.md): Issues-only contribution policy (bug reports and feature proposals welcome; external pull requests closed).
+- [GOVERNANCE.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/GOVERNANCE.md): Maintainer authority, licensing, and SemVer/schema compatibility policy.
+- [SECURITY.md](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/SECURITY.md): Supported versions and private vulnerability reporting process.
