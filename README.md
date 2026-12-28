@@ -1,53 +1,32 @@
 # cimple
 
-Run the steps that a change needs: a list of steps, each with a command, the files it reads, and its dependency edges (`needs`, `follows`, `pulls`, `after`).
+[![CI](https://github.com/x-tangent-lab/cimple/actions/workflows/ci.yml/badge.svg)](https://github.com/x-tangent-lab/cimple/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-cimple)](https://crates.io/crates/x-tangent-lab-cimple)
+[![docs.rs](https://img.shields.io/docsrs/x-tangent-lab-cimple)](https://docs.rs/x-tangent-lab-cimple)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e)](https://github.com/x-tangent-lab/cimple/blob/main/LICENSE-MIT)
 
-## Scope
+Run only the steps a change needs — a language-agnostic, host-agnostic selective CI planner, `.cimple` DSL, Rust library, and CLI built on [`machine`](https://github.com/x-tangent-lab/machine) and [`clic`](https://github.com/x-tangent-lab/clic).
 
-- Read main steps (`[step.<name>]`), optional end-of-run teardown steps (`[finally.<name>]`, running after the main DAG passes or fails via `on = "always"` or `on = "failure"`), optional composable step templates (`[template.<name>]`, applied via `use` and `with`), optional named file sets (`[files]`), optional named step groups (`[groups]`, referenced as `@group` in dependency fields and `--only`), and optional shared defaults (`[defaults]` for `dir`, `env`, `timeout`, `retries`, and `meta`). Each step has a name, a shell command (`run`, one or a list) or no-shell argument list (`exec`), ordered include/exclude file patterns (`!pattern` and `@group`; optional with an implicit default — `[]` when a conditional `guard.files` or invalidating edge `needs`/`follows` is set, `["**"]` otherwise), four dependency edges (`needs`, `follows`, `pulls`, `after`), optional per-step `dir`, `env`, `timeout`, `retries`, `allow_failure`, opaque `meta` key-value labels (forwarded to `plan` and `results` JSON), optional runtime `guard` checks (`[step.<name>.guard]`: two-phase conditional `guard.files` checks with `CIMPLE_BASE`/`CIMPLE_MERGE_BASE`/`CIMPLE_MATCHED_FILES`, or unconditional inline guards cascading `skipped` through pulling edges `needs`/`pulls` without skipping `follows`/`after`), optional dynamic `foreach` fan-out (`[step.<name>.foreach]` discovering JSON lists or explicitly typed records at runtime), and optional `matrix` (`axes`, coupled `rows`, and named `exclude` tables, with `{{param}}` substitution and explicit `with` passthrough to templates).
-- Run the commands of a `run` list in order, in one shell, and end the step at the first that fails.
-- Ask git which files changed since the work of a repository left a commit (`git merge-base <base> HEAD`).
-- Say which steps a change needs using the pure boolean two-pass model (formally defined in [MODEL.md](MODEL.md), with recipes in [GUIDE.md](GUIDE.md)): Pass 1 invalidates downstream along `needs` and `follows`, and Pass 2 pulls upstream prerequisites along `needs` and `pulls` without re-triggering Pass 1, optionally sliced to a subset with `only` and inspectable as a JSON execution plan (`plan`).
-- Write the needed steps as one machine of the `machine` library: a static dependency graph where steps with no order between them run side by side, and every step waits for its predecessors while distinguishing pulling edges from non-pulling edges on `skipped`.
-- Run that machine with optional concurrency cap (`jobs`), `fail_fast`, live prefixed `stream` output, per-step `logs` files, and a JSON run report (`results`).
-- Tell when each step starts, retries, and ends with its elapsed time and output.
-- The command `cimple` does all this from configuration files (`-c` / `--config`, `.cimple`, `.toml`, or `.json`, chained in order) and CLI options or `key=value` overrides, which the `clic` library reads, plus canonical formatting with `cimple fmt`.
+![cimple architecture](https://raw.githubusercontent.com/x-tangent-lab/cimple/main/docs/architecture.svg)
 
-## The command
+## Install
 
-- `cimple run` says what changed and which steps are needed, resolves any undecided conditional guards first, runs the main and `finally` phases, and says how each step ended: passed, failed, failed (allowed), skipped, blocked, or not needed.
-- `cimple plan [--resolve-guards]` prints the execution plan (selection, pending conditional guards, topological order, parallel waves, match/invalidation/pull reasons, and direct wait edges) as versioned JSON (`schema_version = 1`), offline by default or resolving Phase 0 conditional guards first when `--resolve-guards` is passed.
-- `cimple machine [--phase main|guard]` prints the machine that a run would run (either the main phase or the Phase 0 conditional guard phase).
-- `cimple check [--json]` validates the description and compiled machines offline (no git repository or `--base` required, no commands executed), printing diagnostics to stderr or structured JSON with `--json`.
-- `cimple show [--only <step|@group>]` prints every fully resolved concrete step (with defaults, templates, groups, and matrices expanded) as versioned JSON without inspecting git or running commands.
-- `cimple schema [--target config|plan|report|show]` prints the canonical Draft 2020-12 JSON Schema for configuration files or JSON outputs without needing a configuration file.
-- `cimple fmt [--check] [--indent <n>] [files...]` formats `.cimple` files canonically (default 2-space indent, `-` for stdin, defaults to `ci.cimple`), preserving comments and command text byte-for-byte.
-- `-c` / `--config` loads one or more `.cimple`, `.toml`, or `.json` files, merged in order. `--base` (or `base=...`) sets the commit to compare with; `--everything` (or `everything=true`) marks every step needed without asking git what changed (and runs from the current folder if not inside a git repository).
-- Optional controls: `--only <step|@group>` (repeatable; restrict to a subset of steps, matrix templates, or `@group` step groups intersected with needed steps without re-pulling excluded prerequisites), `--jobs <n>` (max concurrent steps), `--fail-fast` (cancel remaining steps on first failure), `--stream` (stream `[<step>]` prefixed lines live instead of buffering), `--logs <dir>` (keep per-step stdout/stderr files), and `--results <file>` (write a JSON summary of every step's outcome, exit status, attempts, and duration).
-- Every step is needed when `--everything` is set or when a configuration file of the description changed. When git cannot resolve `--base` or compute a merge-base/diff, `cimple` refuses with status 125 instead of guessing.
-- Patterns and commands start at the root of the repository that holds the folder of the command (or the current folder with `--everything` outside a repository), unless a step sets `dir`.
-- It ends with 0 when no step failed, with 1 when one did, with 128 + signal when stopped by `SIGINT` or `SIGTERM` (terminating active child process trees), and with 125 when it cannot do what it is asked.
+```toml
+[dependencies]
+cimple = { package = "x-tangent-lab-cimple", version = "0.1.0" }
+```
 
-## What it does not do
+```bash
+cargo install x-tangent-lab-cimple
+```
 
-- Know a language or a host: it reads no environment variable, and prints no mark of a host.
-- Install anything, or keep a record of what passed.
-- Start the command of a step itself: `machine` does.
-- Stop a command of several lines at its first line that fails: the shell runs a command as it is written. A list of commands is what stops.
+Prebuilt Linux (`x86_64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`) binaries are attached to [GitHub Releases](https://github.com/x-tangent-lab/cimple/releases). Requires a Unix system with `git` and `/bin/sh`.
 
-## What it must not know
-
-Any project that uses it.
-
-## Requirements
-
-A Unix system, with `git` and `/bin/sh`.
-
-## Examples
+## Quick Start
 
 `cargo test` runs these examples.
 
-The steps of a small book, in `ci.cimple`:
+Describe the steps of a small book in `ci.cimple`:
 
 ```cimple
 # ci.cimple
@@ -78,7 +57,7 @@ step licence [./LICENCE]:
   $ ["test", "-s", "LICENCE"]
 ```
 
-`cimple machine -c ci.cimple --everything` prints the machine of every step. `licence`, `links` and `spelling` run at the same time, and `book` starts once `links` and `spelling` pass. The two commands of `links` are one command line, where the shell reads each one whole and goes on while they pass:
+`cimple machine -c ci.cimple --everything` prints the compiled static `machine` graph. `licence`, `links`, and `spelling` run in parallel, and `book` starts once `links` and `spelling` pass:
 
 ```machine
 use std: all
@@ -90,7 +69,7 @@ spelling = $ ! grep --line-number 'teh' notes/*.md
 check = all(licence & links & spelling & book < (links, spelling))
 ```
 
-After a change to one note that misspells a word, `cimple run -c ci.cimple --base main` runs three of the four steps and ends with 1. The two steps that run at the same time may tell in another order:
+After a change to one note that misspells a word, `cimple run -c ci.cimple --base main` runs only the needed steps and exits with `1` (concurrent steps may report in either order):
 
 ```text
 ==> 1 file changed since `main`:
@@ -211,3 +190,42 @@ fn main() -> Result<(), Vec<String>> {
 ```
 
 </details>
+
+## Scope
+
+- **Four-edge two-pass selection:** ordered include/exclude file globs (`not` / `!` and named `files:` sets), `groups:`, shared `defaults:`, composable `template`s (`use`/`with`), static `matrix` (`axes`, coupled `rows`, named `exclude`), and four orthogonal dependency edges — `(u)` (`after`), `(u)>` (`pulls`), `<(u)` (`follows`), and `<(u)>` (`needs`) — evaluated via a pure boolean two-pass model.
+- **Two-phase guards, dynamic fan-out, and teardown:** bypassable Phase 0 conditional `guard [files]` checks (injecting `CIMPLE_BASE`, `CIMPLE_MERGE_BASE`, `CIMPLE_MATCHED_FILES`), inline unconditional runtime `guard:` gates with hard/soft `skipped` propagation, dynamic `foreach` fan-out (`json-list` and typed `json-records`), `allow_failure`, opaque `meta` labels, and `finally` (`on = "always" | "failure"`).
+- **Compiled `machine` execution & strict hygiene:** lowers `.cimple`, `.toml`, and `.json` chains identically via `clic`, compiles scheduled DAGs into verified static `machine` graphs, supports `--jobs`, `--fail-fast`, `--stream`, `--logs`, `--results`, `--only`, per-step `dir`/`env`/`timeout`/`retries`, and Unix `SIGINT`/`SIGTERM` process-group cleanup.
+- **Zero host coupling & versioned contracts:** knows no language and no CI host (`no_env`), refuses unresolvable git merge-bases loudly with exit code `125`, stamps `schema_version = 1` on all JSON outputs, and ships offline Draft 2020-12 JSON Schemas.
+
+## Cargo Features
+
+| Feature | Default | Purpose |
+|---|---|---|
+| `--no-default-features` | — | Full library (`parse_dsl`, `format_dsl`, `Steps`, `Plan`, `Made`, `Report`, `check_description`, `schema`, `diff`/`root`) depending only on `machine` (`run`), `serde`, and `serde_json` |
+| `command` | On | `cimple` CLI binary and `CimpleFormat` (`clic::ConfigFormat`) |
+
+## CLI Subcommands
+
+| Command | Purpose |
+|---|---|
+| `cimple run` | Diff against `--base` (or `--everything`), resolve conditional guards, run main + `finally` phases, and optionally write `--results <file>` |
+| `cimple plan [--resolve-guards]` | Print the versioned JSON execution `Plan` (offline by default, or resolving Phase 0 conditional guards first for distributed schedulers) |
+| `cimple machine [--phase main\|guard]` | Print the compiled `.machine` graph for the change |
+| `cimple check [--json]` | Validate configuration and compiled `machine` graphs offline without git or `--base` |
+| `cimple show [--only ...]` | Print fully resolved concrete steps (templates, defaults, groups, and matrices expanded) as JSON |
+| `cimple schema [--target config\|plan\|report\|show]` | Emit canonical Draft 2020-12 JSON Schema offline |
+| `cimple fmt [--check] [--indent <n>] [files...]` | Format `.cimple` files canonically, preserving comments and command bytes |
+
+## Documentation
+
+- **Documentation index & guide:** [`docs/README.md`](https://github.com/x-tangent-lab/cimple/blob/main/docs/README.md), [`docs/guide.md`](https://github.com/x-tangent-lab/cimple/blob/main/docs/guide.md)
+- **Normative specification & ADRs:** [`docs/spec.md`](https://github.com/x-tangent-lab/cimple/blob/main/docs/spec.md), [`docs/adr/`](https://github.com/x-tangent-lab/cimple/blob/main/docs/adr)
+- **Formal selection model:** [`docs/reference/model.md`](https://github.com/x-tangent-lab/cimple/blob/main/docs/reference/model.md)
+- **Mock repository examples:** [`examples/README.md`](https://github.com/x-tangent-lab/cimple/blob/main/examples/README.md)
+- **Agent-readable documentation:** [`llms.txt`](https://github.com/x-tangent-lab/cimple/blob/main/llms.txt) and [`llms-full.txt`](https://github.com/x-tangent-lab/cimple/blob/main/llms-full.txt)
+- **Changelog & security:** [`CHANGELOG.md`](https://github.com/x-tangent-lab/cimple/blob/main/CHANGELOG.md), [`SECURITY.md`](https://github.com/x-tangent-lab/cimple/blob/main/SECURITY.md)
+
+## Contributing & License
+
+`cimple` welcomes bug reports and feature requests via GitHub Issues and does not accept external pull requests (see [`CONTRIBUTING.md`](https://github.com/x-tangent-lab/cimple/blob/main/CONTRIBUTING.md)). Dual-licensed under [`MIT`](https://github.com/x-tangent-lab/cimple/blob/main/LICENSE-MIT) or [`Apache-2.0`](https://github.com/x-tangent-lab/cimple/blob/main/LICENSE-APACHE).

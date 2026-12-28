@@ -2,17 +2,17 @@
 
 Run the steps that a change needs: a list of steps, each with a command, the files it reads and the steps it needs.
 
-This describes cimple as it is on `main` on 9 December 2026. It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
+This describes cimple as it is on `main` on 27 December 2026. It stands alone: what the tool does, what was decided and by whom, what is not built, and what is open. No test reads this file, so a change to the tool changes it by hand, in the same pull request.
 
 ## Scope
 
 - It reads steps and optional named file sets (`[files]`), step groups (`[groups]`), shared defaults (`[defaults]`), and composable templates (`[template.<name>]`). Each step has a name, a command or a list of commands (`run` or `exec`), ordered include/exclude file patterns (with `!pattern` and `@group`), and four dependency edges: `needs`, `follows`, `pulls`, and `after`.
 - It asks git which files changed since the work of a repository left a commit (`git merge-base <base> HEAD`).
-- It decides which steps a change needs via the pure boolean two-pass execution model formally defined in [MODEL.md](MODEL.md) (Pass 1 downstream invalidation along `needs`/`follows`, Pass 2 upstream pull along `needs`/`pulls`, plus two-phase short-circuit evaluation of conditional `guard.files` checks), optionally restricted to a named subset (`only`) and emitted as a JSON execution plan (`plan`).
-- It writes the needed steps as static dependency graphs in the `machine` library (`v2.0.0`), and that library runs them. What `machine` does with parallel branches, `<` wait edges, and conditional branch patterns `(@ok | skipped)` is the whole of execution order and skip/failure propagation: nothing else decides what runs, skips, or is blocked.
+- It decides which steps a change needs via the pure boolean two-pass execution model formally defined in [reference/model.md](reference/model.md) (Pass 1 downstream invalidation along `needs`/`follows`, Pass 2 upstream pull along `needs`/`pulls`, plus two-phase short-circuit evaluation of conditional `guard.files` checks), optionally restricted to a named subset (`only`) and emitted as a JSON execution plan (`plan`).
+- It writes the needed steps as static dependency graphs in the `machine` library (`x-tangent-lab-machine 0.1.0`), and that library runs them. What `machine` does with parallel branches, `<` wait edges, and conditional branch patterns `(@ok | skipped)` is the whole of execution order and skip/failure propagation: nothing else decides what runs, skips, or is blocked.
 - It adds what `machine` does not know: which steps a change needs, how each step ended, and a structured JSON run report (`results`).
 - It says what it will do before anything runs, each step as it starts and as it ends, and how every step ended.
-- The command `cimple` does all this from configuration files (`-c` / `--config`, `.cimple`, `.toml`, or `.json`, merged in order) and CLI options or `key=value` overrides, which `clic` (`v2.0.0`) reads, plus canonical `.cimple` formatting via `cimple fmt`.
+- The command `cimple` does all this from configuration files (`-c` / `--config`, `.cimple`, `.toml`, or `.json`, merged in order) and CLI options or `key=value` overrides, which `clic` (`x-tangent-lab-clic 0.1.0`) reads, plus canonical `.cimple` formatting via `cimple fmt`.
 - It knows no language and no host: it reads no environment variable (`#[clic(no_env)]`), and prints no mark of a host.
 - It installs nothing, and keeps no record of what passed.
 - It starts no command of a step itself: `machine` does. It starts git.
@@ -26,7 +26,7 @@ A description comes from zero or more configuration files (`-c` / `--config <fil
 
 ### The `.cimple` language
 
-`.cimple` (default filename `ci.cimple`) is a dedicated, concise syntax that lowers one-to-one into the same configuration tree as TOML/JSON without adding separate execution semantics (for full recipes, see [GUIDE.md](GUIDE.md)):
+`.cimple` (default filename `ci.cimple`) is a dedicated, concise syntax that lowers one-to-one into the same configuration tree as TOML/JSON without adding separate execution semantics (for full recipes, see [guide.md](guide.md)):
 
 - **Indentation and comments:** consistent space indentation per block is accepted at parse time (tabs and `\r` are refused); `cimple fmt` normalizes to 2 spaces (configurable via `--indent`). `#` starts a comment outside quoted strings and `$` / `$:` shell commands.
 - **Dedicated path syntax:** unquoted paths start with `./`, `../`, or `/` (quoted `./"..."`, `../"..."`, `/"..."` when containing spaces or special characters). Repository-relative fields (`files:`, step `[...]`, `guard [...]`, `dir`) require `./` (`./src/**` normalizes to `"src/**"`, `dir = ./` normalizes to `"."`); `logs` and `results` accept `./`, `../`, and `/`. File sets inside `[...]` are bare names; `not` excludes patterns or file sets (`!` is never a DSL operator); `@group` is strictly for step groups.
@@ -148,7 +148,7 @@ It is run as `cimple run -c check.toml --base origin/main` (or `cimple run -c ch
 
 ### Which steps are needed
 
-See [MODEL.md](MODEL.md) for the complete mathematical formalism, exact conditional-guard bypass theorem, and worked traces. In summary:
+See [reference/model.md](reference/model.md) for the complete mathematical formalism, exact conditional-guard bypass theorem, and worked traces. In summary:
 
 - **Equation 1 (local):** a step is locally dirty when a changed file matches its `files` rules, or when its conditional `guard.files` matched and its Phase 0 guard returned `run`.
 - **Pass 1 (downstream invalidation):** dirty status propagates forward along `needs` and `follows`.
@@ -282,15 +282,15 @@ cimple knows no host. What a repository would write in the host's own file, for 
 
 - Start for every change. The host's own filter on paths is not used: cimple decides what is needed, and a run that the host skipped would report nothing.
 - Fetch enough git history for `git merge-base <base> HEAD` to succeed. On a synthetic pull-request merge ref whose first parent is `<base>`, a shallow depth of `2` suffices (avoiding full-history fetches on large repositories); on an unmerged branch tip, fetch full history (`0`) or enough depth to reach the branch point.
-- Get the command from a pinned release tag (e.g. `v1.0.0`).
+- Get the command from a pinned release tag (e.g. `v0.1.0`).
 - Give the commit that the change is based on, as `base`.
 - Run `cimple run`. Its exit status is the check, under one name that never changes.
 
 Left to the host's file, and not specified: folding the log, rendering a host-specific summary (which can read the JSON written by `--results`), and distributing work across multiple machines (which can drive a matrix from `cimple plan` and run each slice with `--only`).
 
-This repository checks itself with `cimple` on GitHub Actions (`.github/workflows/ci.yml` and `ci.cimple`): the workflow fetches with `fetch-depth: 2`, installs and caches the pinned `v1.0.0` binary outside the checkout (`_work/cimple/cimple-bin/v1.0.0`), and runs `cimple run -c ci.cimple --base <pull_request.base.sha>` on pull requests and `cimple run -c ci.cimple --everything` on pushes to `main`.
+This repository runs CI on GitHub-hosted runners (`ubuntu-latest` and `macos-latest`) via `./scripts/ci.sh` (`.github/workflows/ci.yml`), while also validating its own `ci.cimple` description in tests (`crates/cimple/tests/ci_scenarios.rs`).
 
-One rule keeps self-checking and checking upstream dependencies safe: the `cimple` that checks a change always comes from a pinned release tag, never from the files under test. Otherwise a fault in the change could keep its own check from seeing it.
+One rule keeps self-checking and checking upstream dependencies safe when running `cimple` in CI: the `cimple` binary that checks a change always comes from a pinned release tag, never from the files under test. Otherwise a fault in the change could keep its own check from seeing it.
 
 ## The library
 
@@ -333,14 +333,13 @@ It ends with one of four classes of codes:
 ## Requirements and limits
 
 - A Unix system, with `git` and `/bin/sh`.
-- The toolchain of `rust-toolchain.toml`, which is 1.100.0.
-- `machine` and `clic` come from private repositories, which the manifest names. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says, so the machine needs a key that reads them.
-- `machine` is fetched from `x-tangent-lab/machine.git` at tag `v2.0.2` (`default-features = false`, `features = ["run"]`). `clic` is fetched from `x-tangent-lab/clic.git` at tag `v2.0.0` (`default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`).
+- The toolchain of `rust-toolchain.toml`, which is `1.100.0`.
+- `machine` (`x-tangent-lab-machine 0.1.0`, `default-features = false`, `features = ["run"]`) and `clic` (`x-tangent-lab-clic 0.1.0`, `default-features = false`, `features = ["derive", "toml", "json", "completions", "serde"]`) are fetched from crates.io under `MIT OR Apache-2.0`.
 - Nothing is changed from here in `machine` or in `clic`. What is wrong or missing in one is said to the owner, with what the change would be.
-- CI needs the machine that `.github/runner.md` describes: a machine of GitHub cannot fetch a private repository. That machine serves every repository of the organisation. Each job runs there as the user who set the runner up, which is acceptable only while every repository of the organisation is private and every author is trusted.
-- Latest tagged release: `v1.0.0` (first stable release).
+- CI runs on GitHub-hosted `ubuntu-latest` and `macos-latest` runners via `./scripts/ci.sh` (see `.github/runner.md`).
+- Public release target: `v0.1.0` (`x-tangent-lab-cimple` on crates.io, plus attested Linux musl and macOS arm64 binaries on GitHub Releases).
 
-Relevant `machine v2.0.0` contracts that `cimple` relies on:
+Relevant `machine` (`x-tangent-lab-machine 0.1.0`) contracts that `cimple` relies on:
 
 - `all` and `fail-fast` take two or more branches (`&`), with optional `< dep` or `< (dep1, dep2)` dependencies referencing earlier branches in topological order; branch-conditional dependencies (`dep(@ok | skipped)` and `dep(@ok as VAR | skipped as VAR)`) and synchronous `match VAR` states let `cimple` propagate `skipped` along pulling edges (`needs`, `pulls`) while allowing non-pulling edges (`follows`, `after`) to proceed past a skipped predecessor. For one step alone, `check = <step>` is emitted without importing `all`.
 - `format_module(&Module)` prints canonical `.machine` text and verifies round-trip parse equivalence; `Program::of` loads and `Program::check` statically checks modular programs before `flatten`.
@@ -353,35 +352,42 @@ Relevant `machine v2.0.0` contracts that `cimple` relies on:
 
 ## Files
 
-- `SPEC.md`: this file.
-- `MODEL.md`: mathematical formalism of the four-edge two-pass selection model, conditional/unconditional guards, exact bypass theorem, runtime outcomes, and worked traces.
-- `GUIDE.md`: engineer's cookbook and decision guide for writing idiomatic `.cimple` descriptions.
-- `README.md`: the scope, and the examples that the tests run. It is the documentation of the library.
-- `CHANGELOG.md`: version history and release notes.
+- `docs/spec.md`: this file.
+- `docs/reference/model.md`: mathematical formalism of the four-edge two-pass selection model, conditional/unconditional guards, exact bypass theorem, runtime outcomes, and worked traces.
+- `docs/guide.md`: engineer's cookbook and decision guide for writing idiomatic `.cimple` descriptions.
+- `docs/README.md` and `docs/adr/`: documentation index and architecture decision records.
+- `docs/architecture.svg`: static architecture diagram embedded in `README.md`.
+- `README.md`: the scope, install instructions, and the examples that the tests run. It is the documentation of the library.
+- `CHANGELOG.md`: version history and release notes (Keep a Changelog).
 - `AGENTS.md`: the owner's rules for anyone working in the repository.
-- `Cargo.toml`: the crate, alone in its repository, and the one place for the version of each dependency.
-- `ci.cimple`: this repository's own CI description, run by a pinned release of `cimple` on pull requests and pushes to `main`.
-- `src/lib.rs`: what the library gives.
-- `src/dsl/`: the `.cimple` DSL (`mod.rs` AST and public API, `lex.rs` lexer, `parse.rs` parser, `lower.rs` lowering to `Description` and `clic::tree::Table`, `fmt.rs` canonical comment-preserving formatter).
-- `src/steps.rs`: the steps of a description: what each one says, what is refused when they are read, and which of them a change needs.
-- `src/pattern.rs`: whether the path of a file matches a pattern.
-- `src/order.rs`: the order between steps: cycle detection, transitive closure, wave/topological ordering, and transitive reduction for any subset of steps.
-- `src/plan.rs`: execution planning for a change: match reasons, step subsetting (`only`), minimal DAG edges, parallel waves, and JSON serialization.
-- `src/made.rs`: the machine that the steps of a change make: its text, as a machine file, and the machine that runs.
-- `src/run.rs`: a run of that machine: what it tells as it goes, how each step ended, and the JSON-serializable run report.
-- `src/check.rs`: offline validation of a description and its compiled `machine` graphs (`check_description`, `CheckReport`).
-- `src/schema.rs`: `SCHEMA_VERSION` and canonical Draft 2020-12 JSON Schemas (`schema`, `SchemaTarget`) for configuration files and `plan`/`report`/`show` JSON outputs.
-- `src/change.rs`: what changed in a repository since a commit, as git says it.
-- `src/main.rs`: the `cimple` command.
-- `tests/repositories.rs`: feature, CLI, README, and mock-example tests that need a git repository.
-- `tests/ci_scenarios.rs`: comprehensive end-to-end CI scenario and stress tests across simple, complex, and adversarial real-world workflows (git edge cases, 4-edge monorepo diamonds, true wall-clock concurrency and `--jobs` caps, distributed `plan`/`--only` workers, Phase 0 conditional guards, multi-hop mixed hard/soft unconditional guards, `matrix` × `foreach` × `guard`, diamond templates, process-group timeout cleanup, keyword step names, schema conformance, and self-dogfooding validation of repository-root `ci.cimple`).
+- `GOVERNANCE.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `LICENSE-MIT`, `LICENSE-APACHE`: public project governance, `issues-only` contribution policy, security disclosure policy, and dual `MIT OR Apache-2.0` licenses.
+- `llms.txt`, `llms-full.txt`, and `scripts/build_llms_full.py`: agent-readable documentation index and CI-verified concatenated bundle.
+- `Cargo.toml` and `crates/cimple/Cargo.toml`: virtual workspace manifest (the single place for dependency versions) and the `x-tangent-lab-cimple` crate manifest (`[lib] name = "cimple"`, `[[bin]] name = "cimple"`).
+- `deny.toml`: `cargo-deny` license, advisory, and source allowlist policy.
+- `ci.cimple`: this repository's `.cimple` pipeline description, validated in `crates/cimple/tests/ci_scenarios.rs`.
+- `scripts/ci.sh`: single-source local and CI verification script.
+- `crates/cimple/src/lib.rs`: what the library gives.
+- `crates/cimple/src/dsl/`: the `.cimple` DSL (`mod.rs` AST and public API, `lex.rs` lexer, `parse.rs` parser, `lower.rs` lowering to `Description` and `clic::tree::Table`, `fmt.rs` canonical comment-preserving formatter).
+- `crates/cimple/src/steps.rs`: the steps of a description: what each one says, what is refused when they are read, and which of them a change needs.
+- `crates/cimple/src/pattern.rs`: whether the path of a file matches a pattern.
+- `crates/cimple/src/order.rs`: the order between steps: cycle detection, transitive closure, wave/topological ordering, and transitive reduction for any subset of steps.
+- `crates/cimple/src/plan.rs`: execution planning for a change: match reasons, step subsetting (`only`), minimal DAG edges, parallel waves, and JSON serialization.
+- `crates/cimple/src/made.rs`: the machine that the steps of a change make: its text, as a machine file, and the machine that runs.
+- `crates/cimple/src/run.rs`: a run of that machine: what it tells as it goes, how each step ended, and the JSON-serializable run report.
+- `crates/cimple/src/check.rs`: offline validation of a description and its compiled `machine` graphs (`check_description`, `CheckReport`).
+- `crates/cimple/src/schema.rs`: `SCHEMA_VERSION` and canonical Draft 2020-12 JSON Schemas (`schema`, `SchemaTarget`) for configuration files and `plan`/`report`/`show` JSON outputs.
+- `crates/cimple/src/change.rs`: what changed in a repository since a commit, as git says it.
+- `crates/cimple/src/main.rs`: the `cimple` command.
+- `crates/cimple/tests/repositories.rs`: feature, CLI, README, and mock-example tests that need a git repository.
+- `crates/cimple/tests/ci_scenarios.rs`: comprehensive end-to-end CI scenario and stress tests across simple, complex, and adversarial real-world workflows (git edge cases, 4-edge monorepo diamonds, true wall-clock concurrency and `--jobs` caps, distributed `plan`/`--only` workers, Phase 0 conditional guards, multi-hop mixed hard/soft unconditional guards, `matrix` × `foreach` × `guard`, diamond templates, process-group timeout cleanup, keyword step names, schema conformance, and self-dogfooding validation of repository-root `ci.cimple`).
 - `examples/`: mock repositories, each a representative use. `examples/README.md` says how one is laid out: the repository before a change, named changes, and what each must give. A new example is a new folder, with no code.
 - `examples/one-project`: one project with five steps, and seven changes.
 - `examples/monorepo`: two services, a library that both use, and a step that spans both services, with six changes.
 - `examples/adaptive`: a repository using step metadata (`meta`), coupled `matrix.rows`, guarded lockfile triggers (`guard`), pull-only edges (`pulls`), and dynamic parallel fan-out (`foreach`), with five changes.
 - `examples/platform`: a multi-team repository combining defaults, templates, coupled `matrix.rows` with exclusions, step groups, all four dependency edges, conditional and unconditional guards, dynamic `foreach` fan-out, advisory `allow_failure`, and `finally` teardown, with six changes.
-- `.github/workflows/ci.yml`: checks every pull request, and `main` after every merge, by running `ci.cimple` with a pinned `cimple` release (`v1.0.0`).
-- `.github/runner.md`: the machine that CI runs on, and what this repository needs of it.
+- `.github/workflows/ci.yml`: checks every pull request on `ubuntu-latest` and `main` on `ubuntu-latest` + `macos-latest` via `./scripts/ci.sh`.
+- `.github/workflows/release.yml`: builds attested Linux musl and macOS arm64 binaries and publishes `x-tangent-lab-cimple` via keyless crates.io OIDC Trusted Publishing on `v*` tags.
+- `.github/runner.md`: hosted CI runner configuration and security boundary.
 
 ## Tests
 
@@ -410,11 +416,11 @@ The tests check these properties:
 - **Planning, subsetting, metadata, and JSON reports.** Library and CLI tests cover `cimple plan` (empty, changed, waves, `pulled_by`, `waits_for`, `meta`, `guarded`, `dynamic`, JSON round-trip, no execution), `[defaults.meta]` / `[step.<name>.meta]` / `[finally.<name>.meta]` validation, inheritance, matrix substitution, and CLI overrides, `--only` subsetting across `plan`/`machine`/`run` (no re-pulling of excluded `needs`, preserved DAG edges, empty intersection, unknown name refusal), and `--results` JSON reporting across empty, passing, retried, failed, timed-out, blocked, skipped, not-needed, `meta`, and unwritable paths.
 - **Offline validation, inspection, and JSON Schemas (`check`, `show`, `schema`).** Library and CLI tests cover `check_description` / `cimple check [--json]` (valid configs, semantic failures, and parse errors outside git without `--base`), `Steps::resolved` / `cimple show [--only ...]` (expanded templates, matrices, defaults, groups, and `finally_on`), `schema(SchemaTarget)` / `cimple schema [--target config|plan|report|show]` (Draft 2020-12 `$ref` integrity and structural conformance against real serialized `Plan`, `Report`, `Resolved`, and config JSON with `schema_version = 1`).
 - **A signal stops the command and its children.** Sending `SIGTERM` to `cimple` while a step is running exits with 143 and terminates the step's child process tree without leaving orphans.
-- **The `.cimple` DSL and canonical formatter (`cimple fmt`).** Library and CLI tests cover every `.cimple` construct (options, `files`, `groups`, `defaults`, `template`, `step`, `finally`, all four edges, explicit `with` matrix passthrough, `matrix`, conditional/unconditional `guard` with typed `skip_on`, `foreach`, `$`, `$:`, `$ [...]`, `run = [...]`), byte-for-byte survival of tricky command strings across `format_dsl` and `parse_dsl`, formatter idempotency, comment preservation, layout independence, exact `line:col` refusal diagnostics with fixes, multi-format `.cimple` + `.toml` + `.json` chaining and `--unset` via `CimpleFormat`, `cimple fmt [--check] [--indent N] [-]`, and verification that every `.cimple` block in `README.md`, `GUIDE.md`, and `examples/` parses cleanly and is already canonically formatted.
-- **Comprehensive end-to-end CI scenarios (`tests/ci_scenarios.rs`).** Sixteen real-repository scenarios stress-testing simple/no-op/manual workflows, diverged git branches, deletions, renames, spaces/Unicode paths, shallow/orphan/unknown-ref strict refusals, 4-edge monorepo diamonds with real wall-clock concurrency and `--jobs` slot caps, distributed `plan`/`--only` worker partitioning and `--only` guard bypass, Phase 0 conditional guard Traces D/E/F + `CIMPLE_*` env vars + Phase 0 failures/`--fail-fast`, multi-hop & multi-gate mixed hard/soft unconditional guards, `matrix` × `foreach` × conditional `guard` × `dir` × `env` + coupled `matrix.rows` + `allow_failure` + `retries`, diamond templates + 4-format config chaining, process-group timeout cleanup, retry-after-timeout recovery/exhaustion, keyword step names, subdirectory execution, live schema conformance, self-dogfooding validation/selectivity of repository-root `ci.cimple`, and monorepo template-inherited matrices with conditional lockfile guards and per-runner sharding.
+- **The `.cimple` DSL and canonical formatter (`cimple fmt`).** Library and CLI tests cover every `.cimple` construct (options, `files`, `groups`, `defaults`, `template`, `step`, `finally`, all four edges, explicit `with` matrix passthrough, `matrix`, conditional/unconditional `guard` with typed `skip_on`, `foreach`, `$`, `$:`, `$ [...]`, `run = [...]`), byte-for-byte survival of tricky command strings across `format_dsl` and `parse_dsl`, formatter idempotency, comment preservation, layout independence, exact `line:col` refusal diagnostics with fixes, multi-format `.cimple` + `.toml` + `.json` chaining and `--unset` via `CimpleFormat`, `cimple fmt [--check] [--indent N] [-]`, and verification that every `.cimple` block in `README.md`, `docs/guide.md`, and `examples/` parses cleanly and is already canonically formatted.
+- **Comprehensive end-to-end CI scenarios (`crates/cimple/tests/ci_scenarios.rs`).** Sixteen real-repository scenarios stress-testing simple/no-op/manual workflows, diverged git branches, deletions, renames, spaces/Unicode paths, shallow/orphan/unknown-ref strict refusals, 4-edge monorepo diamonds with real wall-clock concurrency and `--jobs` slot caps, distributed `plan`/`--only` worker partitioning and `--only` guard bypass, Phase 0 conditional guard Traces D/E/F + `CIMPLE_*` env vars + Phase 0 failures/`--fail-fast`, multi-hop & multi-gate mixed hard/soft unconditional guards, `matrix` × `foreach` × conditional `guard` × `dir` × `env` + coupled `matrix.rows` + `allow_failure` + `retries`, diamond templates + 4-format config chaining, process-group timeout cleanup, retry-after-timeout recovery/exhaustion, keyword step names, subdirectory execution, live schema conformance, self-dogfooding validation/selectivity of repository-root `ci.cimple`, and monorepo template-inherited matrices with conditional lockfile guards and per-runner sharding.
 - **The examples end as they say.** Each of the twenty-four changes across the four mock repositories runs in a repository of its own: the status of the command, how each step ended, and what it says when it refuses.
 
-CI runs `ci.cimple` via pinned `cimple v1.0.0` to check Rust and `.cimple` formatting, clippy across default and `--no-default-features` (denying warnings), unit, doc, repository, and scenario tests across feature sets, documentation (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), and prints what the command says for each change of the examples.
+CI runs `./scripts/ci.sh` on GitHub-hosted `ubuntu-latest` (plus macOS tests on `main`) to check `llms-full.txt`, Rust and `.cimple` formatting, clippy across default and `--no-default-features` (denying warnings), rustdoc (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), unit, doc, repository, scenario, and static musl tests across feature sets, `cargo package`, and `cargo deny check`.
 
 No test covers a reader that has left (tried by hand).
 
@@ -432,8 +438,8 @@ The owner's, of 5 December 2026 unless a date is given:
 - **Mock examples, seen in GitHub Actions.** "I want to see how it would work with github actions on mock examples we will make as "representative" e2e use cases."
 - **No version yet.** "don't worry about managing the version of the tool for now, since nothing else uses it."
 - **A list of commands.** "run should optionally be a list of commands (for readability)".
-- **The spec is this file.** "write the spec to markdown file for cimple like you did before, I'll continue this project with another agent". Before that it was a page outside the repository, which is no longer kept.
-- **One runner for every repository.** On 6 December 2026: "we want only one runner on this machines (called adeptus-mechanicus on github) with many slots so all our repos can use it without being blocked." Until then the repository had a runner of its own, since its build fetches private repositories.
+- **The spec is this file.** "write the spec to markdown file for cimple like you did before, I'll continue this project with another agent". Moved to `docs/spec.md` alongside ADRs in `docs/adr/` for the public release.
+- **Public release under `x-tangent-lab` (`v0.1.0`).** On 27 December 2026: adopt dual `MIT OR Apache-2.0` licensing, `crates/cimple/` workspace packaging as `x-tangent-lab-cimple`, crates.io dependencies (`x-tangent-lab-clic 0.1.0`, `x-tangent-lab-machine 0.1.0`), `issues-only` governance, GitHub-hosted CI, and keyless OIDC + attested binary releases.
 - **Upgrade to `machine v0.2.0` and `clic v1.0.0`, and approve the phased roadmap.** On 6 December 2026: upgrade to `machine v0.2.0` (in its own repository, with static DAGs, `format_module`, `Running.dir`, `Cancel`/process-group cleanup) and `clic v1.0.0`, and approved separating hard prerequisites (`needs`) from soft fail-fast gates (`after`) in a later milestone.
 - **Release `v0.1.0`.** On 7 December 2026: "let's make this one v0.1.0".
 - **Upgrade to `machine v1.0.0` and `clic v2.0.0`.** On 8 December 2026: adopt stable `machine v1.0.0` (modular `Program::check`, nominal record types, dynamic parallel fan-out, builder APIs) and `clic v2.0.0`.
@@ -469,8 +475,6 @@ Not confirmed by the owner either:
 - **The command ends with 125** when it cannot do what it is asked (`clic::exit::FAILED`), and with `128 + signal` when stopped by `SIGINT` or `SIGTERM`.
 - **An example is a folder** with stand-in commands, and one test runs them all.
 
-The investigation that led here compares about fifty tools, with its sources. It is `specs/ci-investigation.md` in the `lane` repository, and need not be done again.
-
 ## Not built
 
 - More examples. Four exist (`one-project`, `monorepo`, `adaptive`, `platform`).
@@ -485,5 +489,5 @@ Left for later, each with why it waits:
 
 ## Open
 
-- **Not tried:** cimple checking a separate repository whose crate it depends on (self-checking of `cimple` itself now runs live on GitHub Actions from pinned tag `v1.0.0`).
+- **Post-`v0.1.0` self-dogfooding on hosted runners:** once `v0.1.0` is published publicly with prebuilt Linux musl binaries on GitHub Releases, `.github/workflows/ci.yml` can optionally run `ci.cimple` via the pinned public `v0.1.0` binary.
 - **The machine of a list is hard to read** when its commands hold quotes, since each `'` becomes `'\''`. It is exact, and no other way of writing it was looked for.

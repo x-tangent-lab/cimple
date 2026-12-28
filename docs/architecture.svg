@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" role="img" aria-labelledby="title desc">
+  <title id="title">cimple architecture</title>
+  <desc id="desc">Configuration descriptions (.cimple, TOML, JSON, or Rust API) and git merge-base diffs pass through two-pass four-edge selection and Phase 0 conditional guards into a versioned JSON plan and static machine graph, executed via the Rust library or cimple CLI.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4f46e5"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
+      .kicker { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; }
+      .h2 { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .body { font-size: 11px; fill: #475569; }
+      .code { font-size: 10.5px; fill: #334155; }
+      .foot { font-size: 10.5px; fill: #475569; }
+    </style>
+  </defs>
+
+  <!-- Container card -->
+  <rect x="1" y="1" width="878" height="298" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Top bar: Inputs -->
+  <rect x="24" y="20" width="832" height="44" rx="9" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="42" y="46" class="sans kicker" fill="#3730a3">DESCRIPTION &amp; DIFF</text>
+  <line x1="176" y1="30" x2="176" y2="54" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="288" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">.cimple</tspan> / .toml / .json</text>
+  <text x="404" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
+  <text x="526" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">git merge-base</tspan> &lt;base&gt;</text>
+  <text x="646" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
+  <text x="748" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">Rust API</tspan> Description</text>
+
+  <!-- Drop arrows -->
+  <line x1="150" y1="64" x2="150" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+  <line x1="440" y1="64" x2="440" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+  <line x1="730" y1="64" x2="730" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+
+  <!-- Column 1: Two-Pass Selection -->
+  <text x="24" y="102" class="sans kicker" fill="#64748b">TWO-PASS SELECTION</text>
+
+  <rect x="24" y="112" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="132" class="sans h2" style="font-size:11.5px">Expand &amp; Validate</text>
+  <text x="258" y="132" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">templates · matrix</text>
+
+  <rect x="24" y="150" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="170" class="sans h2" style="font-size:11.5px">Pass 1: Invalidate</text>
+  <text x="258" y="170" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">files · &lt;(u) · &lt;(u)&gt;</text>
+
+  <rect x="24" y="188" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="208" class="sans h2" style="font-size:11.5px">Pass 2: Pull &amp; Filter</text>
+  <text x="258" y="208" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">(u)&gt; · &lt;(u)&gt; · --only</text>
+
+  <rect x="24" y="226" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="246" class="sans h2" style="font-size:11.5px">Phase 0 Guards</text>
+  <text x="258" y="246" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">guard [files] · bypass</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="274" y1="185" x2="306" y2="185" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Column 2: Planner & Compiler -->
+  <text x="312" y="102" class="sans kicker" fill="#0f766e">PLANNER &amp; COMPILER</text>
+  <rect x="312" y="112" width="256" height="146" rx="10" fill="#f0fdfa" stroke="#2dd4bf" stroke-width="1.5"/>
+
+  <rect x="326" y="126" width="228" height="52" rx="7" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="340" y="146" class="sans h2" style="font-size:12px">Versioned JSON Plan</text>
+  <text x="340" y="164" class="mono code" style="font-size:10px;fill:#0f766e">waves · waits_for · schema_version=1</text>
+
+  <line x1="440" y1="178" x2="440" y2="192" stroke="#0d9488" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
+
+  <rect x="326" y="195" width="228" height="50" rx="7" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="340" y="215" class="sans h2" style="font-size:12px">Static Machine Graph</text>
+  <text x="340" y="233" class="mono code" style="font-size:10px;fill:#475569">all · fail-fast · guard · foreach · finally</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="570" y1="185" x2="602" y2="185" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Column 3: Execution & CLI -->
+  <text x="608" y="102" class="sans kicker" fill="#b45309">EXECUTION &amp; CLI</text>
+
+  <rect x="608" y="112" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
+  <text x="624" y="135" class="sans h2" style="font-size:12px">Embedded Rust Library</text>
+  <text x="624" y="153" class="mono code" style="font-size:10px;fill:#92400e">Steps::run_plan · Cancel · Report</text>
+  <text x="624" y="169" class="sans body" style="font-size:10px">Zero host env vars · Draft 2020-12 schemas</text>
+
+  <rect x="608" y="190" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
+  <text x="624" y="213" class="sans h2" style="font-size:12px">cimple CLI</text>
+  <text x="624" y="231" class="mono code" style="font-size:10px;fill:#92400e">run · plan · machine · check · fmt</text>
+  <text x="624" y="247" class="mono code" style="font-size:10px;fill:#92400e">jobs · stream · logs · results · PGID</text>
+
+  <!-- Footer caption -->
+  <line x1="24" y1="272" x2="856" y2="272" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="440" y="289" text-anchor="middle" class="sans foot">Language- and host-agnostic selective CI: built on <tspan class="mono" fill="#0f766e">x-tangent-lab-clic</tspan> and <tspan class="mono" fill="#0f766e">x-tangent-lab-machine</tspan>.</text>
+</svg>

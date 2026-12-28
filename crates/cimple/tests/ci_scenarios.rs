@@ -2118,7 +2118,7 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
             .collect()
     };
 
-    assert!(needed_for(&["SPEC.md"]).is_empty());
+    assert!(needed_for(&["docs/spec.md"]).is_empty());
     assert_eq!(
         needed_for(&["README.md"]),
         [
@@ -2132,7 +2132,7 @@ fn repo_root_ci_cimple_is_valid_canonically_formatted_and_selective() {
         .collect()
     );
     assert_eq!(
-        needed_for(&["GUIDE.md"]),
+        needed_for(&["docs/guide.md"]),
         ["test-repositories"]
             .into_iter()
             .map(String::from)

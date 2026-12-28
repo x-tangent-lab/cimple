@@ -1,6 +1,6 @@
 # `cimple` Step Execution Model
 
-This document defines the mathematical semantics of step selection, the four-edge dependency model, conditional and unconditional guards, and runtime outcomes in `cimple`. For practical `.cimple` recipes and when to choose each construct, see [GUIDE.md](GUIDE.md).
+This document defines the mathematical semantics of step selection, the four-edge dependency model, conditional and unconditional guards, and runtime outcomes in `cimple`. For practical `.cimple` recipes and when to choose each construct, see [../guide.md](../guide.md).
 
 ---
 
